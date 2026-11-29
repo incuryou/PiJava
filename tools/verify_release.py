@@ -26,7 +26,7 @@ def main():
             rel=f.relative_to(staged);original=r/'romfs'/rel
             assert f.read_bytes()==original.read_bytes(),'staged asset mismatch: '+str(rel)
             assert rel.parts[0] in ('classes','font','skins') or rel.as_posix() in (
-                'ui/pro-controller.rgba','shaders/filter.vert.dksh','shaders/filter.frag.dksh',
+                'ui/pro-controller.rgba','ui/history-font.otf','shaders/filter.vert.dksh','shaders/filter.frag.dksh',
                 'shaders/m3g.vert.dksh','shaders/m3g.frag.dksh',
                 'shaders/m3g_skin.comp.dksh'),'unexpected production asset: '+rel.as_posix()
             assert f.suffix!='.jar','game/example JAR accidentally embedded'

@@ -19,7 +19,7 @@ if not a.skip_compile:
     (a.evidence/'build.log').write_text(r.stdout+r.stderr);print('build_rc',r.returncode,flush=True)
     if r.returncode:raise SystemExit(r.returncode)
 results=[]
-for case in a.case or ['0/60','0/30','0/0']+[f'{mode}/60' for mode in range(1,20)]:
+for case in a.case or ['0/60','0/30','0/0']+[f'{mode}/60' for mode in range(1,21)]+['20/30']:
     mode,cap=map(int,case.split('/'));cmd=[str(binary),str(mode),str(cap),str(classes)]
     start=time.monotonic();r=subprocess.run(cmd,cwd=build.ROOT,capture_output=True,text=True,timeout=15)
     results.append(dict(case=case,argv=cmd,rc=r.returncode,seconds=time.monotonic()-start,stdout=r.stdout,stderr=r.stderr))

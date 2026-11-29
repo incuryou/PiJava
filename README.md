@@ -4,15 +4,21 @@
 
 **面向 Nintendo Switch 自制软件环境的 J2ME / MIDP 模拟器。**
 
-[下载 NRO / NSP](https://github.com/incuryou/PiJava/releases/latest) · [English](README.en.md) · [构建](docs/BUILDING.md) · [使用](docs/USAGE.md) · [架构与路线](docs/ROADMAP.md) · [许可](THIRD_PARTY.md)
+[R51 更新说明](docs/R51.md) · [下载当前源码](https://github.com/incuryou/PiJava/archive/refs/heads/main.zip) · [English](README.en.md) · [构建](docs/BUILDING.md) · [使用](docs/USAGE.md) · [架构与路线](docs/ROADMAP.md) · [许可](THIRD_PARTY.md)
 
-当前发布：**Fit41-menu7 / KeyUI7 / GPUF5**。构建标识 `0.2.114-keyui7-gpuf5-fit41-menu7`，NACP `0.2.114-k7-f41n`。应用 Title ID 沿用 `05004A324D450000`。
-
-[下载 Fit41-menu7](https://github.com/incuryou/PiJava/releases/tag/v0.2.114-keyui7-gpuf5-fit41-menu7) · [新增功能与验证](docs/FIT41.md)
+当前源码为 **0.2.130 R51**，构建标识为 `0.2.130-R51-Fixes`，NACP 短版本为 `130-R51-Fix`。应用 Title ID 为 `05004A324D450000`。
 
 项目以 C++17 实现 VM 和宿主功能，附带 Java 类库与所需字体、皮肤及着色器资源。Switch 是主要平台，Linux 桌面入口用于无窗口开发诊断。兼容性仍需逐游戏验证，能启动不等于全部关卡、音频与存档都通过。
 
-## Fit41-menu7 更新
+## 0.2.130 R51
+
+- 改进 ARGB 区域按行传输、FPS 顶栏刷新和区域 JIT 的重复查找。
+- 修复 L3 面板恢复后可能出现的额外等待，以及原速档在同一呈现周期内反复提前唤醒的问题。
+- 改进解释器短数组复用和 Switch 音频输出队列补充。
+
+交接测试覆盖 Linux 桌面回放、Cortex-A57 QEMU 指令路径和 Switch GPU 版及纯 CPU 版编译。实体 Switch 的帧率和听感仍待验证。[查看 R51 更新说明](docs/R51.md)
+
+## Fit41-menu7 更新（历史）
 
 - 10 项游戏列表、收藏 / 全部列表、Y 切换与 − 收藏操作。
 - 更多设置支持搜索、中文重命名、存档继承与删除操作，长按上下循环。
@@ -24,7 +30,7 @@
 |---|---|
 | ![主菜单预览](docs/screenshots/fit41/main-menu.png) | ![更多设置预览](docs/screenshots/fit41/more-settings.png) |
 
-以上为原生宿主 UI 预览，不是 Switch 实机截图。以下 Fit30 内容与运行画面保留作历史记录。
+上图为 Fit41-menu7 的原生宿主 UI 预览。
 
 ## Fit30 更新（历史）
 
@@ -70,25 +76,25 @@ GPU 显示滤镜和呈现使用 deko3d。M3G CPU worker 与实验性 GPU 3D 需�
 
 ## 下载与使用
 
-请在 [Releases](https://github.com/incuryou/PiJava/releases/latest) 下载最新 `.nro` 或 `.nsp`，按自己的自制软件运行环境使用。Fit41-menu7使用已校验的同源构建；NSP为独立应用包。游戏、用户 RMS、即时存档、密钥及 SDK 均不随仓库或 Release 分发。
+R51 可从当前源码构建 Switch NRO。Fit41-menu7 的 NRO 和独立 NSP 可从历史发行页下载。[R51 构建说明](docs/BUILDING.md) · [Fit41-menu7 发行页](https://github.com/incuryou/PiJava/releases/tag/v0.2.114-keyui7-gpuf5-fit41-menu7)
 
 Fit30完成64条组合主机检查、九项原版游戏短场景检查及NSP内容校验。短检查不能代替完整关卡或实体Switch性能验收；详见[Fit30报告](docs/FIT30.md)。
 
 ## 从源码构建
 
-准备 GCC / JDK 或 devkitPro Switch 工具链后，在仓库根目录运行：
+准备 GCC / G++ 或 devkitPro Switch 工具链后，在仓库根目录运行下列命令。
 
 ```sh
 # Linux 无窗口程序；保留所附 API 字节码
-python3 -B tools/build.py --frozen-java
+bash BUILD-R6-DESKTOP.sh
 
 # Switch NRO
-DEVKITPRO=/opt/devkitpro python3 -B tools/build.py --switch --frozen-java
+DEVKITPRO=/opt/devkitpro bash BUILD-R6-DESKTOP.sh --switch
 ```
 
-需要重编 Java 类库时可去掉 `--frozen-java`。着色器从 `shaders/` 离线编译；构建所需完整依赖见[构建文档](docs/BUILDING.md)。
+脚本使用 R51 交接版的构建选项。Java 类库重编、纯 CPU 版和工具链配置见[构建文档](docs/BUILDING.md)。
 
-公开树保留生产源码、构建工具、必需资源、许可证、说明及选定展示截图。完整Fit41-menu7源码包另含回归夹具；原始用户日志、商业游戏、存档、密钥和私有CI不上传。`romfs/classes/` 是运行时 Java 类库，不是游戏测试类。
+公开树包含生产源码、构建工具、运行时资源和许可说明。`romfs/classes/` 和 `romfs/api-legacy-fit37-fav1/` 分别提供当前与兼容用的 Java API 字节码。[源码来源与校验](docs/SOURCE_PROVENANCE.md)
 
 ## 后续计划
 

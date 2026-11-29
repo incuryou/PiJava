@@ -3,12 +3,24 @@
 // cooperative thread switch (see pump in threading.h). The remaining members are owned here but keep their
 // old (shared, not restored) semantics exactly.
 #pragma once
+#include "startup_compat_runtime.h"
+#include "serial_worker_frame_wait.h"
+#include "relay_frame_sleep.h"
+#if J2ME_OPT_PUBLISHED_CLOCK60
+struct PublishedPaintFrameScope;
+#endif
+struct PaintBracketSleepReceipt;
 struct ExecutionContext {
+    StartupRuntime startup;
+#if J2ME_OPT_PUBLISHED_CLOCK60
+    PublishedPaintFrameScope* published_paint_frame = nullptr; // current C++ paint callback only
+#endif
     JavaThreadContext* g_running_thread = nullptr;
     std::vector<Frame>* g_active_stack = nullptr;
     bool g_yield = false;
     bool g_thrown = false;
     int g_run_depth = 0;
+    int native_call_depth = 0; // transient C++ native continuations; never a GC boundary
     int g_pump_depth = 0;
     int g_repaint_owner_ref = 0;
     // Transient owner of a serialized MIDP event callback. The callback's
@@ -17,9 +29,29 @@ struct ExecutionContext {
     // The actual in-progress paint receiver can differ from g_current if
     // paint itself changes the Display. Transient; rooted by repaint_current.
     int active_paint_canvas = 0;
+    PaintBracketSleepReceipt* paint_bracket_sleep = nullptr;
+    const Method* paid_paint_prefix_delay = nullptr;
+    JavaThreadContext* paint_schedule_owner = nullptr;
+    uint64_t* carried_paint_number_catches = nullptr; // Scoped to the host's current carried-deadline paint.
+    uint64_t sync_repaint_yield_resumes = 0;
+    uint64_t sync_wait_paint_disruptions = 0; // Ephemeral monotonic callback evidence, never Java time.
     // At most one coalesced repaint has an async timed-wait certificate.
     // A Java ref, rather than a host pointer, survives scheduler reentry.
     int frame_wait_request_owner = 0;
+    // One unspent, completed draw can straddle an ordinary host menu pause.
+    // Freeze stores only a relative duration. After thaw, remember the newly
+    // issued deadline so a second menu visit can recognize it if still unused.
+    struct FrozenFrameSleep {
+        int owner_ref=-1,canvas=0,cap=0;
+        uint64_t epoch=0;
+        int64_t remaining_us=0;
+        uint32_t owner_generation=0;
+        int64_t resumed_deadline_us=0;
+    } frozen_frame_sleep;
+    uint64_t long_frame_repaint_serial = 0; // logical request identity, never a diagnostic counter
+    SerialWorkerWait serial_worker_wait;
+    RelayFrameSleep relay_frame_sleep;
+    DirtyFlushConflict dirty_flush_conflict;
     int64_t native_poll_host_deadline_us = 0; // transient enclosing worker budget, never serialized
     int g_repaint_owner_yields = 0;
     int g_repaint_yield_canvas = 0;

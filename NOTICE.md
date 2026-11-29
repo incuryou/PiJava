@@ -6,4 +6,4 @@ This source distribution includes work from FreeJ2ME/FreeJ2ME-Plus contributors,
 
 Nintendo Switch, Nintendo, Nokia, Java and other names used to identify supported hardware, APIs or formats belong to their respective owners. PiJava is an independent community project; those names do not imply affiliation with or endorsement by those owners. No trademark rights are granted by this repository's software license. KeyUI6 removes the phone mapping illustration entirely; its separate runtime skins retain the provenance described in THIRD_PARTY.md.
 
-The current release provides project source and the supplied NRO/NSP binaries. Matching codec/platform dependency sources, patches, recipes and notices are indexed in docs/DEPENDENCY-SOURCES.md. No Nintendo SDK, console keys, Nintendo system fonts or commercial games are distributed. The software has no warranty; refer to the applicable license texts for their complete terms.
+Corresponding sources, patches, recipes, and notices for the historical NRO/NSP releases are indexed in [docs/DEPENDENCY-SOURCES.md](docs/DEPENDENCY-SOURCES.md). Refer to the applicable license texts for the complete terms and warranty provisions.

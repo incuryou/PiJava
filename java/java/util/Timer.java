@@ -130,11 +130,11 @@ final class TimerQueue implements Runnable {
                         long now = System.currentTimeMillis();
                         if (task.nextTime <= now) {
                             ready = task;
-                            task.scheduledTime = task.nextTime;
+                            task.scheduledTime = task.period < 0 ? now : task.nextTime;
                             removeAt(0);
                             if (task.period == 0) task.state = 2;
                             else {
-                                long base = task.period < 0 ? now : task.nextTime;
+                                long base = task.scheduledTime;
                                 long step = task.period < 0 ? -task.period : task.period;
                                 if (base > 9223372036854775807L - step) task.state = 2;
                                 else { task.nextTime = base + step; add(task); }

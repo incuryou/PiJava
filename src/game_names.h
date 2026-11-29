@@ -8,13 +8,15 @@
 #include <string>
 #include <vector>
 #include "puff_init.h"
+#include "menu_jar.h"
+#include "manifest_attributes.h"
 
 extern "C" int puff(unsigned char* dest, unsigned long* destlen, const unsigned char* source, unsigned long* sourcelen);
 
 namespace game_names {
 
-inline uint32_t le16(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8); }
-inline uint32_t le32(const uint8_t* p) { return le16(p) | (le16(p + 2) << 16); }
+using menu_jar::le16;
+using menu_jar::le32;
 
 // Strict UTF-8 decode; returns false on any malformed sequence.
 inline bool utf8_codepoints(const std::string& s, std::vector<uint32_t>* out) {
@@ -55,23 +57,10 @@ inline std::string trim(const std::string& s) {
 // Manifest attributes (BOM, CRLF and 72-byte continuation lines handled).
 inline std::map<std::string, std::string> parse_manifest(const std::string& text) {
     std::map<std::string, std::string> props;
-    std::string body = text;
-    if (body.size() >= 3 && (unsigned char)body[0] == 0xef && (unsigned char)body[1] == 0xbb && (unsigned char)body[2] == 0xbf) body.erase(0, 3);
-    std::vector<std::string> lines; std::string cur;
-    for (size_t i = 0; i <= body.size(); ++i) {
-        if (i == body.size() || body[i] == '\n') {
-            if (!cur.empty() && cur.back() == '\r') cur.pop_back();
-            if (!cur.empty() && cur[0] == ' ' && !lines.empty()) lines.back() += cur.substr(1);
-            else lines.push_back(cur);
-            cur.clear();
-        } else cur += body[i];
-    }
-    for (const auto& l : lines) {
-        const size_t c = l.find(':');
-        if (c == std::string::npos || c == 0) continue;
-        const std::string k = trim(l.substr(0, c));
-        if (!props.count(k)) props[k] = trim(l.substr(c + 1));
-    }
+    manifest_attributes::read(text,true,[&](const std::string& name,const std::string& value){
+        const std::string key=trim(name);
+        if(!key.empty())props.emplace(key,trim(value));
+    });
     return props;
 }
 inline std::string strip_jar(const std::string& path) {
@@ -99,61 +88,85 @@ inline std::string choose_name(const std::map<std::string, std::string>& props) 
     return name;
 }
 
-// Reads only the META-INF/MANIFEST.MF entry. Returns false when absent/unreadable.
-// size_bytes is populated even if the ZIP/manifest is invalid; -1 means unavailable.
-inline bool read_manifest_only(const std::string& path, std::string& out, uint64_t* size_bytes = nullptr) {
-    if (size_bytes) *size_bytes = uint64_t(-1);
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return false;
-    bool ok = false;
-    std::vector<uint8_t> tail, central, local(30), comp;
-    long size = 0;
+// Reads only META-INF/MANIFEST.MF. Title parsing retains its historical
+// tolerance (including absent CRCs); icon extraction has stricter validation.
+// size_bytes is populated even for an invalid ZIP; -1 means unavailable.
+inline menu_metadata::ManifestResult read_manifest_typed(const std::string& path, uint64_t* size_bytes = nullptr) {
+    using menu_metadata::ReadState;
+    menu_metadata::ManifestResult result;
+    result.state=ReadState::Invalid;
+    if (size_bytes) *size_bytes=uint64_t(-1);
+    menu_metadata::detail::File file(path);
+    if (!file.handle) { result.state=ReadState::IoError; result.os_error=file.os_error; return result; }
+    std::vector<uint8_t> central, comp;
+    uint8_t local[30];
     do {
-        if (std::fseek(f, 0, SEEK_END) != 0) break;
-        size = std::ftell(f);
-        if (size >= 0 && size_bytes) *size_bytes = uint64_t(size);
-        if (size < 22) break;
-        const long tail_len = size < 65557 ? size : 65557;
-        tail.resize(size_t(tail_len));
-        if (std::fseek(f, size - tail_len, SEEK_SET) != 0 || std::fread(tail.data(), 1, tail.size(), f) != tail.size()) break;
-        long eocd = -1;
-        for (long i = tail_len - 22; i >= 0; --i)
-            if (le32(&tail[size_t(i)]) == 0x06054b50u) { eocd = i; break; }
-        if (eocd < 0) break;
-        const uint32_t cd_size = le32(&tail[size_t(eocd) + 12]), cd_off = le32(&tail[size_t(eocd) + 16]);
-        if (cd_off == 0xffffffffu || uint64_t(cd_off) + cd_size > uint64_t(size) || cd_size > (16u << 20)) break;
-        central.resize(cd_size);
-        if (std::fseek(f, long(cd_off), SEEK_SET) != 0 || std::fread(central.data(), 1, central.size(), f) != central.size()) break;
-        size_t pos = 0; bool found = false; uint32_t method = 0, csize = 0, usize = 0, lofs = 0;
-        while (pos + 46 <= central.size() && le32(&central[pos]) == 0x02014b50u) {
-            const size_t nlen = le16(&central[pos + 28]), elen = le16(&central[pos + 30]), clen = le16(&central[pos + 32]);
-            if (pos + 46 + nlen > central.size()) break;
-            std::string name((const char*)&central[pos + 46], nlen);
-            std::string up = name; for (char& ch : up) ch = char(ch >= 'a' && ch <= 'z' ? ch - 32 : ch);
-            if (up == "META-INF/MANIFEST.MF") {
-                if (le16(&central[pos + 8]) & 1) break; // encrypted
-                method = le16(&central[pos + 10]); csize = le32(&central[pos + 20]);
-                usize = le32(&central[pos + 24]); lofs = le32(&central[pos + 42]);
-                found = true; break;
+        if (!file.seek(0, SEEK_END)) break;
+        const long size=file.tell();
+        if (size>=0 && size_bytes) *size_bytes=uint64_t(size);
+        menu_jar::EndRecord end_record;
+        if (!menu_jar::find_end(file,size,menu_jar::EndCheck::Signature,end_record)) {
+            if (menu_jar::read_local_member(file,size,"META-INF/MANIFEST.MF",1u<<20,true,comp)) {
+                result.text.assign(reinterpret_cast<const char*>(comp.data()),comp.size());
+                result.state=ReadState::Ready;
             }
-            pos += 46 + nlen + elen + clen;
+            break;
         }
-        if (!found || usize > (1u << 20) || csize > (1u << 20) || uint64_t(lofs) + 30 > uint64_t(size)) break;
-        if (std::fseek(f, long(lofs), SEEK_SET) != 0 || std::fread(local.data(), 1, 30, f) != 30 || le32(local.data()) != 0x04034b50u) break;
-        const long data = long(lofs) + 30 + long(le16(&local[26])) + long(le16(&local[28]));
-        if (uint64_t(data) + csize > uint64_t(size)) break;
-        comp.resize(csize ? csize : 1);
-        if (std::fseek(f, data, SEEK_SET) != 0 || (csize && std::fread(comp.data(), 1, csize, f) != csize)) break;
-        if (method == 0) { out.assign((const char*)comp.data(), csize); ok = true; }
-        else if (method == 8) {
-            std::vector<uint8_t> raw(usize ? usize : 1);
-            unsigned long dlen = raw.size(), slen = csize;
-            if (j2me_image::inflate_raw(raw.data(), &dlen, comp.data(), &slen) != 0) break;
-            out.assign((const char*)raw.data(), dlen); ok = true;
+        const auto* end=end_record.bytes.data();
+        const uint32_t cd_size=le32(end+12), cd_off=le32(end+16);
+        if (cd_off==0xffffffffu || uint64_t(cd_off)+cd_size>uint64_t(size) || cd_size>(16u<<20)) break;
+        central.resize(cd_size);
+        if (!file.seek(long(cd_off), SEEK_SET) || !file.read(central.data(), central.size())) break;
+        size_t pos=0; bool found=false, invalid=false; uint32_t method=0, csize=0, usize=0, lofs=0, records=0;
+        while (pos<central.size()) {
+            if (central.size()-pos<46 || le32(&central[pos])!=0x02014b50u) { invalid=true; break; }
+            const size_t nlen=le16(&central[pos+28]), elen=le16(&central[pos+30]), clen=le16(&central[pos+32]);
+            const size_t length=46+nlen+elen+clen;
+            if (length>central.size()-pos) { invalid=true; break; }
+            ++records;
+            constexpr char manifest[]="META-INF/MANIFEST.MF";
+            if (nlen==sizeof(manifest)-1 &&
+                std::equal(manifest,manifest+nlen,central.data()+pos+46,[](char expected,uint8_t value) {
+                    if (value>='a' && value<='z') value-=32;
+                    return value==expected;
+                })) {
+                if (le16(&central[pos+8])&1) { invalid=true; break; }
+                method=le16(&central[pos+10]); csize=le32(&central[pos+20]);
+                usize=le32(&central[pos+24]); lofs=le32(&central[pos+42]);
+                found=true; break;
+            }
+            pos+=length;
+        }
+        if (invalid) break;
+        if (!found) {
+            // A negative is permanent only after a complete, valid directory.
+            if (records!=le16(end+10) || le16(end+4) || le16(end+6) ||
+                le16(end+8)!=le16(end+10) || uint64_t(cd_off)+cd_size>uint64_t(end_record.offset)) break;
+            result.state=ReadState::Absent; break;
+        }
+        if (usize>(1u<<20) || csize>(1u<<20) || uint64_t(lofs)+30>uint64_t(size)) break;
+        if (!file.seek(long(lofs), SEEK_SET) || !file.read(local, sizeof(local)) || le32(local)!=0x04034b50u) break;
+        const uint64_t data=uint64_t(lofs)+30+le16(&local[26])+le16(&local[28]);
+        if (data+csize>uint64_t(size)) break;
+        comp.resize(csize?csize:1);
+        if (!file.seek(long(data), SEEK_SET) || !file.read(comp.data(), csize)) break;
+        if (method==0) { result.text.assign((const char*)comp.data(), csize); result.state=ReadState::Ready; }
+        else if (method==8) {
+            std::vector<uint8_t> raw(usize?usize:1);
+            unsigned long dlen=raw.size(), slen=csize;
+            if (j2me_image::inflate_raw(raw.data(), &dlen, comp.data(), &slen)!=0) break;
+            result.text.assign((const char*)raw.data(), dlen); result.state=ReadState::Ready;
         }
     } while (false);
-    std::fclose(f);
-    return ok;
+    file.close();
+    if (file.os_error) { result.state=ReadState::IoError; result.os_error=file.os_error; result.text.clear(); }
+    return result;
+}
+// Compatibility API: do not overwrite out on an unsuccessful read.
+inline bool read_manifest_only(const std::string& path, std::string& out, uint64_t* size_bytes = nullptr) {
+    auto result=read_manifest_typed(path,size_bytes);
+    if (result.state!=menu_metadata::ReadState::Ready) return false;
+    out=std::move(result.text); return true;
 }
 
 struct Cache {

@@ -13,8 +13,8 @@ private:
 public:
     bool contains(const std::string& path)const{return ranks.count(path)!=0;}
     bool load(const std::string& file){
-        assign({});writable=false;errno=0;FILE* f=std::fopen(file.c_str(),"rb");
-        if(!f&&errno==ENOENT){errno=0;f=std::fopen((file+".previous").c_str(),"rb");if(!f&&errno==ENOENT){writable=true;return true;}}
+        writable=false;errno=0;FILE* f=std::fopen(file.c_str(),"rb");
+        if(!f&&errno==ENOENT){errno=0;f=std::fopen((file+".previous").c_str(),"rb");if(!f&&errno==ENOENT){assign({});writable=true;return true;}}
         if(!f)return false;
         std::string record;char buffer[4096];size_t n;
         while((n=std::fread(buffer,1,sizeof(buffer),f))){record.append(buffer,n);if(record.size()>game_aliases::max_file)break;}

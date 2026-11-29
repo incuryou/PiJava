@@ -49,19 +49,24 @@ const std::vector<uint8_t>* g_display_pixels=nullptr;
 host_menu::UniversalLayout g_universal_layout;
 auto g_universal_legend_layout=host_controller::universal_game_layout(g_universal_layout);
 int g_cpu_cleared=0,g_chrome_bezel=-2,g_chrome_fps=-2,g_speed_cap=0,text_calls=0;
+unsigned switch_startup_notice(){return 0;}
+enum class HostSurface{Game,Menu};HostSurface g_host_surface=HostSurface::Game;
+namespace menu_stall{enum class Stage{Compose,ComposeDone};void main(Stage){}}
+int paint_clock_us(){return 0;}struct{void add_compose(int){}}g_menu_fps;
+j2me_present::Viewport draw_host_fps(u32*,int,const std::string&,std::vector<u32>*){std::abort();}
 struct Font {struct M{bool ok;int advance;};M measure(const std::string& s,int n){return {true,host_menu::text_advance(s,n)};}} g_host_font;
 void log_line(const std::string&){}
 host_menu::Text host_text_callback(u32* frame,u32 pitch,bool centered=false){return [=](int x,int y,const std::string& s,uint32_t,int px,int maxw){++text_calls;if(centered){x-=maxw/2;y-=px/2;}uint32_t value=0xff000000;for(unsigned char c:s)value=value*33+c;host_menu::rect(frame,pitch,x,y,maxw,px,value|0xff000000);};}
 void require(bool ok,const char* m){if(!ok){std::fprintf(stderr,"ASSERT %s\n",m);std::exit(1);}}
 ''' + struct+'\n'+sync+r'''
-void compose_host_surface(u32* frame,u32 pitch,const std::string&,bool,bool force_chrome){
+void compose_host_surface(u32* frame,u32 pitch,const std::string&,bool,bool force_chrome,bool=true){
 ''' + chrome+r'''
 }
 GpuHostLayerCache cache;
 void gpu_step(){int fps_shown=0;
 ''' + prefix+r'''
     auto& canvas=cache.canvas;auto& generation=cache.generation;auto& bezel=cache.bezel;auto& fps=cache.fps;
-    auto& was_layered=cache.was_layered;auto& previous_label=cache.previous_label;const bool layered=true;
+    auto& was_layered=cache.was_layered;auto& previous_label=cache.previous_label;const bool layered=true,menu_cacheable=false;
 ''' + gpu+r'''
 }
 int main(){

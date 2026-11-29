@@ -1,30 +1,46 @@
 #pragma once
+#include "target_pixels.h"
 // M3G scenes remain Java objects; only framebuffer transfer and DEFLATE run here.
 static int m3g_target(int graphics) {
     auto i=VMS_RS(g_gfx_target).find(graphics); return i==VMS_RS(g_gfx_target).end()?0:i->second;
 }
+// Inspect the target without borrowing a writable image or changing its version.
+static size_t m3g_target_area(int target,int& w,int& h) {
+    if(!pixel_dimensions(target,w,h)||w<=0||h<=0)return 0;
+    const uint64_t count=uint64_t(w)*uint64_t(h);
+    const size_t bytes=target?VMS_HEAP(g_heap)[target].pixels.size():VMS_RS(g_fb).size();
+    return count<=INT32_MAX&&count*3==bytes?size_t(count):0;
+}
 static int m3g_read_target(int graphics) {
-    int w=0,h=0,target=m3g_target(graphics);auto* px=pixels_of(target,w,h);
-    if(!px || w<=0 || h<=0 || px->size()!=size_t(w)*h*3)return 0;
-    int a=alloc_array("[I",size_t(w)*h);
-    for(size_t i=0;i<size_t(w)*h;++i) {
-        unsigned alpha=255;
-        if(target && VMS_HEAP(g_heap)[target].alpha.size()==size_t(w)*h)alpha=VMS_HEAP(g_heap)[target].alpha[i];
-        uint32_t c=(alpha<<24)|((*px)[i*3]<<16)|((*px)[i*3+1]<<8)|(*px)[i*3+2];
-        VMS_HEAP(g_heap)[a].elems.set(i,Value::of_i(int_bits(c)));
-    }
-    return a;
+    int w=0,h=0;
+    const int target=m3g_target(graphics);
+    const size_t count=m3g_target_area(target,w,h);
+    if(!count)return 0;
+    const int result=alloc_array("[I",count);
+    const auto& rgb=target?VMS_HEAP(g_heap)[target].pixels:VMS_RS(g_fb);
+    const auto* alpha=target&&VMS_HEAP(g_heap)[target].alpha.size()==count?VMS_HEAP(g_heap)[target].alpha.data():nullptr;
+    auto* output=VMS_HEAP(g_heap)[result].elems.int_bytes_for_write();
+    target_pixels::pack_argb(rgb.data(),alpha,output,count);
+    return result;
 }
 static bool m3g_write_target(int graphics,int array,int x,int y,int cw,int ch) {
-    int w=0,h=0,target=m3g_target(graphics);auto* px=pixels_of(target,w,h);
-    if(!px || array<=0 || array>=int(VMS_HEAP(g_heap).size()) || VMS_HEAP(g_heap)[array].array_desc!="[I" ||
-       w<=0 || h<=0 || VMS_HEAP(g_heap)[array].elems.size()!=size_t(w)*h || px->size()!=size_t(w)*h*3)return false;
-    auto b=raster_primitives::intersect({0,0,w,h},{x,y,int64_t(x)+std::max(0,cw),int64_t(y)+std::max(0,ch)});
-    for(int64_t yy=b.top;yy<b.bottom;++yy)for(int64_t xx=b.left;xx<b.right;++xx) {
-        size_t i=size_t(yy)*w+size_t(xx);uint32_t c=VMS_HEAP(g_heap)[array].elems.get(i).i;
-        (*px)[3*i]=c>>16;(*px)[3*i+1]=c>>8;(*px)[3*i+2]=c;
+    int w=0,h=0;
+    const int target=m3g_target(graphics);
+    const size_t count=m3g_target_area(target,w,h);
+    if(!count||array<=0||size_t(array)>=VMS_HEAP(g_heap).size())return false;
+    const auto& input=VMS_HEAP(g_heap)[array];
+    if(input.array_desc!="[I"||input.elems.size()!=count)return false;
+    const auto b=raster_primitives::intersect({0,0,w,h},{x,y,int64_t(x)+std::max(0,cw),int64_t(y)+std::max(0,ch)});
+    if(b.left<b.right&&b.top<b.bottom) {
+        auto* px=pixels_of(target,w,h);
+        const uint8_t* words=input.elems.raw_payload();
+        for(int64_t yy=b.top;yy<b.bottom;++yy) {
+            const size_t start=size_t(yy)*w+size_t(b.left);
+            target_pixels::unpack_argb(words+start*4,px->data()+start*3,nullptr,size_t(b.right-b.left));
+        }
     }
-    if(!target)VMS_RS(g_fb_dirty)=true;return true;
+    if(!target)VMS_RS(g_fb_dirty)=true;
+    return true;
 }
 static int m3g_inflate(int input,int output) {
     if(input<=0||output<=0||input>=int(VMS_HEAP(g_heap).size())||output>=int(VMS_HEAP(g_heap).size())||

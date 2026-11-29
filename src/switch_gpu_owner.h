@@ -68,7 +68,7 @@ public:
             game=reinterpret_cast<const uint8_t*>(rgba_.data());
         }
         const bool ok=presenter_.present_layers(reinterpret_cast<const uint8_t*>(frame.chrome->data()),frame.generation,
-            game,raw,frame.shader?&frame.key:nullptr,frame.overlay.w>0?&frame.overlay:nullptr);
+            game,raw,frame.shader?&frame.key:nullptr,frame.overlay.w>0?&frame.overlay:nullptr,frame.fps_band.get());
         const auto timing=presenter_.lastTimings();
         result.acquire_wait_us=timing.acquire_wait_us;result.gpu_wait_us=timing.gpu_wait_us;
         result.upload_us=timing.upload_us;result.frame_upload_bytes=timing.frame_upload_bytes;

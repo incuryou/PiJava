@@ -28,10 +28,15 @@ template <class V> static inline void classes_roots(V& v) {
 template <class V> static inline void exec_roots(V& v) {
     for (int r : VMS_EXEC(g_serial_calls)) v.ref(r);
     v.ref(VMS_EXEC(g_midlet));
+    const auto& startup=VMS_EXEC(g_exec_ctx).startup;
+    v.ref(startup.midlet);v.ref(startup.worker);v.ref(startup.canvas);
+    for(int ref:startup.failed_canvases)v.ref(ref);
+    for(const auto& key:startup.inputs)v.ref(key.canvas);
+    for(const auto& key:startup.cleanup_releases)v.ref(key.canvas);
     v.ref(VMS_EXEC(g_main_thread).ref); v.ref(VMS_EXEC(g_main_thread).unhandled); v.ref(VMS_EXEC(g_main_thread).monitor);
     for (const auto& kv : VMS_EXEC(g_monitors)) if (kv.second.owner || !kv.second.waiters.empty()) v.ref(kv.first);
     for (auto& t : VMS_EXEC(g_threads)) if (t.state != ThreadState::Terminated || t.executing) {
-        v.ref(t.ref); v.ref(t.monitor); v.ref(t.join_target); v.ref(t.unhandled); frame_roots(v, &t.frames);
+        v.ref(t.ref); v.ref(t.monitor); v.ref(t.join_target); v.ref(t.unhandled);v.ref(t.startup_service_canvas); frame_roots(v, &t.frames);
     }
     v.ref(VMS_EXEC(g_repaint_owner_ref));      // NEW (c3): Thread object identity held across GC until frame end
     v.ref(VMS_EXEC(g_repaint_yield_canvas));   // NEW (c3): Canvas identity compared against VMS_RS(g_current) at Thread.yield

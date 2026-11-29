@@ -6,8 +6,98 @@
 #include "../interpreter_fast.inc"
 #include "../flag_spin236.h"
 
+static bool field_canvas_gate_live(const Frame& fr,const JavaThreadContext& t) {
+#if defined(__SWITCH__) && defined(J2ME_ENABLE_DEKO3D)
+    if(switch_present_is_async())return false;
+#endif
+    const int canvas=VMS_RS(g_current);
+    if(VMS_EXEC(g_speed_cap)!=60||VMS_EXEC(g_game_clock_mode)!=60||r4::state.active||startup_live()||
+       !worker_idle_lifecycle_active()||!VMS_EXEC(g_can_suspend)||VMS_EXEC(g_run_depth)!=1||
+       VMS_RS(g_paint_depth)||&t!=VMS_EXEC(g_running_thread)||&t!=VMS_EXEC(g_speed_budget_owner)||
+       VMS_EXEC(g_active_stack)!=&t.frames||t.frames.size()!=2||&fr!=&t.frames.back()||
+       !fr.entry_checked||fr.init_class>=0||fr.sync_acquired||(fr.method->flags&0x0028)||
+       fr.method->name!="run"||fr.method->desc!="()V"||
+       t.state!=ThreadState::Runnable||t.interrupt_exception||t.unhandled||g_timer_clock_owner||
+       t.timer.queue_wait||t.ref<=0||thread_interrupted(t.ref)||!worker_idle_not_locked(t)||
+       canvas<=0||canvas!=VMS_RS(g_shown)||fr.locals.empty()||fr.locals[0].ref!=canvas)return false;
+    const auto& p1=VMS_DIAG(g_p1);
+    if(!p1.draw_id||!(p1.draw_canvas==resource_key_of(canvas)))return false;
+    const auto& root=t.frames.front();
+    return root.method&&VMS_CL(g_classes)[root.method->class_id].name=="java/lang/Thread"&&
+        root.method->name=="run"&&root.method->desc=="()V"&&!root.locals.empty()&&root.locals[0].ref==t.ref&&
+        thread_field(t.ref,"target","Ljava/lang/Runnable;").ref==canvas;
+}
+
+static bool field_canvas_gate_pending(const JavaThreadContext& t) {
+    const auto& p1=VMS_DIAG(g_p1);
+    return VMS_RS(g_repaint)&&VMS_EXEC(g_repaint_owner_ref)==t.ref&&
+        VMS_EXEC(g_repaint_yield_canvas)==VMS_RS(g_current)&&p1.draw_id==p1.present_draw_id&&
+        p1.pending_first_id==p1.request_id&&p1.request_id>p1.completed_id&&
+        p1.request_id-p1.completed_id==1;
+}
+
+static bool keep_field_canvas_gate_anchor(const Frame& fr,const JavaThreadContext& t,const Class& owner,int written) {
+    const auto& receipt=t.field_gate_anchor;
+    const auto& gates=fr.method->time_gates;
+    if(receipt.method!=fr.method||!fr.method->handlers.empty()||gates.size()!=1||gates.front().static_field<0||
+       fr.op_pc+16!=gates.front().site_pc||receipt.draws==UINT64_MAX||
+       !receipt.matches(fr.method,gates.front(),receipt.value,paint_clock_us())||!field_canvas_gate_live(fr,t))return false;
+    const auto& p1=VMS_DIAG(g_p1);
+    const bool completed=t.owned_draws==receipt.draws+1&&p1.completed_id==p1.request_id&&
+        p1.completed_first_id==p1.completed_id&&!VMS_RS(g_repaint);
+    if(!completed&&!(t.owned_draws==receipt.draws&&field_canvas_gate_pending(t)))return false;
+    const auto& code=fr.method->code;
+    const int pc=fr.op_pc;
+    // A periodic clock store publishes an independent statistics timestamp,
+    // copies a counter, clears it, then falls through to the frame gate.
+    if(pc<14||code[pc-14]!=0xb8||ru16(code.data()+pc-13)!=ru16(code.data()+pc+1)||
+       code[pc-11]!=0xb2||ru16(code.data()+pc-10)!=written||code[pc-8]!=0x65||
+       code[pc-7]!=0x14||code[pc-4]!=0x94||code[pc-3]!=0x9e||ru16(code.data()+pc-2)!=19||
+       code[pc+3]!=0xb3||code[pc+6]!=0xb2||code[pc+9]!=0xb3||code[pc+12]!=0x03||
+       code[pc+13]!=0xb3||ru16(code.data()+pc+7)!=ru16(code.data()+pc+14))return false;
+    const auto* anchor=pacing_loaded_static_long(owner,receipt.field);
+    const auto* accounting=pacing_loaded_static_long(owner,written);
+    return anchor&&accounting&&anchor!=accounting&&anchor->owner==fr.method->class_id&&
+        accounting->owner==anchor->owner&&owner.init_state==2&&!(anchor->flags&0x0040)&&!(accounting->flags&0x0040);
+}
+
+#if J2ME_OPT_FAST_DISPATCH && !defined(J2ME_P61_PROF)
+static int private_int_array(Frame& frame,const private_int_scratch::Plan& plan,bool fuse_initializer) {
+    int ref=frame.locals[plan.local].ref;
+    auto& heap=VMS_HEAP(g_heap);
+    const bool reuse=frame.int_scratch_site==plan.site && ref>0 && size_t(ref)<heap.size() &&
+        frame.int_scratch_ref==resource_key_of(ref) && heap[ref].array_desc=="[I" &&
+        heap[ref].elems.size()==size_t(plan.size);
+    if(!reuse) {
+        ref=alloc_array("[I",size_t(plan.size));
+        frame.int_scratch_site=plan.site;
+        frame.int_scratch_ref=resource_key_of(ref);
+    }
+    auto& array=VMS_HEAP(g_heap)[ref];
+    if(fuse_initializer) {
+        for(int i=0;i<plan.size;++i)store_array_element(array,size_t(i),79,Value::of_i(0));
+    } else if(reuse) {
+        // At the next safepoint this must already look like a new, zeroed array.
+        // Subsequent iastores still execute and apply their ordinary barriers.
+        std::memset(array.elems.int_bytes_for_write(),0,array.elems.payload_bytes());
+    }
+    return ref;
+}
+#endif
+
+#if J2ME_OPT_FAST_DISPATCH && J2ME_OPT_ASCII_SCAN && J2ME_OPT_LIBRARY_INDEX && !defined(J2ME_P61_PROF)
+#include "ascii_reverse_fold.inc"
+#endif
+
 template<bool ProfileMethods>
 static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE(5, entry);
+    // P1: consume the one-shot boundary before anything can start a nested run.
+    const CallbackKind boundary_kind = g_callback_boundary_next; g_callback_boundary_next = CallbackKind::None;
+#if J2ME_OPT_DEADLINE_YIELD60
+    const bool deadline_callback=boundary_kind==CallbackKind::Paint||boundary_kind==CallbackKind::Serial;
+    int callback_yield_pc=-1;
+#endif
+    const int boundary_unhandled_before = boundary_kind != CallbackKind::None ? current_context().unhandled : 0;
     ExecutionProfile::Context profile_context(VMS_EXEC(g_execution_profile),nullptr,ProfileMethods,true);
     bool use_thread = VMS_EXEC(g_resume_request);
     VMS_EXEC(g_resume_request) = false;
@@ -45,6 +135,8 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             if (slot < lc) fr.locals[slot] = a[i];
             slot += a[i].is_long ? 2 : 1;
         }
+        if (mth->mmapi_stream_factory && an==2 && mmapi_infer_audio_type(a[0].ref,a[1].ref))
+            fr.locals[1]=Value::of_ref(0);
         st->push_back(std::move(fr));
     };
     std::function<bool(int)> initialize = [&](int cid) -> bool {
@@ -90,10 +182,23 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             r4_abort("CALLBACK_FUEL_LIMIT");
         }
         ++guard;
+        if((guard&1023)==0)gc_interpreter_safepoint();
+#if J2ME_OPT_HIDDEN_CANVAS_IDLE60
+        if (use_thread && (guard & 1023) == 0 && hidden_canvas_idle_checkpoint(current_context(), st->back())) {
+            VMS_EXEC(g_yield) = true;
+            break;
+        }
+#endif
+        // 0.2.125 C4/C5: a proven read-only spin naps away the rest of the
+        // slice it would have spun through (same wall time, less CPU).
+        if (!r4::state.active && (guard & 1023) == 0 && !VMS_RS(g_paint_depth) && monotonic_ms() < slice_deadline)
+            p125_spin_at_checkpoint(current_context(), *st, use_thread, slice_deadline);
         if (!r4::state.active && (guard > (VMS_EXEC(g_slice_ms) <= 4 ? 250000 : 1000000) || ((guard & 1023) == 0 && monotonic_ms() >= slice_deadline))) {
             cpu_raster_boundary(m3g_raster_scope::Boundary::Yield);
             city_sync_step(st->back(),st->size(),VMS_EXEC(g_fast_ops)+VMS_EXEC(g_slow_ops));
             diag_checkpoint(*st);
+            if(g_ordinary_start_guard.armed && !use_thread && entry && entry->name=="__vmStart" &&
+               ordinary_stalled_at_boundary(*st))return Value::of_i(2);
             guard = 0;
             VMS_EXEC(g_cuts)++;
             if(VMS_RS(g_paint_depth)>0)paint_hotspots241::sample(*st);
@@ -128,6 +233,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         if (st->empty()) break;
         size_t frame_index = st->size() - 1;
         Frame& fr = st->back();
+        if(fr.pc==192&&fr.op_pc==189&&fr.method->code.size()==328)fr.midlet_step_updated=true;
         if constexpr(ProfileMethods)VMS_EXEC(g_execution_profile).activate(&fr.method->cpu_profile);
 #if J2ME_OPT_FAST_DISPATCH
         // Stop BEFORE the next original 1024-op clock check. No safepoint,
@@ -138,15 +244,53 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         // the op count it returns is charged to guard below, so slice length and game pacing are unchanged.
         const bool region_dispatch = !ProfileMethods && (!r4::state.active||r4::state.cfg.profile=="optimized-v1") &&
             VMS_NATIVE(g_native_jit).enabled && VMS_NATIVE(g_native_jit).available;
+#if J2ME_OPT_LOADER_RETRY60
+        const bool loader_retry_edge = use_thread && st->size() == 1 && loader_retry_jit_edge60(current_context(), fr);
+#else
+        constexpr bool loader_retry_edge = false;
+#endif
+#if J2ME_OPT_HIDDEN_CANVAS_IDLE60
+        // lcmp ends the fast batch. Let the original taken branch reach the
+        // idle checkpoint before either dispatcher begins another batch.
+        const bool hidden_counter_edge = use_thread && hidden_canvas_pending_backedge(fr);
+#else
+        constexpr bool hidden_counter_edge = false;
+#endif
+        // Keep the paid worker's clock/compare suffix on the interpreter path.
+        const auto& buffer_poll=current_context().buffer_frame;
+        const bool buffer_compare=use_thread&&buffer_poll.poll_gate>=0&&fr.pc>=buffer_poll.poll_gate-20&&
+            fr.pc<=buffer_poll.poll_gate&&buffer_poll.method==fr.method;
+        const bool repeated_compare=use_thread&&fr.pc>=122&&fr.pc<=137&&
+            current_context().repeated_frame_sleep.ready&&current_context().repeated_frame_sleep.loop==fr.method;
+        const auto& serial_clock=VMS_EXEC(g_main_thread).serial_midlet_clock;
+        const bool serial_compare=!use_thread&&fr.pc>=43&&fr.pc<=53&&serial_clock.completed_us&&
+            serial_clock.enqueue_first()&&serial_clock.method==fr.method;
+        const auto& elapsed_poll=current_context().elapsed_repaint_poll;
+        const bool elapsed_compare=use_thread&&fr.pc>=101&&fr.pc<=112&&elapsed_poll.method==fr.method&&elapsed_poll.due;
+        const auto& counted_poll=current_context().counted_repaint_poll;
+        const bool counted_compare=use_thread&&fr.pc>=42&&fr.pc<=63&&counted_poll.method==fr.method&&counted_poll.woke_us;
+        const auto& sync_poll=current_context().sync_canvas_poll;
+        const bool sync_poll_compare=use_thread&&sync_poll.due_us&&sync_poll.method==fr.method&&
+            fr.pc>=fr.method->sync_canvas_poll_pattern.poll_pc-1&&fr.pc<=fr.method->sync_canvas_poll_pattern.compare_pc;
+        const bool tick_batch=use_thread&&speed_period_us()&&fr.pc>=214&&fr.pc<=507&&current_context().fixed_tick_batch.method==fr.method;
+        const auto& array_ack=current_context().array_ack;
+        const bool array_compare=use_thread&&fr.pc>=49&&fr.pc<=61&&array_ack.completed_us&&
+            array_ack.method==fr.method&&array_ack.cap==VMS_EXEC(g_speed_cap)&&array_ack.epoch==resver::g_epoch;
+        const bool original_dispatch = buffer_compare || loader_retry_edge || hidden_counter_edge || repeated_compare || serial_compare || elapsed_compare || counted_compare || sync_poll_compare || tick_batch || array_compare ||
+            speed_paint_schedule_edge(fr) ||
+            (use_thread && delegated_repaint_edge(fr)) ||
+            (!use_thread && speed_serial_canvas_edge(fr)) ||
+            (use_thread && (fr.pc==205||fr.pc==43||fr.pc==56||fr.pc==64||fr.pc==75||fr.pc==78||fr.pc==94||fr.pc==104) && speed_board_frame_gate_edge(fr)) ||
+            (use_thread && fr.pc==11 && owned_static_deadline_edge(fr));
         bool overlap_deferred=false;
-        if (region_dispatch && !jitr_skipped(fr)) {   // P6.8: retired pcs skip the table lookup
+        if (region_dispatch && !original_dispatch && !jitr_skipped(fr)) {   // P6.8: retired pcs skip the table lookup
             const int compiled=jit_region_try(fr,remaining,&overlap_deferred);
             if(compiled){guard+=compiled-1;if(r4::state.active){r4::state.charge(compiled,use_thread);r4_quantum-=compiled;r4::state.jit_ops+=compiled;}continue;}
         }
         // Only a deferred, covered interior needs a handoff to its loop header.
         // Other failures retain batching: some valid Java loops carry values
         // the integer region cannot represent, or repeatedly fail a helper.
-        const int fast=(!r4::state.active||r4::state.cfg.profile=="optimized-v1")?
+        const int fast=(!original_dispatch&&(!r4::state.active||r4::state.cfg.profile=="optimized-v1"))?
             (overlap_deferred?execute_fast_batch<true>(fr,remaining):execute_fast_batch(fr,remaining)):0;
         if(fast) {guard+=fast-1;VMS_EXEC(g_fast_ops)+=uint64_t(fast);++VMS_EXEC(g_fast_blocks);if(r4::state.active){r4::state.charge(fast,use_thread);r4_quantum-=fast;r4::state.fast_ops+=fast;}continue;}
 #endif
@@ -239,6 +383,16 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             };
             if(is_static && retry_after_init(mm->class_id))return;
             if constexpr(!ProfileMethods) {
+#if J2ME_OPT_FAST_DISPATCH && J2ME_OPT_ASCII_SCAN && J2ME_OPT_LIBRARY_INDEX && !defined(J2ME_P61_PROF)
+                if(is_static && n==1 && mm->byte_fold.invoke>=0 && !r4::state.active) {
+                    const unsigned budget=unsigned(std::max(0,std::min(1023-(guard&1023),
+                        (VMS_EXEC(g_slice_ms)<=4?250000:1000000)-guard)));
+                    Value folded;unsigned ops=0;
+                    if(ascii_reverse_fold(*mm,a[0],budget,folded,ops)) {
+                        guard+=int(ops);VMS_EXEC(g_fast_ops)+=ops;++VMS_EXEC(g_fast_blocks);push(folded);return;
+                    }
+                }
+#endif
 #if J2ME_OPT_FAST_DISPATCH
                 if(!is_static && (!r4::state.active||r4::state.cfg.profile=="optimized-v1")) {
                     const unsigned budget=r4::state.active?unsigned(r4::state.available(use_thread,r4_quantum)):unsigned(std::max(0,std::min(1023-(guard&1023),
@@ -267,11 +421,11 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                     if(id<0){throw_new("java/lang/ClassNotFoundException",name);return;}
                     if(retry_after_init(id))return;
                 } else if(mm->name=="newInstance") {
-                    int id=ensure_class(VMS_HEAP(g_heap)[a[0].ref].text);
+                    const std::string requested=VMS_HEAP(g_heap)[a[0].ref].text;
+                    if(!requested.empty()&&requested[0]=='['){throw_new("java/lang/InstantiationException",requested);return;}
+                    int id=ensure_class(requested);
+                    Method* ctor=reflective_constructor(id,fr.method->class_id);if(!ctor)return;
                     if(retry_after_init(id))return;
-                    Method* ctor=find_method(id,"<init>","()V",false);
-                    if(!ctor || (VMS_CL(g_classes)[id].flags & 0x0600)) {throw_new("java/lang/InstantiationException",VMS_CL(g_classes)[id].name);return;}
-                    if(!(ctor->flags & 1)){throw_new("java/lang/IllegalAccessException",VMS_CL(g_classes)[id].name);return;}
                     int obj=alloc_obj(id);Value value=Value::of_ref(obj);
                     push_frame(ctor,&value,1);st->back().return_object=true;st->back().constructed=value;return;
                 }
@@ -281,7 +435,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             if constexpr(ProfileMethods)if(mm->native)VMS_EXEC(g_execution_profile).called(mm->cpu_profile);
             unsigned r4_cost=0;Value r4_expected;
             bool shortcut_allowed=!r4::state.active;
-            if(r4::state.active&&((site.flags>>1)||site.library_intrinsic)&&r4::state.cfg.profile=="optimized-v1") {
+            if(r4::state.active&&((site.flags>>1)||(site.library_intrinsic&&site.library_intrinsic!=LibStringDefaultBytes))&&r4::state.cfg.profile=="optimized-v1") {
                 // Synchronized library calls retain their complete Java
                 // frame/monitor and exact-fuel path in deterministic mode.
                 shortcut_allowed=!(mm->flags&0x0020)&&r4_shortcut_cost(mm,a,n,unsigned(r4::state.available(use_thread,r4_quantum)),r4_cost,r4_expected);
@@ -304,6 +458,10 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 }
             }
             if (shortcut_allowed && site.library_intrinsic) {
+#if J2ME_OPT_FAST_DISPATCH && J2ME_OPT_ASCII_SCAN && J2ME_OPT_LIBRARY_INDEX && !defined(J2ME_P61_PROF)
+                if(site.library_intrinsic==LibStringDefaultBytes && fr.method->byte_fold.invoke==-1)
+                    fr.method->byte_fold=prove_ascii_reverse_fold(*fr.method);
+#endif
                 const unsigned original_ops=library_intrinsic_ops(site.library_intrinsic);
                 const unsigned budget=unsigned(std::max(0,std::min(1023-(guard&1023),
                     (VMS_EXEC(g_slice_ms)<=4?250000:1000000)-guard)));
@@ -325,8 +483,24 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             if (mm->native && !(mm->flags & 0x0020) &&
                 VMS_CL(g_classes)[mm->class_id].name == "java/lang/System" &&
                 mm->name == "currentTimeMillis" && mm->desc == "()J") {
+                if(use_thread&&(fr.op_pc==102||fr.op_pc==248)) {
+                    auto& t=current_context();
+                    if(t.timer.replacement.ready_us) {
+                        int64_t now=0;
+                        if(speed_timer_replacement_compare(t,fr,now)) {
+                            push(Value::of_l(now));
+                            return;
+                        }
+                    }
+                }
                 ++VMS_EXEC(g_poll_calls);
                 if (site.time_gate == -1) {
+#if J2ME_OPT_ARRAY_PERIOD_POLL60
+                    if(!array_period_runtime::candidate(fr))site.array_period=1;
+#endif
+#if J2ME_OPT_GUARDED_CLOCK_YIELD || J2ME_OPT_GUARDED_CLOCK_YIELD60
+                    if(fr.op_pc!=7 || code.size()!=13)site.guarded_yield=1;
+#endif
                     auto constant = [&](int cp) -> int64_t {
                         return cp > 0 && cp < int(owner.cp.size()) && owner.cp[cp].tag == 5 ? owner.cp[cp].l : 0;
                     };
@@ -351,6 +525,17 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                         else if(fr.op_pc==7&&fr.pc==10)site.bounded_deadline=3;
                     }
                     auto gate = recognize_time_gate(code, fr.op_pc, fr.pc, constant, is_yield);
+                    if(gate.local>=0 && fr.method->name=="run" && fr.method->desc=="()V" &&
+                       !(fr.method->flags&0x0028) && fr.method->handlers.empty()) {
+                        gate.nested_frame_wait=nested_repaint_tick(code,fr.op_pc,gate,
+                            [&](int pc){return jvm_op_length(code,pc);},is_clock,
+                            [&](int cp,const char* name){
+                                std::string cls,n,d;
+                                return cp>0 && cp<int(owner.cp.size()) && owner.cp[cp].tag==10 &&
+                                    pacing_resolve_member(owner,cp,cls,n,d) && cls=="javax/microedition/lcdui/Canvas" &&
+                                    n==name && d=="()V";
+                            },constant);
+                    }
                     if(gate.local<0)gate=recognize_field_time_gate(code,fr.op_pc,fr.pc,constant,is_yield,is_clock,
                         is_long_static,[&](int pc){return jvm_op_length(code,pc);});
                     if(gate.local<0&&gate.static_field<0)gate=recognize_aliased_field_time_gate(code,fr.op_pc,fr.pc,constant,is_yield,is_clock,
@@ -366,6 +551,30 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                         },[&](int pc){return jvm_op_length(code,pc);},[&](int pc){
                             for(const auto& handler:fr.method->handlers)if(handler.pc==pc)return true;return false;
                         });
+                    if(gate.local<0&&gate.static_field<0&&fr.method->name=="run"&&fr.method->desc=="()V"&&
+                       !(fr.method->flags&0x0028)) {
+                        const int start=fr.op_pc-11,end=fr.op_pc+16;
+                        const bool caught=std::any_of(fr.method->handlers.begin(),fr.method->handlers.end(),
+                            [&](const auto& h){return (h.pc>=start&&h.pc<end)||(h.start<end&&h.end>start);});
+                        if(!caught)gate=recognize_guarded_absolute_time_gate(code,fr.op_pc,constant,is_clock,is_yield);
+                    }
+                    if(gate.ready_pc>=0) {
+                        const int ready=gate.ready_pc,end=ready+4;
+                        const bool handler_entry=std::any_of(fr.method->handlers.begin(),fr.method->handlers.end(),
+                            [&](const auto& h){return h.pc>=fr.op_pc&&h.pc<end;});
+                        if(fr.method->name!="run"||fr.method->desc!="()V"||(fr.method->flags&0x0028)||
+                           ready<=fr.op_pc||end>=int(code.size())||code[ready]!=0x09||code[ready+1]!=0xb8||
+                           !native_deadline_flow_safe(code,fr.op_pc,end,handler_entry,[&](int pc){return jvm_op_length(code,pc);})) {
+                            gate.ready_pc=-1;
+                        } else {
+                            const int cp=(int(code[ready+2])<<8)|code[ready+3];
+                            std::string cls,name,desc;
+                            if(cp<=0||cp>=int(owner.cp.size())||owner.cp[cp].tag!=10||
+                               !pacing_resolve_member(owner,cp,cls,name,desc)||cls!="java/lang/Thread"||
+                               name!="sleep"||desc!="(J)V")
+                                gate.ready_pc=-1;
+                        }
+                    }
                     site.time_gate = 0;
                     if (gate.local >= 0 || gate.static_field >= 0) {
                         fr.method->time_gates.push_back(gate);
@@ -380,9 +589,104 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                         if(local>=0)site.time_gate=-2-local;
                     }
                 }
+#if J2ME_OPT_GUARDED_CLOCK_YIELD || J2ME_OPT_GUARDED_CLOCK_YIELD60
+                if(site.guarded_yield!=1 &&
+                   ((J2ME_OPT_GUARDED_CLOCK_YIELD && VMS_EXEC(g_speed_cap)==0) ||
+                    (J2ME_OPT_GUARDED_CLOCK_YIELD60 && VMS_EXEC(g_speed_cap)==60 &&
+                     site.time_gate==0 && site.cooperative_poll==0 && site.pure_cfg_shape==2)))
+                    guarded_yield_clock(fr,site,use_thread,slice_deadline);
+#endif
+#if J2ME_OPT_CANVAS_DEADLINE_WAIT60
+                if(fr.sync_acquired && VMS_EXEC(g_speed_cap)==60 && (site.cooperative_poll>0 ||
+                   (site.canvas_yield_first!=1 && size_t(fr.pc)+1<code.size() &&
+                    code[fr.pc]==0x94 && code[fr.pc+1]==0x9d)))
+                    canvas_deadline_before_clock(fr,site,use_thread,slice_deadline);
+#endif
+#if J2ME_OPT_ELAPSED_YIELD60
+                if(VMS_EXEC(g_speed_cap)==60 && site.time_gate==0 && site.cooperative_poll==0 &&
+                   site.cached_elapsed==0 && size_t(fr.pc)+3<code.size() &&
+                   code[fr.pc]==0xb2 && code[fr.pc+3]==0x65)
+                    elapsed_yield_before_clock(fr,use_thread,slice_deadline);
+#endif
+#if J2ME_OPT_ARRAY_PERIOD_POLL60
+                if(VMS_EXEC(g_speed_cap)==60 && site.array_period!=1 && site.time_gate==0 &&
+                   site.cooperative_poll==0 && site.pure_cfg_shape==2)
+                    array_period_runtime::poll(fr,site,use_thread,slice_deadline);
+                if(VMS_EXEC(g_speed_cap)==60 && fr.op_pc>=10 && code[fr.op_pc-2]==0x2e &&
+                   code[fr.op_pc-1]==0x85 && site.time_gate==0 && site.cooperative_poll==0)
+                    array_period_runtime::poll_yield(fr,use_thread,slice_deadline);
+#endif
+#if J2ME_OPT_TIGHT_FIELD_CLOCK60
+                if(VMS_EXEC(g_speed_cap)==60 && site.time_gate==0 &&
+                   (((fr.op_pc==9 || fr.op_pc==10) && site.cooperative_poll==0) ||
+                    ((fr.op_pc==12 || fr.op_pc==13) && code[fr.op_pc-3]==0xb8 &&
+                     !current_context().owned_draws)))
+                    tight_field_clock_before_read(fr,use_thread,slice_deadline);
+#endif
+#if J2ME_OPT_DEADLINE_YIELD60
+                const auto callback_wait=deadline_callback&&st->size()==1&&fr.method==entry?boundary_kind:CallbackKind::None;
+                const bool shared_absolute=VMS_EXEC(g_speed_cap)==60&&use_thread&&callback_wait==CallbackKind::None&&
+                    fr.op_pc>=8&&size_t(fr.pc)+1<code.size()&&code[fr.op_pc-1]==0x61&&
+                    code[fr.pc]==0x94&&code[fr.pc+1]==0x9e&&site.cooperative_poll>0&&
+                    fr.method->cooperative_polls[size_t(site.cooperative_poll-1)].kind==14&&
+                    !fr.method->cooperative_polls[size_t(site.cooperative_poll-1)].sleep_disabled;
+                const int deadline_cap=VMS_EXEC(g_speed_cap);
+                const bool deadline_handled=(deadline_cap==60||(deadline_cap==30&&callback_wait==CallbackKind::Paint))&&
+                    site.time_gate==0&&site.cached_elapsed<=0&&
+                    site.bounded_deadline<=1&&size_t(fr.pc)+3<code.size()&&
+                    (shared_absolute||(callback_wait!=CallbackKind::None&&code[fr.pc]==0xb5&&code[fr.pc+3]==0x2a)||
+                     (use_thread&&(
+                       (code[fr.pc]>=0x1f&&code[fr.pc]<=0x21&&code[fr.pc+1]==0x65&&
+                        (code[fr.pc+2]==0xb2||code[fr.pc+2]==0x5c))||
+                       (callback_wait==CallbackKind::None&&site.cooperative_poll==0&&fr.op_pc==3&&
+                        code.size()==33&&code[6]==0x2a&&code[7]==0xb4&&code[19]==0x9c)||
+                       (callback_wait==CallbackKind::None&&site.cooperative_poll==0&&size_t(fr.pc)+17<code.size()&&
+                        code[fr.pc]==0x2a&&code[fr.pc+1]==0xb4&&code[fr.pc+17]==0x9b)||
+                       (code[fr.pc]==0xb2&&code[fr.pc+3]==0x65&&size_t(fr.pc)+4<code.size()&&code[fr.pc+4]==0xb2))))&&
+                    deadline_yield60_before_clock(fr,use_thread,callback_wait,callback_yield_pc,slice_deadline);
+                if(callback_wait!=CallbackKind::None)callback_yield_pc=-1;
+#endif
+#if J2ME_OPT_PUBLISHED_CLOCK60
+                const bool published_paint=boundary_kind==CallbackKind::Paint&&st->size()==1&&fr.method==entry;
+                const Frame* wrapped_caller=use_thread&&st->size()>=2&&fr.op_pc==0&&code.size()==4&&
+                    code[3]==0xad&&(*st)[st->size()-2].op_pc==10?&(*st)[st->size()-2]:nullptr;
+                const int published_cap=VMS_EXEC(g_speed_cap);
+                const bool paced_published_fields=published_cap==30&&published_paint&&
+                    VMS_EXEC(g_exec_ctx).published_paint_frame&&size_t(fr.pc)<code.size()&&code[fr.pc]==0xb5;
+                const bool published_wait=(published_cap==60||paced_published_fields)&&site.time_gate==0&&site.cached_elapsed<=0&&
+#if J2ME_OPT_DEADLINE_YIELD60
+                    !deadline_handled&&
+#endif
+                    site.bounded_deadline<=1&&(wrapped_caller||(size_t(fr.pc)+3<code.size()&&
+                    ((published_paint&&(code[fr.pc]==0x50||(code[fr.pc]==0xb5&&code[fr.pc+3]==0x2a)))||
+                     (use_thread&&fr.op_pc==16&&code[fr.pc]==0xb5))))&&
+                    published_clock60_before_read(fr,use_thread,published_paint,wrapped_caller,slice_deadline);
+#endif
+#if J2ME_OPT_PREUPDATE_CLOCK60
+                auto* preupdate_clock=use_thread&&VMS_EXEC(g_speed_cap)==60&&size_t(fr.pc)+1<code.size()&&
+                    ((code[fr.pc]==0x5c&&code[fr.pc+1]==0x40)||code[fr.pc]==0xb2||code[fr.pc]==0xb3)?
+                    preupdate_clock_before(fr):nullptr;
+#endif
                 int64_t now = game_current_ms();
-                if(site.cooperative_poll!=0)cooperative_poll_clock(fr,now,site,use_thread,slice_deadline);
+                if(use_thread&&fr.op_pc==32)delegated_repaint_clock(fr,now);
+#if J2ME_OPT_DEADLINE_YIELD60 && J2ME_OPT_PUBLISHED_CLOCK60
+                if(!deadline_handled&&!published_wait) {
+#elif J2ME_OPT_DEADLINE_YIELD60
+                if(!deadline_handled) {
+#elif J2ME_OPT_PUBLISHED_CLOCK60
+                if(!published_wait) {
+#endif
+                if(site.cooperative_poll!=0||fr.cooperative_poll.frame_paced)cooperative_poll_clock(fr,now,site,use_thread,slice_deadline);
+                else if(site.pure_cfg_shape!=2)pure_cfg_clock(fr,now,site,use_thread,slice_deadline);
+#if J2ME_OPT_DEADLINE_YIELD60 || J2ME_OPT_PUBLISHED_CLOCK60
+                }
+#endif
+                if(fr.op_pc==92&&!use_thread&&VMS_EXEC(g_speed_cap)==60&&
+                   VMS_EXEC(g_main_thread).serial_midlet_clock.completed_us)
+                    now=speed_serial_midlet_clock(fr,now);
                 auto& context = current_context();
+                speed_long_frame_clock(fr,now);
+                speed_local_sleep_clock(fr,now);
                 speed_compensated_clock(fr,now);
                 if(site.event_frame_sleep!=0)speed_event_frame_clock(fr,now,site);
                 if(site.rechecked_deadline!=0)speed_rechecked_clock(fr,now,site);
@@ -391,12 +695,17 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                    !fr.locals.empty()&&fr.locals[0].ref==VMS_RS(g_current)&&VMS_RS(g_current)==VMS_RS(g_shown)&&
                    site.residual_sleep!=1)
                     site.residual_sleep=speed_residual_clock(fr,now)?2:1;
-                if(!site.frame_wait&&!speed_frame_wait_clock(fr,now))site.frame_wait=1;
+                speed_frame_wait_clock_cached(fr,now,site);
+                if(fr.op_pc==0&&code.size()==4&&use_thread&&VMS_EXEC(g_speed_cap)==60)
+                    speed_frame_wait_simple_clock(fr,now);
+                if(fr.op_pc==7&&code.size()==13&&use_thread&&speed_period_us())
+                    speed_frame_wait_wrapped_clock(fr,now);
                 if(speed_period_us() && VMS_RS(g_paint_depth)==0) {
                     int stored=field_clock_store(code,fr.pc);
                     if(stored<0)for(const auto& gate:fr.method->time_gates)
                         if(gate.static_field>=0&&gate.anchor_clock_pc==fr.op_pc){stored=gate.static_field;break;}
-                    if(stored>=0)context.field_gate_anchor.record(fr.method,fr.op_pc,stored,now,paint_clock_us(),context.owned_draws);
+                    if(stored>=0&&(VMS_EXEC(g_speed_cap)!=60||!keep_field_canvas_gate_anchor(fr,context,owner,stored)))
+                        context.field_gate_anchor.record(fr.method,fr.op_pc,stored,now,paint_clock_us(),context.owned_draws);
                 }
                 if(!r4::state.active&&VMS_EXEC(g_can_suspend)&&VMS_RS(g_paint_depth)==0&&
                    (VMS_EXEC(g_speed_cap)==0||site.bounded_deadline>1)) {
@@ -478,11 +787,20 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                         }
                     }
                 } else if(site.time_gate<=-2||site.bounded_deadline>1)context.native_deadline.reset();
-                if (!r4::state.active && site.time_gate > 0 && VMS_RS(g_paint_depth) == 0) {
+                if (!r4::state.active && site.time_gate > 0 && VMS_RS(g_paint_depth) == 0 &&
+                    !sync_canvas_poll_owns_yield(context,fr)) {
                     const auto gate = fr.method->time_gates[site.time_gate-1];
                     const int gate_pc=gate.site_pc>=0?gate.site_pc:fr.op_pc;
                     bool valid=gate.local>=0 && gate.local<int(fr.locals.size()) && fr.locals[gate.local].is_long;
                     int64_t previous=valid?fr.locals[gate.local].l:0;
+                    if(gate.guarded_absolute) {
+                        const auto& draw=VMS_DIAG(g_p1);
+                        valid=valid&&previous>0&&previous<=now&&draw.completed_id==draw.request_id&&
+                            draw.completed_first_id==draw.completed_id&&!VMS_RS(g_repaint)&&field_canvas_gate_live(fr,context);
+                        if(!valid&&VMS_EXEC(g_speed_cap)==60&&context.auto_fps.verified_gate_seen&&
+                           context.auto_fps.gate_method==fr.method&&context.auto_fps.gate_pc==gate_pc)
+                            speed_invalidate_group(context);
+                    }
                     if(gate.static_field>=0) {
                         // The field must still contain this thread's own
                         // anchor, followed by its completed drawing. Merely
@@ -498,8 +816,16 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                             valid=field && field->is_static && field->desc=="J";
                             if(valid)previous=VMS_CL(g_classes)[field->owner].statics[field->slot].l;
                         }
-                        valid=valid && context.field_gate_anchor.owns(fr.method,gate,previous,paint_clock_us(),context.owned_draws);
-                        if(!valid && context.auto_fps.verified_gate_seen && context.auto_fps.gate_method==fr.method &&
+                        const auto& anchor=context.field_gate_anchor;
+                        const int64_t host=paint_clock_us();
+                        // A repaint request can still be waiting for its first
+                        // normal Java yield. Leave the old certificate alone
+                        // until this request actually completes and presents.
+                        const bool pending=valid&&fr.method->handlers.empty()&&fr.op_pc==gate.site_pc&&anchor.draws==context.owned_draws&&
+                            anchor.matches(fr.method,gate,previous,host)&&field_canvas_gate_pending(context)&&
+                            field_canvas_gate_live(fr,context);
+                        valid=valid && anchor.owns(fr.method,gate,previous,host,context.owned_draws);
+                        if(!valid && !pending && context.auto_fps.verified_gate_seen && context.auto_fps.gate_method==fr.method &&
                            context.auto_fps.gate_pc==gate_pc)speed_invalidate_group(context);
                     }
                     if (valid) {
@@ -517,9 +843,36 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                             if(previous==context.auto_fps.gate_previous)context.auto_fps.group_open=false;
                             if(VMS_EXEC(g_can_suspend)) {VMS_EXEC(g_speed_frame_open)=true;VMS_EXEC(g_yield)=true;}
                         }
-                        if (context.poll_gate.observe(fr.method, gate_pc, previous, gate.millis, now,
-                                                      context.owned_draws > 0) && speed_period_us())
+                        auto certify_frame = [&] {
+                            if (!speed_period_us()) return;
+                            if (gate.nested_frame_wait && VMS_EXEC(g_speed_cap)==60) {
+                                const int canvas=VMS_RS(g_current);
+                                const bool same_canvas=use_thread && VMS_EXEC(g_can_suspend) &&
+                                    VMS_EXEC(g_running_thread)==&context && VMS_EXEC(g_active_stack)==&context.frames &&
+                                    canvas>0 && canvas==VMS_RS(g_shown) &&
+                                    VMS_DIAG(g_p1).draw_canvas==resource_key_of(canvas) &&
+                                    !fr.locals.empty() && fr.locals[0].ref==canvas;
+                                if (!same_canvas || VMS_EXEC(g_speed_budget_owner)!=&context) {
+                                    // Invalidating an earlier mistaken certificate releases its budget
+                                    // owner until the next paint. It cannot re-earn that certificate
+                                    // in the gap whose repeated tick already disproved it.
+                                    const auto& tick=context.nested_tick;
+                                    if (same_canvas && !VMS_EXEC(g_speed_budget_owner) && tick.method==fr.method &&
+                                        tick.site==gate_pc && tick.canvas==canvas && tick.multiple &&
+                                        tick.owner_draws==context.owned_draws && tick.all_draws==VMS_DIAG(g_p1).draw_id)
+                                        return;
+                                    context.nested_tick.reject();
+                                }
+                                else if (context.nested_tick.subframe(fr.method,gate_pc,canvas,context.owned_draws,
+                                                                    VMS_DIAG(g_p1).draw_id,previous)) {
+                                    if (same_site && context.auto_fps.verified_gate_seen) speed_invalidate_group(context);
+                                    return;
+                                }
+                            }
                             speed_certified_gate(context,fr.method,gate_pc,previous,gate.millis);
+                        };
+                        if (context.poll_gate.observe(fr.method, gate_pc, previous, gate.millis, now,
+                                                      context.owned_draws > 0)) certify_frame();
                         const bool paced_verified = speed_period_us() && &context==VMS_EXEC(g_speed_budget_owner) &&
                             context.auto_fps.verified_gate_seen && context.auto_fps.stable>=5 && same_site;
                         const int64_t nap = context.poll_gate.wait_us(now, VMS_EXEC(g_game_clock).scale, J2ME_OPT_POLL_MARGIN && paced_verified);
@@ -543,13 +896,28 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                                 // returned to Java must register that ready
                                 // cycle too, instead of borrowing its old group.
                                 if(now>=context.poll_gate.deadline_ms
-                                   && context.poll_gate.observe(fr.method,gate_pc,previous,gate.millis,now,context.owned_draws>0)
-                                   && speed_period_us())
-                                    speed_certified_gate(context,fr.method,gate_pc,previous,gate.millis);
+                                   && context.poll_gate.observe(fr.method,gate_pc,previous,gate.millis,now,context.owned_draws>0))
+                                    certify_frame();
                             }
                         }
                     }
                 }
+                counter_gate_clock(fr,now);
+#if J2ME_OPT_PREUPDATE_CLOCK60
+                if(preupdate_clock)preupdate_clock_sample(fr,*preupdate_clock,now);
+#endif
+                if(fr.op_pc==242&&fr.midlet_step_updated){
+                    // The same initialized class supplies the anchor and period.
+                    // Decline if Java could yield before the update count is stored.
+                    const int limit=VMS_EXEC(g_slice_ms)<=4?250000:1000000;
+                    if(!VMS_EXEC(g_yield)&&!VMS_EXEC(g_thrown)&&(guard&1023)<=1011&&guard<=limit-12)
+                        now=speed_midlet_frame_clock(fr,now);
+                    else fr.midlet_step_updated=false;
+                }
+                if(context.local_sleep_gate.active&&context.local_sleep_gate.pattern.yield_deadline())
+                    now=speed_local_yield_compare(fr,now);
+                sync_canvas_poll_clock(fr,now);
+                if(fr.op_pc==456||fr.op_pc==112)forwarded_canvas_clock(fr,now);
                 push(Value::of_l(now));
                 return;
             }
@@ -564,7 +932,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 }
             }
             if (mm->native) {
-                if(service_repaints_wait_event(mm,n?a[0].ref:0)){
+                if(service_repaints_wait_startup(mm,n?a[0].ref:0)||service_repaints_wait_event(mm,n?a[0].ref:0)){
                     // No native/paint work has begun. Preserve this exact
                     // invocation and receiver until the event callback returns.
                     for(int i=0;i<n;++i)push(a[i]);
@@ -593,18 +961,35 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                     }
                 }
                 bool previous_suspend=VMS_EXEC(g_can_suspend);
+#if J2ME_OPT_DEADLINE_YIELD60
+                const int callback_cap=VMS_EXEC(g_speed_cap);
+                const bool original_callback_yield=deadline_callback&&
+                    (callback_cap==60||(callback_cap==30&&boundary_kind==CallbackKind::Paint))&&
+                    st->size()==1&&fr.method==entry&&!native_lock&&is_static&&n==0&&mm->name=="yield"&&
+                    mm->desc=="()V"&&VMS_CL(g_classes)[mm->class_id].name=="java/lang/Thread";
+#endif
                 if(native_lock)VMS_EXEC(g_can_suspend)=false;
                 call_native(mm, nf);
                 VMS_EXEC(g_can_suspend)=previous_suspend;
                 if (native_lock) monitor_exit(native_lock);
                 if (current_context().unhandled) { int ref = current_context().unhandled; current_context().unhandled = 0; throw_ref(ref); }
                 if (VMS_EXEC(g_thrown)) return;
+#if J2ME_OPT_DEADLINE_YIELD60
+                if(original_callback_yield&&st->size()==1&&st->back().method==entry)callback_yield_pc=nf.op_pc;
+#endif
                 if (!is_void && !nf.stack.empty()) push(nf.stack.back());
-            } else {push_frame(mm,a,n);m3g_cpu_raster_bridge::open_frame(st->back());}
+            } else {
+                if((use_thread||(g_timer_clock_owner&&g_timer_clock_owner->timer.draw.fixed_rate_delegate))&&
+                   n==2&&VMS_EXEC(g_speed_cap)==60&&mm->name=="add"&&
+                   mm->desc=="(Ljava/util/TimerTask;)V")
+                    speed_timer_replacement_add(*st,*mm,a[0].ref,a[1].ref);
+                push_frame(mm,a,n);m3g_cpu_raster_bridge::open_frame(st->back());
+            }
         };
         if (op == 196) {
             op = u8();
             int idx = u16();
+            if (idx < 0 || (size_t)idx >= fr.locals.size()) { throw_new("java/lang/ArrayIndexOutOfBoundsException", "local"); continue; }
             if (op == 132) { int d = s16(); fr.locals[idx].i = int_bits((uint32_t)fr.locals[idx].i + (uint32_t)d); }
             else if (op == 21 || op == 22 || op == 23 || op == 24 || op == 25) push(fr.locals[idx]);
             else if (op == 54 || op == 55 || op == 56 || op == 57 || op == 58) fr.locals[idx] = pop();
@@ -632,34 +1017,91 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             push(e.tag == 5 || e.tag == 6 ? Value::of_l(e.l) : Value::of_l((int64_t)e.a));
             break;
         }
-        case 21: case 22: case 23: case 24: case 25: push(fr.locals[u8()]); break;
-        case 26: case 27: case 28: case 29: push(fr.locals[op - 26]); break;
-        case 30: case 31: case 32: case 33: push(fr.locals[op - 30]); break;
-        case 34: case 35: case 36: case 37: push(fr.locals[op - 34]); break;
-        case 38: case 39: case 40: case 41: push(fr.locals[op - 38]); break;
-        case 42: case 43: case 44: case 45: push(fr.locals[op - 42]); break;
+        case 21: case 22: case 23: case 24: case 25: {
+            int idx = u8();
+            if (idx < 0 || (size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else push(fr.locals[idx]);
+            break;
+        }
+        case 26: case 27: case 28: case 29: {
+            int idx = op - 26;
+            if ((size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else push(fr.locals[idx]);
+            break;
+        }
+        case 30: case 31: case 32: case 33: {
+            int idx = op - 30;
+            if ((size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else push(fr.locals[idx]);
+            break;
+        }
+        case 34: case 35: case 36: case 37: {
+            int idx = op - 34;
+            if ((size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else push(fr.locals[idx]);
+            break;
+        }
+        case 38: case 39: case 40: case 41: {
+            int idx = op - 38;
+            if ((size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else push(fr.locals[idx]);
+            break;
+        }
+        case 42: case 43: case 44: case 45: {
+            int idx = op - 42;
+            if ((size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else push(fr.locals[idx]);
+            break;
+        }
         case 46: case 47: case 48: case 49: case 50: case 51: case 52: case 53: {
             int idx = pop().i, ref = pop().ref;
-            if (!ref) { throw_new("java/lang/NullPointerException", "aload"); break; }
+            if (ref <= 0 || (size_t)ref >= VMS_HEAP(g_heap).size()) { throw_new("java/lang/NullPointerException", "aload"); break; }
             if (idx < 0 || idx >= (int)VMS_HEAP(g_heap)[ref].elems.size()) { throw_new("java/lang/ArrayIndexOutOfBoundsException", "aload"); break; }
             push(VMS_HEAP(g_heap)[ref].elems.get(idx));
             break;
         }
-        case 54: case 55: case 56: case 57: case 58: fr.locals[u8()] = pop(); break;
-        case 59: case 60: case 61: case 62: fr.locals[op - 59] = pop(); break;
-        case 63: case 64: case 65: case 66: fr.locals[op - 63] = pop(); break;
-        case 67: case 68: case 69: case 70: fr.locals[op - 67] = pop(); break;
-        case 71: case 72: case 73: case 74: fr.locals[op - 71] = pop(); break;
-        case 75: case 76: case 77: case 78: fr.locals[op - 75] = pop(); break;
+        case 54: case 55: case 56: case 57: case 58: {
+            int idx = u8();
+            if (idx < 0 || (size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else fr.locals[idx] = pop();
+            break;
+        }
+        case 59: case 60: case 61: case 62: {
+            int idx = op - 59;
+            if ((size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else fr.locals[idx] = pop();
+            break;
+        }
+        case 63: case 64: case 65: case 66: {
+            int idx = op - 63;
+            if ((size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else fr.locals[idx] = pop();
+            break;
+        }
+        case 67: case 68: case 69: case 70: {
+            int idx = op - 67;
+            if ((size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else fr.locals[idx] = pop();
+            break;
+        }
+        case 71: case 72: case 73: case 74: {
+            int idx = op - 71;
+            if ((size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else fr.locals[idx] = pop();
+            break;
+        }
+        case 75: case 76: case 77: case 78: {
+            int idx = op - 75;
+            if ((size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else fr.locals[idx] = pop();
+            break;
+        }
         case 79: case 80: case 81: case 82: case 83: case 84: case 85: case 86: {
             Value v = pop(); int idx = pop().i, ref = pop().ref;
-            if (!ref) { throw_new("java/lang/NullPointerException", "astore"); break; }
+            if (ref <= 0 || (size_t)ref >= VMS_HEAP(g_heap).size()) { throw_new("java/lang/NullPointerException", "astore"); break; }
             if (idx < 0 || idx >= (int)VMS_HEAP(g_heap)[ref].elems.size()) { throw_new("java/lang/ArrayIndexOutOfBoundsException", "astore"); break; }
             if (op == 83 && !type_compatible(v.ref, component_type(VMS_HEAP(g_heap)[ref].array_desc))) { throw_new("java/lang/ArrayStoreException", "aastore"); break; }
-            if (op == 84) v.i = VMS_HEAP(g_heap)[ref].array_desc == "[Z" ? (v.i & 1) : (int8_t)v.i;
-            else if (op == 85) v.i = (uint16_t)v.i;
-            else if (op == 86) v.i = (int16_t)v.i;
-            VMS_HEAP(g_heap)[ref].elems.set(idx, v);
+            store_array_element(VMS_HEAP(g_heap)[ref], size_t(idx), op, v);
             break;
         }
         case 87: pop(); break;
@@ -693,7 +1135,15 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         case 98: { float b = bits_f(pop().i), a = bits_f(pop().i); push(Value::of_i(f_bits(a + b))); break; }
         case 99: { double b = bits_d(as_long(pop())), a = bits_d(as_long(pop())); push(Value::of_l(d_bits(a + b))); break; }
         case 100: { int b = pop().i, a = pop().i; push(Value::of_i(int_bits((uint32_t)a - (uint32_t)b))); break; }
-        case 101: { int64_t b = as_long(pop()), a = as_long(pop()); push(Value::of_l(speed_compensated_subtract(fr,a,b,long_bits((uint64_t)a - (uint64_t)b)))); break; }
+        case 101: {
+            const Value right=pop(),left=pop();
+            const int64_t a=as_long(left),b=as_long(right);
+            int64_t result=speed_compensated_subtract(fr,a,b,long_bits(uint64_t(a)-uint64_t(b)));
+            if(current_context().sync_sleep_feedback.waited_us)
+                result=speed_sync_sleep_feedback_subtract(fr,a,b,result);
+            push(Value::of_l(speed_repeat_sync_budget(fr,left,right,result)));
+            break;
+        }
         case 102: { float b = bits_f(pop().i), a = bits_f(pop().i); push(Value::of_i(f_bits(a - b))); break; }
         case 103: { double b = bits_d(as_long(pop())), a = bits_d(as_long(pop())); push(Value::of_l(d_bits(a - b))); break; }
         case 104: { int b = pop().i, a = pop().i; push(Value::of_i(int_bits((uint32_t)a * (uint32_t)b))); break; }
@@ -724,7 +1174,12 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         case 129: { int64_t b = as_long(pop()), a = as_long(pop()); push(Value::of_l(a | b)); break; }
         case 130: { int b = pop().i, a = pop().i; push(Value::of_i(a ^ b)); break; }
         case 131: { int64_t b = as_long(pop()), a = as_long(pop()); push(Value::of_l(a ^ b)); break; }
-        case 132: { int idx = u8(); fr.locals[idx].i = int_bits((uint32_t)fr.locals[idx].i + (uint32_t)(int32_t)(int8_t)u8()); break; }
+        case 132: {
+            int idx = u8(); int32_t d = (int32_t)(int8_t)u8();
+            if (idx < 0 || (size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else fr.locals[idx].i = int_bits((uint32_t)fr.locals[idx].i + (uint32_t)d);
+            break;
+        }
         case 133: push(Value::of_l(pop().i)); break;
         case 134: push(Value::of_i(f_bits((float)pop().i))); break;
         case 135: push(Value::of_l(d_bits((double)pop().i))); break;
@@ -740,17 +1195,76 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         case 145: push(Value::of_i((int8_t)pop().i)); break;
         case 146: push(Value::of_i((uint16_t)pop().i)); break;
         case 147: push(Value::of_i((int16_t)pop().i)); break;
-        case 148: { int64_t b = as_long(pop()), a = as_long(pop()); push(Value::of_i(a > b ? 1 : a < b ? -1 : 0)); break; }
+        case 148: {
+            const Value right=pop(),left=pop();
+#if J2ME_OPT_PUBLISHED_CLOCK60
+            const int64_t b=as_long(right),a=VMS_EXEC(g_exec_ctx).published_paint_frame?
+                published_paint_compare(fr,fr.op_pc,left,right):as_long(left);
+#else
+            const int64_t b=as_long(right),a=as_long(left);
+#endif
+            const bool buffer_due=current_context().buffer_frame.poll_gate==fr.op_pc&&a<=b&&
+                left.is_long&&right.is_long&&buffer_poll_due(fr,a,b);
+            const bool due=(fr.op_pc==17&&a<=b&&speed_repaint_deadline_compare(fr,left,right))||
+                (fr.op_pc==65&&a<b&&wrapped_repaint_gate_compare(fr,fr.op_pc,left,right));
+            const bool static_due=fr.op_pc==45&&current_context().long_frame_sleep.pattern.static_repaint_deadline()&&
+                speed_repaint_deadline_compare(fr,left,right);
+            const bool poll_due=current_context().local_sleep_gate.pattern.published_repaint()&&
+                speed_published_repaint_compare(fr,fr.op_pc,left,right);
+            const bool serial_due=fr.op_pc==53&&a<b&&
+                VMS_EXEC(g_main_thread).serial_midlet_clock.enqueue_first()&&
+                speed_serial_prepaint_compare(fr,left,right);
+            const bool serial_canvas_due=(fr.op_pc==22||fr.op_pc==37||fr.op_pc==107||fr.op_pc==152)&&a<b&&speed_serial_canvas_compare(fr,left,right);
+            const bool elapsed_due=fr.op_pc==111&&a<b&&speed_elapsed_repaint_compare(fr,left,right);
+            const bool paint_schedule_due=fr.op_pc==42&&a>=b&&speed_paint_schedule_compare(fr,left,right);
+            const bool buffer_clock_due=fr.op_pc==20&&speed_buffer_clock_poll_compare(fr,left,right);
+            const bool inline_buffer_due=current_context().buffer_frame.inline_compare==fr.op_pc&&
+                speed_buffer_inline_clock_poll_compare(fr,left,right);
+            const bool counted_due=fr.op_pc==63&&a<b&&speed_counted_repaint_compare(fr,left,right);
+            const bool ack_due=fr.op_pc==935&&speed_locked_ack_compare(fr,fr.op_pc,left,right);
+            const bool tick_due=(fr.op_pc==304||fr.op_pc==502)&&a<b&&speed_fixed_tick_batch_compare(fr,left,right);
+            const bool array_due=fr.op_pc==61&&speed_array_ack_compare(fr,fr.op_pc,left,right);
+            const bool sync_poll_due=sync_canvas_poll_compare(fr,fr.op_pc,left,right);
+            const bool forwarded_due=(fr.op_pc==490||fr.op_pc==146)&&forwarded_canvas_compare(fr,left,right);
+            const bool delegated_due=fr.op_pc==45&&delegated_repaint_compare(fr,left,right);
+            const bool reached_deadline=tick_due||elapsed_due||counted_due||buffer_clock_due||inline_buffer_due||
+                poll_due||serial_due||serial_canvas_due||ack_due||array_due||sync_poll_due||delegated_due||forwarded_due||(static_due&&a<b);
+            const int result=paint_schedule_due?-1:sync_poll_due&&fr.method->sync_canvas_poll_pattern.kind==
+                SyncCanvasPollPattern::Kind::PriorSleepElapsed?1:
+                sync_poll_due&&fr.method->sync_canvas_poll_pattern.strict_exit?-1:
+                reached_deadline?0:(a>b||due||buffer_due)?1:a<b?-1:0;
+            push(Value::of_i((fr.op_pc==137||fr.op_pc==359)&&current_context().repeated_frame_sleep.request&&left.is_long&&right.is_long?
+                speed_repeat_frame_compare(fr,a,b,result):result));break;
+        }
         case 149: { float b = bits_f(pop().i), a = bits_f(pop().i); push(Value::of_i(fcmp(a, b, -1))); break; }
         case 150: { float b = bits_f(pop().i), a = bits_f(pop().i); push(Value::of_i(fcmp(a, b, 1))); break; }
         case 151: { double b = bits_d(as_long(pop())), a = bits_d(as_long(pop())); push(Value::of_i(dcmp(a, b, -1))); break; }
         case 152: { double b = bits_d(as_long(pop())), a = bits_d(as_long(pop())); push(Value::of_i(dcmp(a, b, 1))); break; }
         case 153: { int off = s16(); if (pop().i == 0) branch(off); break; }
         case 154: { int off = s16(); if (pop().i != 0) branch(off); break; }
-        case 155: { int off = s16(); if (pop().i < 0) branch(off); break; }
-        case 156: { int off = s16(); int v=pop().i; if (fr.method->cached_elapsed_gates.empty()?v>=0:speed_cached_elapsed_branch(fr,fr.op_pc,v)) branch(off); break; }
+        case 155: {
+            int off = s16();
+            int v=pop().i;
+            if(fr.method->counter_gate)counter_gate_branch(fr,fr.op_pc,v);
+            if(v<0) {
+                branch(off);
+#if J2ME_OPT_HIDDEN_CANVAS_IDLE60
+                if (use_thread && hidden_canvas_static_backedge(fr) &&
+                    hidden_canvas_idle_checkpoint(current_context(), fr)) VMS_EXEC(g_yield) = true;
+#endif
+            }
+            break;
+        }
+        case 156: {
+            int off=s16(),v=pop().i;
+            const bool take=fr.method->cached_elapsed_gates.empty()?v>=0:speed_cached_elapsed_branch(fr,fr.op_pc,v);
+            const bool early=(fr.op_pc==205||fr.op_pc==43||fr.op_pc==56||fr.op_pc==64||fr.op_pc==75||fr.op_pc==78||
+                fr.op_pc==94||fr.op_pc==104)&&speed_board_frame_gate_compare(fr,v);
+            if(take||early)branch(off);
+            break;
+        }
         case 157: { int off = s16(); int v=pop().i; if (fr.method->has_rechecked_deadline)v=speed_rechecked_branch(fr,fr.op_pc,v); if (v > 0) branch(off); break; }
-        case 158: { int off = s16(); int v=pop().i; if (fr.method->has_rechecked_deadline)v=speed_rechecked_branch(fr,fr.op_pc,v); if (v <= 0) branch(off); break; }
+        case 158: { int off = s16(); int v=pop().i; if (fr.method->has_rechecked_deadline)v=speed_rechecked_branch(fr,fr.op_pc,v); if (v <= 0 || (fr.op_pc==11&&owned_static_deadline_elapsed(fr))) branch(off); break; }
         case 159: { int off = s16(); int b = pop().i, a = pop().i; if (a == b) branch(off); break; }
         case 160: { int off = s16(); int b = pop().i, a = pop().i; if (a != b) branch(off); break; }
         case 161: { int off = s16(); int b = pop().i, a = pop().i; if (a < b) branch(off); break; }
@@ -759,7 +1273,12 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         case 164: { int off = s16(); int b = pop().i, a = pop().i; if (a <= b) branch(off); break; }
         case 165: { int off = s16(); int b = pop().ref, a = pop().ref; if (a == b) branch(off); break; }
         case 166: { int off = s16(); int b = pop().ref, a = pop().ref; if (a != b) branch(off); break; }
-        case 167: branch(s16()); break;
+        case 167:
+            branch(s16());
+#if J2ME_OPT_LOADER_RETRY60
+            if (use_thread && st->size() == 1 && fr.op_pc == 20) loader_retry60_after_log(current_context(), fr);
+#endif
+            break;
         case 170: {
             int base = fr.op_pc, index = base + 1; while (index % 4) ++index;
             fr.pc = index;
@@ -785,12 +1304,22 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             fr.pc = base + off;
             break;
         }
-        case 172: case 173: case 174: case 175: case 176: m3g_cpu_raster_bridge::close_frame(st->back()); p1_snapshot(current_context(),st->back(),st->size()); result = pop(); complete_class_initialization(st->back(),true); release_frame_monitor(st->back()); st->pop_back(); if (st->empty()) return result; st->back().stack.push_back(result); break;
+        case 172: case 173: case 174: case 175: case 176: {
+#if J2ME_OPT_LOADER_RETRY60
+            if (use_thread && st->size() == 2) {
+                auto& retry = current_context().loader_retry60;
+                if (retry.failures && (*st)[0].method == retry.method && (*st)[0].op_pc == 8 && (*st)[0].pc == 11) {
+                    retry.failures = 0;
+                }
+            }
+#endif
+            m3g_cpu_raster_bridge::close_frame(st->back()); p1_snapshot(current_context(),st->back(),st->size()); result = pop(); startup_frame_finished(st->back(),true); complete_class_initialization(st->back(),true); release_frame_monitor(st->back()); st->pop_back(); if (st->empty()) return result; st->back().stack.push_back(result); break;
+        }
         case 177: {
             m3g_cpu_raster_bridge::close_frame(st->back());
             p1_snapshot(current_context(),st->back(),st->size());
             bool object=st->back().return_object;Value value=st->back().constructed;
-            complete_class_initialization(st->back(),true);release_frame_monitor(st->back());st->pop_back();
+            startup_frame_finished(st->back(),true);complete_class_initialization(st->back(),true);release_frame_monitor(st->back());st->pop_back();
             if(st->empty())return object?value:Value{};
             if(object)st->back().stack.push_back(value);
             break;
@@ -803,15 +1332,19 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 std::string ocn, fn, desc; resolve_member(owner, idx, ocn, fn, desc);
                 cid = ensure_class(ocn);
                 Field* f = find_field(cid, fn, desc);
+                if (!f && op == 178 && (f = find_superinterface_field_after_miss(cid, fn, desc))) p123_note_iface_field(ocn, fn, desc, f->owner);
                 if (!f) die("missing field " + ocn + "." + fn);
                 slot = f->slot; cid = f->owner;
                 site.kind = 1; site.a = cid; site.b = slot;
             }
             if(op==178 && !initialize(cid)){if(!VMS_EXEC(g_thrown))(*st)[frame_index].pc=(*st)[frame_index].op_pc;break;}
-            if (op == 178) push(VMS_CL(g_classes)[cid].statics[slot]);
-            else {
+            if (op == 178) {
+                if (slot < 0 || (size_t)slot >= VMS_CL(g_classes)[cid].statics.size()) { throw_new("java/lang/ArrayIndexOutOfBoundsException", "getstatic"); break; }
+                push(VMS_CL(g_classes)[cid].statics[slot]);
+            } else {
                 int ref = pop().ref;
-                if (!ref) { throw_new("java/lang/NullPointerException", "getfield"); break; }
+                if (ref <= 0 || (size_t)ref >= VMS_HEAP(g_heap).size()) { throw_new("java/lang/NullPointerException", "getfield"); break; }
+                if (slot < 0 || (size_t)slot >= VMS_HEAP(g_heap)[ref].fields.size()) { throw_new("java/lang/ArrayIndexOutOfBoundsException", "getfield"); break; }
                 push(VMS_HEAP(g_heap)[ref].fields[slot]);
             }
             break;
@@ -824,23 +1357,42 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 std::string ocn, fn, desc; resolve_member(owner, idx, ocn, fn, desc);
                 cid = ensure_class(ocn);
                 Field* f = find_field(cid, fn, desc);
+                if (!f && op == 179 && (f = find_superinterface_field_after_miss(cid, fn, desc))) p123_note_iface_field(ocn, fn, desc, f->owner);
                 if (!f) die("missing field " + ocn + "." + fn);
                 slot = f->slot; cid = f->owner;
                 site.kind = 1; site.a = cid; site.b = slot;
             }
             if(op==179 && !initialize(cid)){if(!VMS_EXEC(g_thrown))(*st)[frame_index].pc=(*st)[frame_index].op_pc;break;}
             Value v = pop();
-            if (op == 179) VMS_CL(g_classes)[cid].statics[slot] = v;
-            else {
+            if (op == 179) {
+                if (slot < 0 || (size_t)slot >= VMS_CL(g_classes)[cid].statics.size()) { throw_new("java/lang/ArrayIndexOutOfBoundsException", "putstatic"); break; }
+                if(counter_gate_watched_static(cid,slot))counter_gate_cancel(*g_counter_gate_owner);VMS_CL(g_classes)[cid].statics[slot] = v;
+            } else {
                 int ref = pop().ref;
-                if (!ref) { throw_new("java/lang/NullPointerException", "putfield"); break; }
+                if (ref <= 0 || (size_t)ref >= VMS_HEAP(g_heap).size()) { throw_new("java/lang/NullPointerException", "putfield"); break; }
+                if (slot < 0 || (size_t)slot >= VMS_HEAP(g_heap)[ref].fields.size()) { throw_new("java/lang/ArrayIndexOutOfBoundsException", "putfield"); break; }
                 if (VMS_HEAP(g_heap)[ref].indexed_key) ++VMS_NATIVE(g_index_key_epoch);
                 VMS_HEAP(g_heap)[ref].fields[slot] = v;
+                if(fr.op_pc==63&&VMS_EXEC(g_exec_ctx).paint_schedule_owner)speed_paint_schedule_store(*st,fr,ref,slot,v);
             }
             break;
         }
-        case 182: do_invoke(u16(), false, false, true); break;
-        case 183: do_invoke(u16(), false, false, false); break;
+        case 182:
+            if(use_thread&&code.size()==250&&(fr.op_pc==128||fr.op_pc==160)) {
+                auto& t=current_context();
+                if(t.wait_frame.method==fr.method&&t.wait_frame.pattern.wrapped.async())
+                    speed_frame_wait_cancel_request(t);
+            }
+            do_invoke(u16(), false, false, true);
+            break;
+        case 183:
+            if(use_thread&&(fr.op_pc==173||fr.op_pc==441)){
+                const auto& movement=current_context().wait_frame.pattern.movement;
+                if(fr.op_pc==movement.step_pc)speed_frame_wait_movement_sample(fr);
+                else if(fr.op_pc==movement.draw_pc)speed_frame_wait_movement_draw(fr);
+            }
+            do_invoke(u16(), false, false, false);
+            break;
         case 184: do_invoke(u16(), true, false, false); break;
         case 185: do_invoke(u16(), false, true, true); break;
         case 187: {
@@ -854,13 +1406,35 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             if (op == 189) { desc = cp_class(owner, u16()); desc = desc[0] == '[' ? "[" + desc : "[L" + desc + ";"; }
             else { int atype = u8(); const char* types = "ZCFDBSIJ"; if (atype < 4 || atype > 11) die("invalid newarray type"); desc = std::string("[") + types[atype - 4]; }
             if (n < 0) { throw_new("java/lang/NegativeArraySizeException", "newarray"); break; }
+#if J2ME_OPT_FAST_DISPATCH && !defined(J2ME_P61_PROF)
+            if(!ProfileMethods&&!r4::state.active&&op==188&&desc=="[I"&&n>0&&n<=32&&
+               size_t(fr.pc)<code.size()&&code[fr.pc]==89&&fr.method->handlers.empty()&&
+               VMS_NATIVE(g_native_jit).enabled&&VMS_NATIVE(g_native_jit).available) {
+                auto& sites=fr.method->int_scratch_sites;
+                auto it=std::find_if(sites.begin(),sites.end(),[&](const auto& p){return p.site==fr.op_pc;});
+                if(it==sites.end()&&sites.size()<8) {
+                    private_int_scratch::Plan p;p.site=fr.op_pc;
+                    private_int_scratch::prove(code,fr.op_pc,fr.method->max_locals,p);
+                    sites.push_back(p);it=sites.end()-1;
+                }
+                if(it!=sites.end()&&it->size==n&&size_t(it->local)<fr.locals.size()&&
+                   fr.stack.size()+4<=fr.method->max_stack) {
+                    const bool fuse_initializer=remaining>it->extra_ops();
+                    const auto array=Value::of_ref(private_int_array(fr,*it,fuse_initializer));
+                    if(!fuse_initializer){push(array);break;}
+                    fr.locals[it->local]=array;
+                    fr.op_pc=it->store_pc;fr.pc=it->end;
+                    guard+=it->extra_ops();VMS_EXEC(g_fast_ops)+=uint64_t(it->extra_ops());break;
+                }
+            }
+#endif
             int ref = alloc_array(desc, (size_t)n);
             push(Value::of_ref(ref));
             break;
         }
         case 190: {
             int ref = pop().ref;
-            if (!ref) { throw_new("java/lang/NullPointerException", "arraylength"); break; }
+            if (ref <= 0 || (size_t)ref >= VMS_HEAP(g_heap).size()) { throw_new("java/lang/NullPointerException", "arraylength"); break; }
             push(Value::of_i((int)VMS_HEAP(g_heap)[ref].elems.size()));
             break;
         }
@@ -902,13 +1476,32 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         case 199: { int off = s16(); if (pop().ref != 0) branch(off); break; }
         case 200: { int off = (int)ru32(&code[fr.pc]); fr.pc = fr.op_pc + off; break; }
         case 168: { int off = s16(); push(Value::of_i(fr.pc)); fr.pc = fr.op_pc + off; break; }
-        case 169: fr.pc = fr.locals[u8()].i; break;
+        case 169: {
+            int idx = u8();
+            if (idx < 0 || (size_t)idx >= fr.locals.size()) throw_new("java/lang/ArrayIndexOutOfBoundsException", "local");
+            else fr.pc = fr.locals[idx].i;
+            break;
+        }
         case 201: { int off = (int)ru32(&code[fr.pc]); fr.pc += 4; push(Value::of_i(fr.pc)); fr.pc = fr.op_pc + off; break; }
         default: die("opcode " + std::to_string(op) + " in " + owner.name + "." + fr.method->name);
         }
         if (VMS_EXEC(g_thrown) && st->empty()) break;
     }
     if(!st->empty())cpu_raster_boundary(m3g_raster_scope::Boundary::Yield);
+    // P1: an exception that escaped a system-dispatched callback stops at its
+    // boundary (logged, counted) unless it is a storm; ExplicitCompat startup
+    // keeps its own fault flow. Everything else falls through unchanged.
+    // Paint completion is independent of that policy: startup and storms also
+    // failed to complete, even when their legacy handler clears the exception.
+    if (boundary_kind == CallbackKind::Paint && current_context().unhandled &&
+        current_context().unhandled != boundary_unhandled_before)
+        g_callback_boundary_faulted = true;
+    if (boundary_kind != CallbackKind::None && current_context().unhandled && current_context().unhandled != boundary_unhandled_before &&
+        !VMS_EXEC(g_exec_ctx).startup.capture && !startup_live() &&
+        callback_boundary_fault(boundary_kind, entry, current_context().unhandled, scope.has_parent())) {
+        current_context().unhandled = 0; VMS_EXEC(g_thrown) = false;
+        result = boundary_kind == CallbackKind::CommandAction ? Value::of_i(1) : Value{};
+    }
     if (current_context().unhandled && !scope.has_parent()) {
         int ref = current_context().unhandled; current_context().unhandled = 0;
         report_uncaught(ref);

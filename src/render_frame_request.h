@@ -20,11 +20,18 @@ struct FrameRequest {
     std::unique_ptr<m3g_gpu::SkinJob> skin;
     uint64_t sequence=0,epoch=0,generation=0;
     std::shared_ptr<const std::vector<uint32_t>> chrome;
+    std::shared_ptr<const j2me_present::FpsBand> fps_band;
     std::shared_ptr<const std::vector<uint8_t>> rgb;
     j2me_present::gpu_filter::FrameKey key;
     j2me_present::Viewport overlay{0,0,0,0};
     int rotation=0;
-    bool layered=false,shader=false,adaptive=false,invalidate=false;
+    bool layered=false,shader=false,adaptive=false,invalidate=false,menu=false;
+};
+struct MenuSubmission {
+    uint64_t generation=0,epoch=0;
+    bool valid=false;
+    bool same(uint64_t g,uint64_t e)const{return valid&&generation==g&&epoch==e;}
+    void accepted(uint64_t g,uint64_t e){generation=g;epoch=e;valid=true;}
 };
 struct ChromeSnapshot {
     uint64_t generation=0;

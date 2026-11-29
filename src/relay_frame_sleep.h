@@ -1,0 +1,51 @@
+#pragma once
+#include <cstdint>
+#include <vector>
+struct RelayFrameProof {int current_cp=0,previous_cp=0,enabled_cp=0;bool valid()const{return current_cp>0;}};
+template<class Call,class Field,class Constant,class Handlers,class Catch>
+RelayFrameProof recognize_relay_frame_sleep(const std::vector<uint8_t>& code,int flags,
+ Call call,Field field,Constant constant,const Handlers& handlers,Catch caught){
+ if(code.size()!=263||flags!=0x11||handlers.size()!=4)return {};
+ constexpr int shape[]={
+ 0xb8,-1,-1,0x99,0x0,0x7,0xb8,-1,-1,0xb1,0xb2,-1,-1,0x5,0x7e,0x5,
+ 0xa0,0x0,0x17,0x14,-1,-1,0xb8,-1,-1,0x2a,0xb6,-1,-1,0xb2,-1,-1,
+ 0xb2,-1,-1,0xb6,-1,-1,0xb1,0xa7,0x0,0x4,0x57,0xb8,-1,-1,0xb3,-1,
+ -1,0xb2,-1,-1,0x9,0x94,0x9a,0x0,0x9,0xb2,-1,-1,0xb3,-1,-1,0xb2,
+ -1,-1,0xb2,-1,-1,0x65,0x40,0xb2,-1,-1,0x9e,0x0,0x18,0xb2,-1,-1,
+ 0x7,0x7e,0x7,0xa0,0x0,0xf,0x1f,0xb2,-1,-1,0x85,0x94,0x9e,0x0,0x6,0xb8,
+ -1,-1,0xb2,-1,-1,0x99,0x0,0x2b,0x1f,0x14,-1,-1,0x94,0x9c,0x0,0x23,
+ 0x14,-1,-1,0x1f,0x65,0xb8,-1,-1,0xa7,0x0,0x4,0x57,0xb8,-1,-1,0x5c,
+ 0x42,0xb2,-1,-1,0x65,0x14,-1,-1,0x94,0x9c,0x0,0x7,0x21,0xb3,-1,-1,
+ 0xb8,-1,-1,0xb2,-1,-1,0xb3,-1,-1,0xb2,-1,-1,0x99,0x0,0x13,0xb2,
+ -1,-1,0xb3,-1,-1,0x9,0xb3,-1,-1,0xb8,-1,-1,0xa7,0x0,0x1c,0xb2,
+ -1,-1,0x5,0x7e,0x5,0x9f,0x0,0x13,0xb2,-1,-1,0xb3,-1,-1,0x9,0xb3,
+ -1,-1,0xb8,-1,-1,0xb8,-1,-1,0xb8,-1,-1,0xb2,-1,-1,0x10,0x8,
+ 0x7e,0x10,0x8,0xa0,0x0,0x1a,0xb2,-1,-1,0x5,0x7e,0x5,0x9f,0x0,0xe,0xa,
+ 0xb8,-1,-1,0xa7,0xff,0xf3,0x57,0xa7,0xff,0xef,0xb8,-1,-1,0xb8,-1,-1,
+ 0xb2,-1,-1,0x4,0x7e,0x4,0xa0,0x0,0x10,0x2a,0xb6,-1,-1,0xb2,-1,-1,
+ 0xb2,-1,-1,0xb6,-1,-1,0xb1,
+ };
+ for(int i=0;i<263;++i)if(shape[i]>=0&&code[i]!=shape[i])return {};
+ auto cp=[&](int pc){return (int(code[pc+1])<<8)|code[pc+2];};
+ for(int pc:{43,124})if(!call(cp(pc),"java/lang/System","currentTimeMillis","()J"))return {};
+ for(int pc:{22,117,224})if(!call(cp(pc),"java/lang/Thread","sleep","(J)V"))return {};
+ for(int pc:{26,250})if(!call(cp(pc),"javax/microedition/lcdui/Canvas","repaint","()V"))return {};
+ for(int pc:{35,259})if(!call(cp(pc),"javax/microedition/lcdui/Display","callSerially","(Ljava/lang/Runnable;)V"))return {};
+ if(!field(cp(46),"J")||!field(cp(49),"J")||!field(cp(98),"Z")||
+    cp(46)!=cp(63)||cp(46)!=cp(129)||cp(46)!=cp(141)||cp(46)!=cp(147)||
+    cp(49)!=cp(60)||cp(49)!=cp(66)||cp(49)!=cp(150)||cp(46)==cp(49)||
+    !constant(cp(19),100)||!constant(cp(105),65)||!constant(cp(112),65)||!constant(cp(133),1000))return {};
+ constexpr int hs[][3]={{0,9,42},{10,38,42},{112,120,123},{223,227,230}};
+ for(int i=0;i<4;++i)if(handlers[i].start!=hs[i][0]||handlers[i].end!=hs[i][1]||
+    handlers[i].pc!=hs[i][2]||!caught(handlers[i].catch_cp))return {};
+ return {cp(46),cp(49),cp(98)};
+}
+struct RelayFrameSleep {
+ enum Phase {Empty,Requested,Painted,Paced} phase=Empty;
+ const void* method=nullptr;int canvas=0,requester=0,sleeper=0;
+ uint32_t generation=0,requester_generation=0,sleeper_generation=0;
+ uint64_t epoch=0,serial=0,draws=0,frame_budget=0;int cap=0;
+ bool orphan=false;
+ int64_t anchor=0,started_us=0,clock_epoch=0,due_us=0,original_ms=0;
+ RelayFrameProof proof;
+};

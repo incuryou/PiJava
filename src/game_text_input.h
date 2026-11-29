@@ -103,7 +103,7 @@ inline Commit commit_standard(const Target& target,const std::string& value) {
     const auto* owner=member(field,"javax/microedition/lcdui/Item","owner","Ljavax/microedition/lcdui/Displayable;");
     if(target.form&&owner&&owner->ref==screen&&VMS_RS(g_current)==screen) {
         auto* changed=find_method(VMS_HEAP(g_heap)[screen].cls,"itemChanged","(Ljavax/microedition/lcdui/Item;)V",true);
-        if(changed)run_event_callback(changed,{Value::of_ref(screen),Value::of_ref(field)});
+        if(changed)run_event_callback(changed,{Value::of_ref(screen),Value::of_ref(field)},CallbackKind::ItemStateChanged);
     }
     VMS_RS(g_repaint)=true;VMS_RS(g_fb_dirty)=true;
     return VMS_EXEC(g_thrown)?Commit::Failed:Commit::Applied;

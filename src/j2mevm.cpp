@@ -5,12 +5,19 @@
  * Build this unit plus puff.c; do not separately compile implementation .inc files.
  */
 #include "optimization_config.h"
+#include <cstdlib>
+#include "repaint_input_loop_shape.h"
+static int64_t repaint_input_probe_deadline=0;
+static uint64_t repaint_input_probe_checked=0,repaint_input_probe_hits=0;
+
+#include "compat_start_date.h"
 #include "p7_worker.h"
 #include "native_prep_runtime.h"
 #include "host_render_lifecycle.h"
 #include "m3g_raster_scope.h"
 #include "p7_audio.h"
 #include "p7_gc.h"
+#include "interpreter_gc.h"
 #include "p7_present.h"
 #include "p1_profile.h"
 #include "p1_host_turn.h"
@@ -28,11 +35,17 @@
 #include "canvas_declared_size.h"
 #include "raster_region.h"
 #include "raster_primitives.h"
+#ifndef J2ME_SEPARATE_RASTER_LINE
+// Historical standalone VM probes build this file as a single translation unit.
+#include "raster_line.cpp"
+#endif
 #include "pixel_compat236.h"
 #include "numeric_compat236.h"
 #include "native_jit236.h"
+#include "sync_retry_sleep.h"
 #include "presentation_pixels.h"
 #include "suite_identity.h"
+#include "manifest_attributes.h"
 #include "deterministic_test.h"
 #include "rms_catalog.h"
 #include "farm_startup.h"
@@ -42,18 +55,40 @@
 #include "frame_schedule.h"
 #include "pace.h"
 #include "frame_prep.h"
+#include "sync_sleep_feedback.h"
 #include "cached_elapsed_gate.h"
 #include "cooperative_poll.h"
+#include "pure_wait_prover.h"
+#include "private_int_scratch.h"
+#include "pure_cfg_prover.h"
+#include "pure_cfg_runtime.h"
 #include "wait_frame.h"
+#include "long_frame_sleep_state.h"
+#include "array_ack_frame.h"
+#include "locked_ack_frame.h"
+#include "paired_frame_sleep.h"
+#include "split_sleep_cycle.h"
+#include "nested_canvas_sleep.h"
+#include "postpaint_sleep_pair.h"
+#include "bracketed_draw_sleep.h"
+#include "board_frame_gate.h"
+#include "delegated_repaint_poll.h"
+#include "local_sleep_gate_state.h"
+#include "sync_canvas_poll.h"
 #include "residual_sleep.h"
 #include "rechecked_deadline_gate.h"
 #include "compensated_sleep.h"
 #include "event_frame_sleep.h"
 #include "auto_fps.h"
+#include "compound_sleep.h"
+#include "fixed_step_frame.h"
 #include "timer_pacing.h"
 #include "poll_gate.h"
+#include "counter_gate.h"
 #include "time_gate_patterns.h"
 #include "gate_recovery.h"
+#include "poll_regime.h"
+#include "held_rate.h"
 #include <climits>
 #ifdef __SWITCH__
 #include "switch_audio.h"
@@ -79,6 +114,7 @@
 #include <sys/stat.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <set>
 #include <vector>
 extern "C" int puff(unsigned char* dest, unsigned long* destlen, const unsigned char* source, unsigned long* sourcelen);
 
@@ -128,6 +164,7 @@ static void audio_reset();
 static void host_events(bool callbacks=true);
 static void display_visibility();
 static void lifecycle_pause(bool host);
+static void host_freeze236(bool freeze);
 static void lifecycle_resume();
 static void lifecycle_destroy(bool notify_only = false);
   VMS_EXEC_ACCESSOR(g_yield, bool) VMS_EXEC_ACCESSOR(g_thread_live, bool) VMS_EXEC_ACCESSOR(g_thrown, bool) VMS_RS_ACCESSOR(g_repaint, bool) VMS_RS_ACCESSOR(g_fb_dirty, bool)
@@ -184,10 +221,126 @@ static void mix_frame_sig(uint32_t v) { VMS_RS(g_frame_sig) ^= v; VMS_RS(g_frame
 #include "completed_paint241.h"
 static int64_t speed_frame_wake_us(int64_t requested_ms);
 struct JavaThreadContext; static int64_t speed_timer_wait_ms(int queue_ref,int64_t timeout_ms,JavaThreadContext& t);
+static void speed_timer_notify_capture(JavaThreadContext&,JavaThreadContext&,int);
+static void speed_timer_notify_refresh(JavaThreadContext&);
+static bool speed_timer_notify_paint(const JavaThreadContext&,const JavaThreadContext*);
+static bool timer_notify_live(const JavaThreadContext&,const TimerNotifyPacing&);
+static void speed_record_buffer_frame(JavaThreadContext& t,int canvas);
+static void buffer_poll_submission(JavaThreadContext&,int);
+static void speed_elapsed_repaint_request(int canvas);
+static void speed_counted_repaint_request(int canvas);
+static void speed_counted_repaint_woke(JavaThreadContext&,bool);
+static void speed_paint_schedule_request(int canvas);
+static void speed_paint_schedule_woke(JavaThreadContext&,bool);
+static OwnedClockWait speed_compound_sleep_prepare(int64_t requested_ms);
+static OwnedClockWait speed_owned_clock_prepare(int64_t target_game_us);
+static bool speed_owned_clock_pending_valid(const JavaThreadContext& t,const OwnedClockWait& proof,int64_t now);
+static void speed_owned_clock_resume(JavaThreadContext& t);
 struct Frame;
-static bool speed_frame_wait_clock(const Frame& fr,int64_t now_ms);
+static void speed_timer_replacement_add(const std::vector<Frame>&,const Method&,int,int);
+static bool speed_timer_replacement_compare(JavaThreadContext&,const Frame&,int64_t&);
+static void speed_timer_refresh_replacement(JavaThreadContext&);
+static void speed_timer_refresh_coalesced_wait(JavaThreadContext&);
+static bool buffer_poll_due(Frame&,int64_t,int64_t);
+static int64_t speed_midlet_frame_clock(Frame& fr,int64_t now_ms);
+static void speed_local_sleep_clock(Frame&,int64_t);
+static void speed_acknowledged_repaint_refresh(JavaThreadContext&);
+static int64_t speed_acknowledged_repaint_woke(JavaThreadContext&,bool);
+static bool speed_local_yield_site(const JavaThreadContext&);
+static int64_t speed_local_yield_compare(Frame&,int64_t);
+static void speed_local_sleep_repaint(int);
+static void speed_local_sleep_cancel(JavaThreadContext&);
+static void speed_local_sleep_site(int64_t,bool);
+static int64_t speed_local_sleep_wake_us(int64_t);
+static bool speed_local_sleep_receipt_valid(const JavaThreadContext&,const OwnedClockWait&);
+static bool speed_frame_wait_clock(const Frame& fr,int64_t now_ms,bool* dependency_pending=nullptr,const Method* clock=nullptr);
+static void speed_long_frame_clock(const Frame&,int64_t);
+static void speed_long_frame_repaint(int);
+static void speed_array_ack_repaint(int);
+static void speed_array_ack_sleep_handoff(const JavaThreadContext&);
+static void speed_locked_ack_repaint(int);
+static bool speed_locked_ack_yield(const JavaThreadContext&);
+static void relay_repaint(int);
+static bool relay_owns_wake(const JavaThreadContext&);
+static void relay_cancel();
+static int64_t relay_sleep_wake(int64_t);
+static void relay_refresh(JavaThreadContext&);
+static void relay_end_wait(JavaThreadContext&,bool);
+static void relay_sleep_committed(JavaThreadContext&,int64_t,bool);
+static void speed_long_frame_sleep(int64_t,bool);
+static void speed_split_frame_sleep_refresh(JavaThreadContext&);
+static void refresh_movement_sleep(JavaThreadContext&);
+static bool speed_controller_combat_sleep_paid(const JavaThreadContext&,int64_t);
+static bool speed_prepaint_sleep_paid(JavaThreadContext&,int64_t);
+static bool speed_postpaint_sleep_pair_paid(JavaThreadContext&,int64_t);
+static void speed_postpaint_sleep_pair_repaint(int);
+static bool paired_frame_owns_wake(const JavaThreadContext&);
+static void paired_frame_cancel(JavaThreadContext&);
+static void dirty_paint_sleep(JavaThreadContext&,int64_t,bool);
+static void dirty_paint_request(int);
+static const char* dirty_paint_ready(JavaThreadContext&);
+static void speed_paired_frame_refresh(JavaThreadContext&);
+static void speed_paired_frame_repaint(int);
+static void speed_paired_frame_sleep(JavaThreadContext&,int64_t,bool);
+static int64_t split_sleep_cycle_site(JavaThreadContext&,int64_t,bool);
+static void speed_nested_canvas_sleep_cancel(JavaThreadContext&);
+static void speed_nested_canvas_sleep_repaint(int);
+static void speed_nested_canvas_sleep_refresh(JavaThreadContext&);
+static int64_t speed_nested_canvas_sleep_woke(JavaThreadContext&,bool);
+static NestedCanvasSleepSite speed_nested_canvas_sleep_site(JavaThreadContext&,int64_t,bool);
+static bool bracketed_draw_sleep_owns_wake(const JavaThreadContext&);
+static bool bracketed_draw_sleep_site(JavaThreadContext&,int64_t,bool);
+static void bracketed_draw_sleep_commit(JavaThreadContext&,bool);
+static void bracketed_draw_sleep_cancel(JavaThreadContext&);
+static void bracketed_draw_sleep_refresh(JavaThreadContext&);
+static int64_t bracketed_draw_sleep_woke(JavaThreadContext&,bool);
+static int64_t speed_paired_frame_woke(JavaThreadContext&,bool);
+static bool board_frame_gate_owns_wake(const JavaThreadContext&);
+static void board_frame_gate_cancel(JavaThreadContext&);
+static void speed_board_frame_gate_repaint(int);
+static bool redundant_canvas_repaint_handoff(int, const Method*);
+static bool speed_paint_prefix_delay_paid(int64_t);
+static void speed_board_frame_gate_sleep(JavaThreadContext&,int64_t,bool);
+static void speed_board_frame_gate_refresh(JavaThreadContext&);
+static void dirty_flush_sleep_committed(JavaThreadContext&,int64_t,bool);
+static void dirty_flush_refresh(JavaThreadContext&);
+static void dirty_flush_record(JavaThreadContext&,int);
+static int64_t speed_board_frame_gate_woke(JavaThreadContext&,bool);
+static bool speed_board_frame_gate_edge(const Frame&);
+static bool owned_static_deadline_edge(const Frame&);
+static bool owned_static_deadline_elapsed(const Frame&);
+static bool speed_board_frame_gate_compare(Frame&,int);
+static bool pure_wait_native_static(const char*,const char*,const char*,bool*);
+static void delegated_repaint_cancel(JavaThreadContext&);
+static int64_t delegated_repaint_woke(JavaThreadContext&,bool);
+static void delegated_repaint_refresh(JavaThreadContext&);
+static void delegated_repaint_sleep(JavaThreadContext&,int64_t,bool);
+static void delegated_repaint_request(int);
+static bool delegated_repaint_edge(const Frame&);
+static void delegated_repaint_clock(const Frame&,int64_t);
+static void speed_repeat_frame_cancel(JavaThreadContext&);
+static bool repeat_frame_owns_wake(const JavaThreadContext&);
+static void speed_repeat_frame_refresh(JavaThreadContext&);
+static int64_t speed_repeat_frame_woke(JavaThreadContext&,bool);
+static bool speed_repeat_frame_sleep_site(JavaThreadContext&,int64_t);
+static void speed_repeat_frame_sleep(JavaThreadContext&,bool);
+static void speed_repeat_frame_repaint(int);
+static void speed_repeat_frame_flush(JavaThreadContext&,int);
+static int speed_repeat_frame_compare(Frame&,int64_t,int64_t,int);
 struct QuickSite;
+static void speed_frame_wait_clock_cached(const Frame& fr,int64_t now_ms,QuickSite& site,const Method* clock=nullptr);
+static void speed_frame_wait_wrapped_clock(const Frame& wrapper,int64_t now_ms);
+static void speed_frame_wait_simple_clock(const Frame& wrapper,int64_t now_ms);
 static int speed_rechecked_branch(Frame& fr,int pc,int remainder);
+static void counter_gate_clock(Frame&,int64_t);
+static void counter_gate_branch(Frame&,int,int);
+static void counter_gate_cancel(JavaThreadContext&);
+static bool counter_gate_bridge(JavaThreadContext&,int64_t);
+static void counter_gate_refresh(JavaThreadContext&);
+static int64_t counter_gate_sleep_wake_us(int64_t);
+static bool counter_gate_watched_static(int,int);
+static void counter_gate_before_paint(JavaThreadContext*,bool=false);
+static JavaThreadContext* g_counter_gate_owner=nullptr;
 static void speed_rechecked_clock(const Frame& fr,int64_t now,QuickSite& site);
 static int64_t speed_rechecked_sleep_wake_us(int64_t requested_ms);
 static bool speed_residual_clock(const Frame& fr,int64_t now_ms);
@@ -195,13 +348,40 @@ static void speed_compensated_clock(const Frame&,int64_t);
 static void speed_compensated_sleep_begin(int64_t);
 static void speed_compensated_sleep_retimed(int64_t,int64_t);
 static int64_t speed_compensated_subtract(const Frame&,int64_t,int64_t,int64_t);
+static int64_t speed_sync_sleep_feedback_subtract(const Frame&,int64_t,int64_t,int64_t);
+static void speed_sync_sleep_feedback_woke(JavaThreadContext&,bool);
 static void speed_event_frame_clock(Frame&,int64_t,QuickSite&);
 static int64_t speed_event_frame_sleep_wake_us(int64_t);
 static int64_t speed_residual_sleep_wake_us(int64_t requested_ms);
 static int64_t speed_frame_wait_wake_us(int ref,int64_t requested_ms,JavaThreadContext& t);
+static void speed_recheck_owned_frame_wait(JavaThreadContext& t);
+static void speed_frame_wait_flushed(JavaThreadContext& t,int canvas);
+static void speed_frame_wait_guarded_flushed(JavaThreadContext& t,int canvas);
+static void speed_frame_wait_forwarded_flushed(JavaThreadContext& t,int canvas);
+static void speed_frame_wait_movement_sample(const Frame& fr);
+static void speed_frame_wait_movement_draw(const Frame& fr);
 static void speed_frame_wait_repaint(int canvas);
+static void speed_serial_midlet_repaint(int canvas);
+static void speed_serial_midlet_enqueued(int runnable);
+static void speed_serial_canvas_repaint(int canvas);
+static void speed_serial_canvas_enqueued(int display,int runnable);
+static void speed_serial_canvas_done(uint64_t epoch,uint64_t task,bool completed);
+static bool speed_serial_canvas_defer();
+static void speed_serial_canvas_woke(JavaThreadContext&,bool deadline);
+static void serial_worker_enqueued(int display,int canvas);
+static void serial_worker_sleep(JavaThreadContext&,int64_t,bool);
+static void serial_worker_repaint(int canvas);
+static void serial_worker_callback_done(uint64_t epoch,uint64_t enqueue,bool succeeded);
+static void serial_worker_cancel();
+static int64_t serial_worker_end_wait(JavaThreadContext&);
+static void serial_worker_refresh(JavaThreadContext&);
+static bool serial_worker_owns_wake(const JavaThreadContext&);
+static int64_t speed_serial_midlet_clock(const Frame& fr,int64_t now_ms);
 static void speed_frame_wait_cancel_request(JavaThreadContext& owner);
+static void speed_sync_prefix_disrupt();
+static bool speed_frame_wait_inside_sync_work();
 static void speed_timer_block(JavaThreadContext& t);
+static bool timer_bind_prefix_sleep(JavaThreadContext&,int64_t,TimerFrameTask&);
 // Window-only diagnostics; deliberately excluded from instant states.
 struct FrameSleepStats { uint64_t short_calls=0, long_calls=0, owned=0, unowned=0, requested_ms=0, effective_ms=0, timer_paced=0, timer_unpaced=0, timer_scaled=0; };   // 0.2.113: timer_* = java.util.Timer queue waits
 static FrameSleepStats g_frame_sleep_stats;
@@ -227,6 +407,7 @@ static void p84_note_sleep(int64_t req, int64_t eff) {
 // Array payload only: excludes objects, strings, images and allocator metadata.
  VMS_HEAP_ACCESSOR(g_array_payload_live, uint64_t) VMS_HEAP_ACCESSOR(g_array_payload_peak, uint64_t) VMS_HEAP_ACCESSOR(g_array_alloc_since_gc, uint64_t)
  VMS_HEAP_ACCESSOR(g_gc_array_refs_scanned, uint64_t) VMS_HEAP_ACCESSOR(g_gc_cycles, uint64_t)
+ VMS_HEAP_ACCESSOR(g_interpreter_gc, InterpreterGcState)
  VMS_EXEC_ACCESSOR(g_error, std::string)
 static jmp_buf g_die_jmp;
 static bool g_die_catch = false;
@@ -235,6 +416,14 @@ static bool g_die_catch = false;
  VMS_RS_ACCESSOR(g_decoded_images, DecodedImageCache)
  VMS_RS_ACCESSOR(g_png_fast, uint64_t) VMS_RS_ACCESSOR(g_png_fallback, uint64_t)
  VMS_RS_ACCESSOR(g_image_decode_us, uint64_t) VMS_RS_ACCESSOR(g_image_copy_us, uint64_t)
+// After a snapshot restore, an open Java handle may predate durable progress.
+// Names read afresh are writable; restored handles first prove their old image.
+struct RmsRestoreGuard {
+    struct Image { std::string rms2, legacy; };
+    bool active = false;
+    std::map<std::string, Image> expected;
+};
+ VMS_PLAT_ACCESSOR(g_rms_restore_guard, RmsRestoreGuard)
  VMS_PLAT_ACCESSOR(g_rms_suite, std::string)
  VMS_PLAT_ACCESSOR(g_rms_import_legacy, bool)
  VMS_RS_ACCESSOR(g_offscreen, std::unordered_map<int, int>)
@@ -256,12 +445,290 @@ struct DrawAcc {
  VMS_CL_ACCESSOR(g_classes, std::deque<Class>)
  VMS_HEAP_ACCESSOR(g_heap, std::deque<Obj>)
  VMS_HEAP_ACCESSOR(g_free, std::vector<int>)
+ VMS_HEAP_ACCESSOR(g_gc_free_slots_vacant, bool)
  VMS_CL_ACCESSOR(g_class_index, std::unordered_map<std::string, int>)
  VMS_CL_ACCESSOR(g_classpath, std::vector<std::string>)
  VMS_RS_ACCESSOR(g_gfx_color, std::unordered_map<int, int>) VMS_RS_ACCESSOR(g_gfx_target, std::unordered_map<int, int>) VMS_RS_ACCESSOR(g_gfx_tx, std::unordered_map<int, int>) VMS_RS_ACCESSOR(g_gfx_ty, std::unordered_map<int, int>)
  VMS_RS_ACCESSOR(g_clip, std::unordered_map<int, Clip>)
 enum class ThreadState { Runnable, Sleeping, Blocked, Waiting, Joining, Initializing, Terminated };
+#if J2ME_RESOURCE_WORKER_IDLE_ENABLED
+struct ResourceWorkerIdle {
+    const Method* root = nullptr;
+    uint32_t generation = 0, epoch = 0;
+    int yield_pc = -1, pending_slot = -1;
+    uint64_t last_turn = 0;
+    bool static_dispatch = false, scanned = false, parked = false;
+};
+#endif
+#if J2ME_OPT_AUDIO_WORKER_IDLE60
+struct AudioWorkerIdle {
+    const Method* method = nullptr;
+    uint32_t epoch = 0, thread_generation = 0, receiver_generation = 0;
+    int receiver = 0, selected_slot = -1, pending_slot = -1, bank_slot = -1;
+    int idle_command = -1;
+    uint64_t last_turn = 0;
+    bool parked = false;
+};
+#endif
+#if J2ME_OPT_CANVAS_DEADLINE_WAIT60
+struct CanvasDeadlineIdle {
+    const Method* method = nullptr;
+    int pc = -1;
+    uint64_t suite_epoch = 0;
+    CooperativePollPattern fuse;
+};
+#endif
+#if J2ME_OPT_ELAPSED_YIELD60
+struct ElapsedYieldIdle {
+    const Method* method=nullptr;
+    int pc=-1;
+    uint64_t suite_epoch=0;
+    int anchor_owner=-1, anchor_slot=-1, elapsed_owner=-1;
+    int64_t period=0;
+    CooperativePollPattern fuse;
+};
+#endif
+#if J2ME_OPT_TIGHT_FIELD_CLOCK60
+struct TightFieldClock {
+    struct FieldSource {
+        int symbol=-1, owner=-1, slot=-1;
+        bool is_static=false;
+    };
+    const Method* method=nullptr;
+    int pc=-1;
+    uint64_t suite_epoch=0;
+    bool proven=false, native_yield_before_clock=false;
+    FieldSource thread, anchor, period, midlet;
+    int display_type=-1;
+    int64_t constant_period=0;
+    CooperativePollPattern fuse;
+};
+#endif
+#if J2ME_OPT_PUBLISHED_CLOCK60
+struct PublishedPaintFrameCredit {
+    const Method* method=nullptr;
+    ResourceKey canvas;
+    uint64_t draw=0,request=0,draws=0;
+    int64_t anchor=0;
+    int cap=0;
+};
+struct PublishedClock60Proof {
+    enum Kind { None, Truncated, PaintFields, PaintArray, Wrapped } kind=None;
+    struct Slot { int owner=-1, index=-1; };
+    Slot written, anchor, period, array, run_flag, config, direct_clock, thread;
+    const Method* method=nullptr;
+    int pc=-1;
+    uint64_t suite_epoch=0;
+    int64_t interval=0;
+    CooperativePollPattern fuse;
+};
+#endif
+struct SerialMidletClockState {
+    const Method* method=nullptr;
+    const Method* paint=nullptr;
+    int anchor=-1,phase=-1,queue=-1,canvas_slot=-1,menu=-1,canvas_type=-1;
+    uint64_t epoch=0,request=0,enqueue=0,draws_before=0;
+    uint32_t canvas_generation=0,midlet_generation=0;
+    int64_t completed_us=0,request_anchor=0;
+    uint64_t origin_enqueue=0,clock_offset=0;
+    int running=-1,paused=-1;
+    bool enqueue_first() const {return running>=0;}
+};
+struct RepeatedFrameSleep {
+    const Method* loop=nullptr;
+    const Method* paint=nullptr;
+    int canvas=0,cap=0;
+    int active_slot=-1,anchor_slot=-1,scene_slot=-1,pause_slot=-1,first_slot=-1,second_slot=-1,image_slot=-1;
+    int stamp_owner=-1,canvas_slot=-1,elapsed_slot=-1,receiver=0;
+    uint32_t receiver_generation=0;
+    SyncRetrySleep sync;
+    bool flushed() const {return stamp_owner>=0;}
+    size_t depth=0;
+    uint64_t request=0,draws=0,epoch=0,canvas_generation=0,worker_generation=0;
+    int64_t previous_anchor=0,anchor=0,clock_epoch=0,started=0,due=0,original_wake=0,wake_us=0;
+    bool waiting=false,ready=false;
+};
+
+struct SplitSleepCycleReceipt {
+    const Method* method=nullptr;
+    int canvas=0;
+    uint32_t canvas_generation=0;
+    uint64_t request=0,draws=0,epoch=0;
+    int64_t clock_epoch=0,due_us=0,draw_us=0;
+    bool post_sleep=false;
+};
+
+struct BracketedDrawSleepReceipt {
+    const Method* method=nullptr;
+    BracketedDrawSleep pattern;
+    size_t depth=0;
+    int canvas=0,midlet=0,actor=0,lock=0,globals=-1;
+    int canvas_slot=-1,lock_slot=-1,actor_slot=-1,stop_slot=-1,period_slot=-1,rate_owner=-1,rate_slot=-1;
+    uint32_t canvas_generation=0,midlet_generation=0,actor_generation=0,lock_generation=0,worker_generation=0;
+    uint64_t request=0,draws=0,epoch=0;
+    int64_t clock_epoch=0,due_us=0,draw_us=0,post_period=0,authored=0,wake_us=0;
+    bool post_done=false,waiting=false;
+};
+
+struct DirtyPaintSleep {
+    ResourceKey canvas,painter,timer;
+    int64_t deadline=0,clock_epoch=0;
+    uint64_t draw=0,before=0,painter_draws=0;
+    int stop=-1,delay=-1,receiver=-1,dirty=-1,scene=-1,scene_value=0;
+};
+
+#include "dirty_flush_sleep.h"
 struct JavaThreadContext {
+    DirtyPaintSleep dirty_paint_sleep;
+#if J2ME_OPT_PREUPDATE_CLOCK60
+    struct PreupdateClockGate {
+        const Method* method=nullptr;
+        int gate_pc=-1,stamp_pc=-1,anchor_slot=-1,period_slot=-1,canvas_slot=-1;
+        int64_t fixed_period=0,stamp=0,clock_epoch=0,paid_us=0;
+        uint64_t epoch=0,draws=0,draw_id=0;
+        ResourceKey canvas;
+    } preupdate_clock;
+#endif
+#if J2ME_OPT_PUBLISHED_CLOCK60
+    PublishedClock60Proof published_clock60;
+    PublishedPaintFrameCredit published_paint_credit;
+    PublishedPaintFrameCredit local_paint_tail_credit;
+#endif
+#if J2ME_OPT_DEADLINE_YIELD60
+    struct DeadlineYield60Proof {
+        enum Kind { None, Elapsed, Paint, Serial, Array, LockedElapsed, RetryElapsed, SharedAbsolute } kind=None;
+        struct Slot { int owner=-1, index=-1; } run_flag, array, array_index, draw_canvas;
+        const Method* method=nullptr;
+        int pc=-1, yield_pc=-1;
+        uint64_t suite_epoch=0;
+        int anchor_local=-1, anchor_owner=-1, anchor_slot=-1;
+        int period_owner=-1, period_slot=-1, period_local=-1;
+        int written_owner=-1, written_slot=-1;
+        const Method* retry_caller=nullptr;
+        int retry_pc=-1;
+        bool retry_prefix=false;
+        struct RetryRead { Slot first, array; int index=-1; };
+        std::vector<RetryRead> retry_reads;
+        Slot retry_receiver;
+        Slot console_stream, console_writer, console_sink, writer_sink;
+        int console_class=-1, writer_class=-1, sink_class=-1;
+        int monitor_local=-1;
+        int draw_type=-1;
+        bool native_draw=false;
+        int64_t paint_interval_ms=0;
+        uint64_t paint_credit=0,paint_credit_draw=0,paint_credit_request=0;
+        ResourceKey paint_credit_canvas;
+        int64_t paint_credit_timestamp=0;
+        int paint_tail_cap=0,paint_credit_cap=0;
+        CooperativePollPattern fuse;
+    } deadline_yield60;
+#endif
+#if J2ME_OPT_ELAPSED_YIELD60
+    ElapsedYieldIdle elapsed_yield_idle;
+#endif
+#if J2ME_OPT_TIGHT_FIELD_CLOCK60
+    TightFieldClock tight_field_clock;
+#endif
+#if J2ME_OPT_CANVAS_DEADLINE_WAIT60
+    CanvasDeadlineIdle canvas_deadline_idle;
+#endif
+#if J2ME_RESOURCE_WORKER_IDLE_ENABLED
+    ResourceWorkerIdle resource_idle;
+#endif
+#if J2ME_OPT_AUDIO_WORKER_IDLE60
+    AudioWorkerIdle audio_idle;
+#endif
+#if J2ME_OPT_INPUT_EDGE_IDLE60 || J2ME_OPT_HIDDEN_CANVAS_IDLE60 || J2ME_OPT_CANVAS_YIELD_DEADLINE60
+    struct HiddenCanvasIdle {
+        struct FieldSlot {
+            int owner = -1, slot = -1;
+            bool operator==(const FieldSlot& other) const { return owner == other.owner && slot == other.slot; }
+        };
+        const Method* method = nullptr;
+        uint32_t epoch = 0;
+        size_t class_count = 0;
+        int back = -1, visibility_check = -1;
+        int canvas_class = -1;
+        mutable int checked_class = -1;
+        mutable bool native_visibility = false;
+        FieldSlot canvas, state, guard, stop;
+        bool static_counter = false;
+        bool parked = false;
+    } hidden_canvas_idle;
+#if J2ME_OPT_INPUT_EDGE_IDLE60
+    struct InputEdgeIdle {
+        const Method* method = nullptr;
+        uint32_t epoch = 0;
+        size_t class_count = 0;
+        int yield = -1;
+        HiddenCanvasIdle::FieldSlot held, previous, pressed;
+    };
+    mutable InputEdgeIdle input_edge_idle;
+#endif
+#if J2ME_OPT_HIDDEN_CANVAS_IDLE60 && J2ME_OPT_CANVAS_DEADLINE_WAIT60
+    struct HiddenRepaintAck {
+        const Method* method = nullptr;
+        uint32_t epoch = 0;
+        size_t class_count = 0;
+        int yield = -1;
+        HiddenCanvasIdle::FieldSlot ack;
+        CooperativePollPattern fuse;
+    } hidden_repaint_ack;
+#endif
+
+#endif
+#if J2ME_OPT_CANVAS_YIELD_DEADLINE60
+    struct CanvasYieldDeadline {
+        const Method* method = nullptr;
+        uint32_t epoch = 0;
+        size_t class_count = 0;
+        int resume = -1, yield = -1, deadline_local = -1;
+        unsigned consecutive = 0;
+        HiddenCanvasIdle::FieldSlot running, paused, period, published;
+        CooperativePollPattern feedback;
+    } canvas_yield_deadline;
+#endif
+#if J2ME_OPT_OFFLINE_CONNECT_RETRY60
+    struct OfflineRetrySite {
+        const Method* caller = nullptr, *origin = nullptr;
+        uint32_t epoch = 0;
+        int pc = -1, handler = -1;
+        unsigned rapid_failures = 0;
+        int64_t last_failure_us = 0;
+        int endpoint = 0;
+        uint32_t endpoint_generation = 0;
+    } offline_retry_sites[4];
+    const Method* offline_ready_method = nullptr;
+    uint32_t offline_ready_epoch = 0;
+    size_t offline_ready_depth = 0;
+    int offline_ready_pc = -1;
+    int64_t offline_ready_us = 0;
+#endif
+#if J2ME_OPT_ZERO_SLEEP_DEADLINE60
+    struct ZeroSleepDeadline {
+        const Method* method = nullptr;
+        uint32_t epoch = 0;
+        int pc = -1, anchor_local = -1, sample_local = -1;
+        int64_t period = 0;
+        CooperativePollPattern feedback;
+    } zero_sleep_deadline;
+#endif
+#if J2ME_OPT_LOADER_RETRY60
+    struct LoaderRetry60 {
+        const Method* method = nullptr, *origin = nullptr;
+        uint32_t epoch = 0;
+        int origin_pc = -1, exception = -1, progress = -1;
+        int owner = -1, slot = -1;
+        unsigned failures = 0;
+        bool pending = false;
+        int64_t last_failure_us = 0, ready_us = 0;
+    } loader_retry60;
+#endif
+    uint64_t startup_launch=0,startup_attempt=0;
+    bool startup_role=false,startup_capture_pending=false;
+    int startup_service_canvas=0;
+    uint64_t startup_service_paint=0,startup_service_ticket=0;
+    bool startup_service_satisfied=false;
     int ref = 0;
     Method* p1_last_method=nullptr,*p1_throw_method=nullptr;
     int p1_throw_bci=-1;size_t p1_throw_frames=0;
@@ -275,30 +742,170 @@ struct JavaThreadContext {
     int64_t frame_due_us = 0;
     TimerFramePacing timer;
     FramePrepBudget frame_prep;
+    SyncSleepFeedbackState sync_sleep_feedback;
+    struct BufferFrameReceipt {
+        const Method* method=nullptr;
+        size_t depth=0;
+        int canvas=0;
+        uint32_t generation=0;
+        uint64_t draw=0,epoch=0;
+        int64_t clock_epoch=0,draw_us=0;
+        bool prepared=false;
+        int64_t anchor_ms=0;
+        int poll_gate=-1,poll_holder=0,poll_root_slot=-1,poll_anchor_slot=-1,poll_period_slot=-1,poll_period=0;
+        uint32_t poll_generation=0;
+        int poll_call=-1;
+        int preflush_state_slot=-1,preflush_state=0;
+        int inline_flush=-1,inline_compare=-1,inline_state=0;
+        uint32_t inline_generation=0;
+    } buffer_frame;
+    struct {
+        const Method* method=nullptr;
+        const Method* paint=nullptr;
+        int canvas=0,anchor_slot=-1,cap_period=0;
+        uint32_t generation=0;
+        size_t depth=0;
+        uint64_t draws=0,epoch=0,request=0;
+        int64_t clock_offset=0,anchor_ms=0,due=0;
+    } elapsed_repaint_poll;
+    struct SerialCanvasPoll {
+        enum Phase {None,Requested,Awake,Enqueued,Returned,Painted} phase=None;
+        const Method* method=nullptr;
+        const Method* paint=nullptr;
+        int compare_pc=0,canvas=0,midlet=0;
+        int now_slot=-1,anchor_slot=-1,scene_slot=-1,exit_slot=-1;
+        int midlet_owner=-1,midlet_slot=-1;
+        uint32_t canvas_generation=0,midlet_generation=0;
+        uint64_t epoch=0,suite_epoch=0,request=0,task=0,successor=0,draws=0;
+        int64_t clock_epoch=0,anchor=0,began_us=0,painted_us=0,due_us=0;
+        double clock_scale=0.0;
+        enum Kind { StaticSleep, InstanceYield, WorldYield } kind=StaticSleep;
+        bool instance_yield() const { return kind!=StaticSleep; }
+        bool world_yield() const { return kind==WorldYield; }
+        bool sampled=false;
+        int gameplay_slot=-1,gameplay_class=-1,mode_slot=-1,stage_slot=-1,display_slot=-1,gameplay_ref=0;
+        uint32_t gameplay_generation=0;
+        uint64_t draw_id=0, paint_request=0, paced_task=0;
+    } serial_canvas_poll;
+    struct {
+        const Method* method=nullptr;
+        int canvas=0,period_slot=-1;
+        uint32_t generation=0;
+        size_t depth=0;
+        uint64_t draws=0,epoch=0,request=0;
+        int64_t anchor_ms=0,period_ms=0,draw_due_us=0,woke_us=0;
+        int64_t clock_epoch=0;
+    } counted_repaint_poll;
+    struct PaintSchedule {
+        const Method *loop=nullptr,*paint=nullptr,*dispatch=nullptr,*render=nullptr,*writer=nullptr;
+        int canvas=0,midlet=0,runner=0,layer=0,game=0;
+        int midlet_slot=-1,canvas_slot=-1,layer_slot=-1,game_slot=-1,state_slot=-1;
+        int deadline_slot=-1,exit_slot=-1,hidden_slot=-1,clock_owner=-1,clock_slot=-1;
+        uint32_t canvas_generation=0,midlet_generation=0,runner_generation=0,layer_generation=0,game_generation=0;
+        uint64_t epoch=0,request=0,draws=0;
+        int64_t clock_epoch=0,original_ms=0,deadline_ms=0,due_us=0,woke_us=0;
+    } paint_schedule;
+    struct {
+        const Method* method=nullptr;
+        int canvas=0,period=0;
+        uint32_t generation=0;
+        size_t depth=0;
+        uint64_t draw=0,epoch=0;
+        int64_t drawn_us=0;
+    } fixed_tick_batch;
     ResidualSleepState residual_sleep;
     CompensatedSleepState compensated_sleep;
+    struct AccumulatedSleep {
+        const Method* method=nullptr;
+        int thread=-1,period=-1,elapsed=-1,debt=-1,canvas=0;
+        uint32_t generation=0;
+        size_t depth=0;
+        int32_t nominal_ms=0;
+        uint64_t epoch=0,disruptions=0,draw=0;
+        int64_t clock_epoch=0,started_us=0,requested=0,cut=0;
+    } accumulated_sleep;
+    OwnedClockWait owned_clock_wait;
+    SerialMidletClockState serial_midlet_clock;
+    FixedStepPaint fixed_step_paint;
+    SynchronousMovementSleep movement_sleep;
     EventFrameSleepState event_frame_sleep;
+    LongFrameSleepState long_frame_sleep;
+    ArrayAckState array_ack;
+    LockedAckFrame locked_ack_frame;
+    PairedFrameSleep paired_frame_sleep;
+    SplitSleepCycleReceipt split_sleep_cycle;
+    NestedCanvasSleep nested_canvas_sleep;
+    PostpaintSleepPair postpaint_sleep_pair;
+    BracketedDrawSleepReceipt bracketed_draw_sleep;
+    BoardFrameGate board_frame_gate;
+    DelegatedRepaintPoll delegated_repaint_poll;
+    RepeatedFrameSleep repeated_frame_sleep;
+    LocalSleepGateState local_sleep_gate;
+    SyncCanvasPollState sync_canvas_poll;
+    struct ForwardedCanvasPoll {
+        const Method* run=nullptr;
+        const Method* helper=nullptr;
+        int canvas=0, runnable=0, state=0;
+        int canvas_slot=-1, sample_slot=-1, anchor_slot=-1, state_slot=-1, exit_slot=-1;
+        int runnable_slot=-1;
+        uint32_t canvas_generation=0, runnable_generation=0, state_generation=0;
+        uint64_t epoch=0, request=0, paint=0, draw=0, owned_draws=0, clock_offset=0;
+        uint64_t task=0, sequence=0, suite_epoch=0, successor=0;
+        uint64_t prior_task=0, prior_request=0, prior_paint=0, prior_draw=0;
+        bool serial_returned=false;
+        int64_t began_us=0, due_us=0, woke_us=0, anchor_ms=-1, sample_ms=-1;
+    } forwarded_canvas_poll;
     uint64_t event_frame_generation=0; // transient cycle identity; never a Java/save field
     RecheckedDeadlineState rechecked_deadline;
+    DirtyFlushSleep dirty_flush_sleep;
     FrameWaitState wait_frame;
+    ResourceKey direct_handshake_canvas{};
+    uint64_t direct_handshake_draw=0;
     bool sleep_paced = false;
     bool frame_sleep_bridge = false, mixed_wait = false;
     int64_t frame_group_started_us = 0;
+    CounterGateCycle counter_gate, counter_gate_proof;
+    CounterGateSleep counter_gate_sleep;
     AutoFpsLearner auto_fps;
     PollGateState poll_gate;
+    NestedTickObservation nested_tick;
     NativeDeadlineEvidence native_deadline;
     uint64_t native_deadline_generation = 0;
     CachedElapsedState cached_elapsed;
     FieldGateAnchor field_gate_anchor;
     GateRecovery gate_recovery;
+    PollRegimeMemory poll_regime; // 0.2.118-zxfml1: runtime-only, never saved
+    HeldRate held_rate; // 0.2.119-zxfml2: runtime-only, never saved
     uint64_t owned_draws = 0;
     int sleep_request = 0;
+    int64_t aligned_present_us = -1; // Native short sleep already admitted in this presentation interval.
     int monitor = 0, restore_depth = 0, join_target = 0, unhandled = 0, init_wait = -1;
     bool reacquire = false, interrupt_exception = false, executing = false, begun = false;
     bool service_repaints_deferred = false; // pending original invoke, never a saved callback
+    // Observation only. J2S5 serializes the Java state explicitly; a restored
+    // thread cannot inherit evidence about a pre-restore wake or dispatch.
+    struct WaitTraceSpan {
+        uint64_t id=0;
+        const char* kind=nullptr;
+        uint32_t generation=0;
+        int monitor=0, target=0, depth=0;
+        int64_t ready_us=-1;
+        bool woke=false;
+    } wait_trace;
 };
 static JavaThreadContext* g_timer_clock_owner=nullptr;
-struct Monitor { JavaThreadContext* owner = nullptr; int depth = 0; std::deque<JavaThreadContext*> waiters; };
+struct Monitor {
+    JavaThreadContext* owner = nullptr;
+    int depth = 0;
+    std::deque<JavaThreadContext*> waiters;
+    bool try_enter(JavaThreadContext& thread) {
+        if(owner && owner!=&thread)return false;
+        owner=&thread;++depth;return true;
+    }
+    void release_owned() {
+        if(--depth==0)owner=nullptr;
+    }
+};
 #include "exec_context.h"
  VMS_EXEC_ACCESSOR(g_main_thread, JavaThreadContext)
 // Raw drawing callbacks remain VMS_RS(g_game_frames). Since 0.2.112 (F4) the on-screen FPS badge
@@ -324,7 +931,7 @@ struct Monitor { JavaThreadContext* owner = nullptr; int depth = 0; std::deque<J
 struct SaveClockAnchor { uint64_t exec_epoch = 0, anchor_epoch = 0; bool valid = false; int64_t ms = 0, us = 0; };
  VMS_EXEC_ACCESSOR(g_save_clock, SaveClockAnchor)
 static void dispatch_key(int code, bool release);
-static void repaint_current();
+static void repaint_current(int synchronous_canvas = 0);
 static JavaThreadContext& current_context() { return VMS_EXEC(g_running_thread) ? *VMS_EXEC(g_running_thread) : VMS_EXEC(g_main_thread); }
 static void release_frame_monitor(Frame& fr);
 static void complete_class_initialization(Frame& fr, bool success, int exception = 0);
@@ -333,7 +940,11 @@ static bool monitor_enter(int ref);
 static void monitor_exit(int ref);
 static void suspend_current(bool run_others = false);
 static void deliver_interrupt();
+#if J2ME_COOPERATIVE_WORKER_IDLE_ENABLED
+static bool pump_one_thread(uint64_t idle_turn = 0, bool* audio_deferred = nullptr);
+#else
 static bool pump_one_thread();
+#endif
 static void refresh_thread(JavaThreadContext& t);
 static void finish_thread(JavaThreadContext& t);
 static int speed_period_us();
@@ -342,11 +953,89 @@ static void speed_cached_elapsed_clock(const Frame&,int64_t,QuickSite&);
 static bool speed_cached_elapsed_branch(Frame&,int,int);
 static int64_t speed_cached_elapsed_sleep_wake_us(int64_t);
 static void cooperative_poll_clock(Frame&,int64_t&,QuickSite&,bool,int64_t);
+static bool speed_repaint_deadline_compare(const Frame&,const Value&,const Value&);
+static void static_sync_deadline_resume(const JavaThreadContext&);
+static bool static_sync_deadline_tail_yield(const JavaThreadContext&);
+static bool wrapped_repaint_gate_compare(const Frame&,int,const Value&,const Value&);
+static bool speed_elapsed_repaint_compare(const Frame&,const Value&,const Value&);
+static bool speed_counted_repaint_compare(const Frame&,const Value&,const Value&);
+static bool speed_buffer_clock_poll_compare(const Frame&,const Value&,const Value&);
+static bool sync_canvas_poll_compare(const Frame&,int,const Value&,const Value&);
+static bool sync_canvas_poll_owns_yield(const JavaThreadContext&,const Frame&);
+static void sync_canvas_poll_cancel(JavaThreadContext&);
+static void sync_canvas_poll_clock(Frame&,int64_t);
+static void sync_canvas_poll_repaint(int);
+static bool sync_canvas_poll_sleep(JavaThreadContext&,int64_t);
+static void sync_canvas_poll_refresh(JavaThreadContext&);
+static void forwarded_canvas_repaint(int);
+static void forwarded_canvas_woke(JavaThreadContext&,bool);
+static void forwarded_canvas_enqueued(int,int);
+static void forwarded_canvas_done(uint64_t,uint64_t,bool);
+static void forwarded_canvas_clock(const Frame&,int64_t);
+static bool forwarded_canvas_compare(const Frame&,const Value&,const Value&);
+static bool speed_buffer_inline_clock_poll_compare(const Frame&,const Value&,const Value&);
+static bool delegated_repaint_compare(const Frame&,const Value&,const Value&);
+static bool speed_paint_schedule_edge(const Frame&);
+static void speed_paint_schedule_store(const std::vector<Frame>&,const Frame&,int,int,const Value&);
+static bool speed_paint_schedule_compare(const Frame&,const Value&,const Value&);
+static bool speed_fixed_tick_batch_compare(const Frame&,const Value&,const Value&);
+static void speed_record_fixed_tick_batch(JavaThreadContext&,int);
+static bool speed_published_repaint_compare(const Frame&,int,const Value&,const Value&);
+static int64_t speed_repeat_sync_budget(Frame&,const Value&,const Value&,int64_t);
+static bool speed_array_ack_compare(const Frame&,int,const Value&,const Value&);
+static bool speed_locked_ack_compare(const Frame&,int,const Value&,const Value&);
+static bool speed_serial_prepaint_compare(const Frame& fr,const Value& left,const Value& right);
+static bool speed_serial_canvas_edge(const Frame&);
+static bool speed_serial_canvas_compare(const Frame&,const Value&,const Value&);
+#if J2ME_OPT_PUBLISHED_CLOCK60
+static bool published_clock60_before_read(const Frame&,bool,bool,const Frame*,int64_t);
+static int64_t published_paint_compare(const Frame&,int,const Value&,const Value&);
+#endif
+#if J2ME_OPT_DEADLINE_YIELD60
+enum class CallbackKind : int;
+static bool deadline_yield60_before_clock(const Frame&,bool,CallbackKind,int,int64_t);
+#endif
+#if J2ME_OPT_PREUPDATE_CLOCK60
+static JavaThreadContext::PreupdateClockGate* preupdate_clock_before(const Frame&);
+static void preupdate_clock_sample(const Frame&,JavaThreadContext::PreupdateClockGate&,int64_t);
+#endif
+#if defined(__SWITCH__) && defined(J2ME_ENABLE_DEKO3D)
+static bool switch_present_is_async();
+#endif
+#if J2ME_OPT_ELAPSED_YIELD60
+static void elapsed_yield_before_clock(const Frame&,bool,int64_t);
+#endif
+#if J2ME_OPT_TIGHT_FIELD_CLOCK60
+static void tight_field_clock_before_read(const Frame&,bool,int64_t);
+#endif
+#if J2ME_OPT_ARRAY_PERIOD_POLL60
+namespace array_period_runtime {
+static bool candidate(const Frame&);
+static void poll(Frame&,QuickSite&,bool,int64_t);
+static void poll_yield(Frame&,bool,int64_t);
+}
+#endif
+#if J2ME_OPT_CANVAS_DEADLINE_WAIT60
+static void canvas_deadline_before_clock(Frame&,QuickSite&,bool,int64_t);
+#endif
+#if J2ME_OPT_GUARDED_CLOCK_YIELD || J2ME_OPT_GUARDED_CLOCK_YIELD60
+static void guarded_yield_clock(Frame&,QuickSite&,bool,int64_t);
+#endif
+static void pure_cfg_clock(Frame&,int64_t&,QuickSite&,bool,int64_t,CooperativePollPattern* = nullptr);
+static void pure_cfg_reset();
+static void pure_cfg_stats_reset();
+static void pure_cfg_report();
+static void p125_spin_at_yield(JavaThreadContext&,bool);
+static void p125_spin_at_checkpoint(JavaThreadContext&,const std::vector<Frame>&,bool,int64_t);
 static int64_t speed_begin_frame(JavaThreadContext* owner = nullptr);
 static bool speed_group_helper(JavaThreadContext* owner);
 static bool speed_pending_group();
 static bool speed_group_incomplete();
-static void speed_note_paint(int64_t started_us, JavaThreadContext* owner = nullptr);
+static void speed_note_paint(int64_t started_us, JavaThreadContext* owner = nullptr, const TimerFrameTask* async_timer = nullptr, bool counter_frame = false, bool local_serial_paced = false);
+static bool speed_timer_counter_flush(JavaThreadContext&,int,const Method*);
+static void speed_timer_repaint_request(int canvas, const Method* native);
+static void speed_timer_async_canvas_changed(JavaThreadContext&);
+static void speed_timer_check_async_clock();
 
  VMS_EXEC_ACCESSOR(g_active_stack, std::vector<Frame>*)
  VMS_EXEC_ACCESSOR(g_repaint_yield_method, Method*)
@@ -362,22 +1051,98 @@ static int64_t now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
+static bool speed_clock_wait_owns_wake(const JavaThreadContext& t) {
+    const auto& proof=t.owned_clock_wait;
+    return proof.active&&proof.preserves_deadline()&&proof.wake_due_us>0&&
+        t.state==ThreadState::Sleeping&&t.wake_us==proof.wake_due_us;
+}
+static void speed_clock_wait_cancel(JavaThreadContext& t) {
+    if(!t.owned_clock_wait.preserves_deadline())return;
+    // The authored millisecond deadline remains in wake until Java resumes.
+    if(speed_clock_wait_owns_wake(t))t.wake_us=0;
+    if(t.owned_clock_wait.rechecked_deadline)t.rechecked_deadline.cancel();
+    t.owned_clock_wait.reset();
+    t.frame_prep.reset();
+    t.sleep_paced=false;
+}
+static bool movement_sleep_owns_wake(const JavaThreadContext& t) {
+    return t.movement_sleep.wake_us>0&&t.wake_us==t.movement_sleep.wake_us&&t.state==ThreadState::Sleeping;
+}
+static int64_t speed_original_frame_wait(const JavaThreadContext& t) {
+    if(relay_owns_wake(t)||movement_sleep_owns_wake(t))return t.wake;
+    if(speed_clock_wait_owns_wake(t))return t.wake;
+    if(t.state==ThreadState::Sleeping&&t.wake_us&&
+       (t.long_frame_sleep.split_wake_us==t.wake_us||t.local_sleep_gate.ack_wake_us==t.wake_us||
+        (t.nested_canvas_sleep.phase==NestedCanvasSleep::Phase::Paced&&t.nested_canvas_sleep.wake_us==t.wake_us)))
+        return t.wake;
+    if(t.state==ThreadState::Waiting&&t.wake_us) {
+        if(t.wake_us==t.timer.replacement.ready_us&&t.monitor==t.timer.replacement.active.queue)
+            return t.timer.replacement.original_wake_ms;
+        if(t.wake_us==t.timer.coalesced_wake_us&&t.monitor==t.timer.draw.queue)
+            return t.timer.coalesced_original_wake_ms;
+        if(t.wait_frame.paced)return t.wait_frame.original_wake;
+    }
+    return 0;
+}
+static void speed_reset_frame_wait(JavaThreadContext& t) {
+    t.sync_sleep_feedback={};
+    t.counted_repaint_poll={};
+    if(t.buffer_frame.poll_call>=0||t.buffer_frame.poll_gate>=0||t.buffer_frame.inline_flush>=0)t.buffer_frame={};
+    sync_canvas_poll_cancel(t);
+    t.forwarded_canvas_poll={};
+    t.serial_canvas_poll={};
+    t.paint_schedule={};
+    speed_clock_wait_cancel(t);
+    if(t.nested_canvas_sleep.loop)speed_nested_canvas_sleep_cancel(t);
+    const int64_t original=speed_original_frame_wait(t);
+    if(original){t.wake=original;t.wake_us=0;}
+    t.movement_sleep={};
+    t.wait_frame.reset();
+    paired_frame_cancel(t);
+    board_frame_gate_cancel(t);
+    delegated_repaint_cancel(t);
+    speed_repeat_frame_cancel(t);
+    bracketed_draw_sleep_cancel(t);
+}
 static void speed_reset_learning() {
+    VMS_EXEC(g_exec_ctx).frozen_frame_sleep={};
+    serial_worker_cancel();
+    relay_cancel();
+    VMS_EXEC(g_main_thread).fixed_step_paint={};
+    for(auto& t:VMS_EXEC(g_threads))t.fixed_step_paint={};
+    speed_clock_wait_cancel(VMS_EXEC(g_main_thread));
+    VMS_EXEC(g_main_thread).owned_clock_wait.reset();
+    VMS_EXEC(g_main_thread).serial_midlet_clock={};
+    for(auto& t:VMS_EXEC(g_threads)){
+        speed_clock_wait_cancel(t);
+        t.owned_clock_wait.reset();
+    }
     g_timer_clock_owner=nullptr;
     VMS_EXEC(g_exec_ctx).frame_wait_request_owner=0;
     VMS_EXEC(g_repaint_owner_yields)=0;VMS_EXEC(g_repaint_yield_handoff)=false;
     VMS_EXEC(g_repaint_yield_method)=nullptr;VMS_EXEC(g_repaint_yield_pc)=-1;
     VMS_EXEC(g_speed_budget_owner)=nullptr;
-    VMS_EXEC(g_main_thread).auto_fps.reset(); VMS_EXEC(g_main_thread).gate_recovery.reset(); VMS_EXEC(g_main_thread).poll_gate.reset(); VMS_EXEC(g_main_thread).field_gate_anchor.reset(); VMS_EXEC(g_main_thread).owned_draws=0;
+    VMS_EXEC(g_main_thread).nested_tick={};
+    counter_gate_cancel(VMS_EXEC(g_main_thread));
+    VMS_EXEC(g_main_thread).auto_fps.reset(); VMS_EXEC(g_main_thread).gate_recovery.reset(); VMS_EXEC(g_main_thread).poll_regime.reset(); VMS_EXEC(g_main_thread).held_rate.reset(); VMS_EXEC(g_main_thread).poll_gate.reset(); VMS_EXEC(g_main_thread).field_gate_anchor.reset(); VMS_EXEC(g_main_thread).owned_draws=0;
     VMS_EXEC(g_main_thread).native_deadline.reset();
-    VMS_EXEC(g_main_thread).frame_due_us=0; VMS_EXEC(g_main_thread).timer={}; VMS_EXEC(g_main_thread).sleep_paced=false; VMS_EXEC(g_main_thread).frame_sleep_bridge=VMS_EXEC(g_main_thread).mixed_wait=false; VMS_EXEC(g_main_thread).frame_group_started_us=0;
+    VMS_EXEC(g_main_thread).frame_due_us=0; VMS_EXEC(g_main_thread).sleep_paced=false; VMS_EXEC(g_main_thread).frame_sleep_bridge=VMS_EXEC(g_main_thread).mixed_wait=false; VMS_EXEC(g_main_thread).frame_group_started_us=0;
     VMS_EXEC(g_main_thread).event_frame_sleep.reset();
-    VMS_EXEC(g_main_thread).compensated_sleep.reset();VMS_EXEC(g_main_thread).cached_elapsed.reset();VMS_EXEC(g_main_thread).frame_prep.reset();VMS_EXEC(g_main_thread).wait_frame.reset();VMS_EXEC(g_main_thread).residual_sleep.reset();VMS_EXEC(g_main_thread).rechecked_deadline.reset();
+    VMS_EXEC(g_main_thread).compensated_sleep.reset();VMS_EXEC(g_main_thread).cached_elapsed.reset();VMS_EXEC(g_main_thread).frame_prep.reset();speed_reset_frame_wait(VMS_EXEC(g_main_thread));VMS_EXEC(g_main_thread).local_sleep_gate.reset();VMS_EXEC(g_main_thread).long_frame_sleep.reset();VMS_EXEC(g_main_thread).residual_sleep.reset();VMS_EXEC(g_main_thread).rechecked_deadline.reset();
+    VMS_EXEC(g_main_thread).timer={};
     for(auto& t:VMS_EXEC(g_threads)) {
-        t.auto_fps.reset(); t.gate_recovery.reset(); t.poll_gate.reset(); t.field_gate_anchor.reset(); t.owned_draws=0; t.frame_due_us=0; t.timer={}; t.sleep_paced=false; t.frame_sleep_bridge=t.mixed_wait=false; t.frame_group_started_us=0;
+        t.nested_tick={};
+#if J2ME_OPT_PUBLISHED_CLOCK60
+        t.published_paint_credit={};
+        t.local_paint_tail_credit={};
+#endif
+        counter_gate_cancel(t);
+        t.auto_fps.reset(); t.gate_recovery.reset(); t.poll_regime.reset(); t.held_rate.reset(); t.poll_gate.reset(); t.field_gate_anchor.reset(); t.owned_draws=0; t.frame_due_us=0; t.sleep_paced=false; t.frame_sleep_bridge=t.mixed_wait=false; t.frame_group_started_us=0;
         t.native_deadline.reset();
+        t.accumulated_sleep={};
         t.event_frame_sleep.reset();
-        t.compensated_sleep.reset();t.cached_elapsed.reset();t.frame_prep.reset();t.wait_frame.reset();t.residual_sleep.reset();t.rechecked_deadline.reset();
+        t.compensated_sleep.reset();t.cached_elapsed.reset();t.frame_prep.reset();speed_reset_frame_wait(t);t.local_sleep_gate.reset();t.long_frame_sleep.reset();t.residual_sleep.reset();t.rechecked_deadline.reset();
+        t.timer={};
     }
 }
 static void speed_sync_clock() {
@@ -393,6 +1158,7 @@ static int64_t game_current_ms() {
     if(r4::state.active)return r4::state.wall_ms();
     speed_sync_clock();
     if(!speed_period_us() && !VMS_EXEC(g_game_clock_inherited))return now_ms();
+    if(g_timer_clock_owner&&g_timer_clock_owner->timer.draw.async_canvas)speed_timer_check_async_clock();
     const int64_t game_us=VMS_EXEC(g_game_clock).value_us(paint_clock_us());
     if(speed_period_us() && VMS_RS(g_paint_depth)==0)current_context().auto_fps.poll(game_us);
     return game_us/1000;
@@ -572,7 +1338,28 @@ static uint32_t ru32le(const uint8_t* p) { return (uint32_t)p[0] | ((uint32_t)p[
 static int ensure_class(const std::string& name);
 static int load_class_file(const std::string& name, bool fatal = true);
 static Value run(Method* entry, const std::vector<Value>& args);
-static Value run_event_callback(Method* entry, const std::vector<Value>& args) {
+// P1 (0.2.124): MIDP system-callback exception boundary. Only call sites that
+// explicitly pass a kind get a boundary; thread run(), startApp, constructors
+// and every internal run() keep CallbackKind::None and their old semantics.
+enum class CallbackKind : int { None=0, Paint, Key, ShowNotify, HideNotify, SizeChanged, CommandAction, ItemStateChanged, Serial };
+static CallbackKind g_callback_boundary_next = CallbackKind::None; // one-shot, consumed at run_impl entry
+static bool g_callback_boundary_faulted = false;                   // set by the boundary of the innermost callback
+static uint64_t g_callback_fault_all = 0;
+static bool callback_boundary_fault(CallbackKind kind, Method* entry, int ref, bool nested);
+static void callback_boundary_ok(CallbackKind kind, Method* entry);
+static void callback_boundary_paint_ok();
+static Value run_event_callback(Method* entry, const std::vector<Value>& args, CallbackKind kind = CallbackKind::None, bool* faulted_out = nullptr) {
+    if (kind != CallbackKind::None) {
+        const bool previous = g_callback_boundary_faulted;
+        g_callback_boundary_faulted = false;
+        g_callback_boundary_next = kind;
+        const Value result = run_event_callback(entry, args);
+        const bool faulted = g_callback_boundary_faulted;
+        g_callback_boundary_faulted = previous;
+        if (!faulted) callback_boundary_ok(kind, entry);
+        if (faulted_out) *faulted_out = faulted;
+        return result;
+    }
     struct EventScope {
         JavaThreadContext* previous;
         EventScope():previous(VMS_EXEC(g_exec_ctx).event_callback_owner) {
@@ -582,6 +1369,8 @@ static Value run_event_callback(Method* entry, const std::vector<Value>& args) {
     } event;
     return run(entry,args);
 }
+static void startup_frame_finished(Frame&,bool);
+static bool startup_live();
 static void throw_ref(int ref);
 static int alloc_obj(int cls);
 static bool read_whole(const std::string& path, std::vector<uint8_t>& out);
@@ -660,18 +1449,39 @@ static void utf8_append(std::string& s, int cp) {
 }
 // Font and Graphics carry immutable font values in the existing serialized text
 // payload, never Java handles. Empty pre-R3 payloads retain the medium default.
+static bool narrow_small_monospace_enabled() {
+#ifdef __SWITCH__
+    return false;
+#else
+    static const bool enabled = [] {
+        const char* value = std::getenv("J2ME_NARROW_SMALL_MONOSPACE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+#endif
+}
 struct MidpFont {
     int face=0,style=0,size=0;
     int pixels() const { return size==8?12:size==16?20:16; }
     int height() const { return pixels()+(size?2:0); }
     int baseline() const { return pixels()*3/4; }
     int padding() const { return ((style&1)?1:0)+((style&2)?(pixels()-1)/4:0); }
-    int cell(int cp) const { return (face==32||cp>=128)?pixels():pixels()/2; }
+    bool compact_small_monospace() const {
+        return face==32 && size==8 && (J2ME_OPT_COMPACT_SMALL_MONOSPACE || narrow_small_monospace_enabled());
+    }
+    int cell(int cp) const {
+        // Match the existing 6x12 Latin bitmap width in the explicit profile.
+        // The compact raster path also fits the non-ASCII bitmap to this cell.
+        if (compact_small_monospace()) return narrow_small_monospace_enabled() ? 6 : 8;
+        return (face==32||cp>=128)?pixels():pixels()/2;
+    }
     int advance(int cp) const {
         // Small system/proportional Latin cells are 6px wide. Keeping the
         // 2px CJK leading here made them as wide as the 8px medium font and
-        // overflowed compact handset layouts. Monospace retains equal cells.
-        const int spacing=size==8&&face!=32&&cp<128?1:(size?2:0);
+        // overflowed compact handset layouts. Compact monospace also uses
+        // one pixel of spacing while keeping equal advances across scripts.
+        const bool compact_spacing=compact_small_monospace() || (size==8&&face!=32&&cp<128);
+        const int spacing=compact_spacing?1:(size?2:0);
         return cell(cp)+padding()+spacing;
     }
 };
@@ -734,8 +1544,9 @@ static const uint8_t* find_cjk(int cp) {
 static int alloc_slot() {
     if (VMS_HEAP(g_free).empty() && VMS_HEAP(g_heap).size() > size_t(Value::max_reference)) die("Java heap handle limit exceeded");
     ++VMS_HEAP(g_alloc_since);
-    if (!VMS_HEAP(g_free).empty()) { int r = VMS_HEAP(g_free).back(); VMS_HEAP(g_free).pop_back(); const uint32_t gen = VMS_HEAP(g_heap)[r].generation; VMS_HEAP(g_heap)[r] = Obj{}; VMS_HEAP(g_heap)[r].generation = gen; return r; }
+    if (!VMS_HEAP(g_free).empty()) { int r = VMS_HEAP(g_free).back(); VMS_HEAP(g_free).pop_back(); const uint32_t gen = VMS_HEAP(g_heap)[r].generation; VMS_HEAP(g_heap)[r] = Obj{}; VMS_HEAP(g_heap)[r].generation = gen; VMS_HEAP(g_interpreter_gc).allocated(size_t(r),resver::g_epoch,VMS_HEAP(g_heap).size()); return r; }
     VMS_HEAP(g_heap).push_back(Obj{});
+    VMS_HEAP(g_interpreter_gc).allocated(VMS_HEAP(g_heap).size()-1,resver::g_epoch,VMS_HEAP(g_heap).size());
     return (int)VMS_HEAP(g_heap).size() - 1;
 }
 static int alloc_array(const std::string& descriptor, size_t length) {
@@ -810,6 +1621,124 @@ static Field* find_field(int class_id, const std::string& name, const std::strin
     }
     return nullptr;
 }
+// 0.2.123 P2: JVMS 5.4.3.2 also searches direct superinterfaces. Called ONLY
+// after find_field() above has already failed for a getstatic/putstatic site,
+// so every field the original superclass-chain lookup found resolves exactly
+// as before. Interface fields are implicitly static; anything else is refused
+// and the caller keeps its original "missing field" failure.
+static uint64_t g_p123_iface_field_hits = 0;
+static Field* find_superinterface_field_after_miss(int class_id, const std::string& name, const std::string& desc) {
+    const int count = (int)VMS_CL(g_classes).size();
+    if (class_id < 0 || class_id >= count) return nullptr;
+    std::vector<char> seen((size_t)count, 0);
+    std::vector<int> pending;
+    for (int id = class_id; id >= 0 && id < count; id = VMS_CL(g_classes)[id].super_id) {
+        // Depth-first per declaring class: interface, then its own superinterfaces.
+        const auto direct = VMS_CL(g_classes)[id].interfaces;
+        for (auto it = direct.rbegin(); it != direct.rend(); ++it) pending.push_back(*it);
+        while (!pending.empty()) {
+            const int iface = pending.back(); pending.pop_back();
+            if (iface < 0 || iface >= count || seen[(size_t)iface]) continue;
+            seen[(size_t)iface] = 1;
+            for (auto& f : VMS_CL(g_classes)[iface].fields)
+                if (f.name == name && f.desc == desc) return f.is_static ? &f : nullptr;
+            const auto supers = VMS_CL(g_classes)[iface].interfaces;
+            for (auto sit = supers.rbegin(); sit != supers.rend(); ++sit) pending.push_back(*sit);
+        }
+    }
+    return nullptr;
+}
+static void p123_note_iface_field(const std::string& owner, const std::string& name, const std::string& desc, int declaring) {
+    ++g_p123_iface_field_hits;
+    if (g_p123_iface_field_hits <= 32)
+        log_line("FIELDRESOLVE superinterface ref=" + owner + "." + name + ":" + desc + " declared_in=" +
+                 (declaring >= 0 && declaring < (int)VMS_CL(g_classes).size() ? VMS_CL(g_classes)[declaring].name : std::string("?")) +
+                 " n=" + std::to_string(g_p123_iface_field_hits) + " after_superclass_miss=1");
+}
+// 0.2.123 P9: diagnostics only. These record and log; no Java-visible state,
+// scheduling, input delivery or GC decision reads them.
+struct P123Diag {
+    std::string exit_via, exit_stack; int exit_depth = 0; bool exit_captured = false;
+    int last_key = 0; bool last_key_release = false; int64_t last_key_ms = -1; uint64_t key_requests = 0;
+    uint64_t startup_drops[6] = {}; // zero_code, ui_not_allowed, not_shown, queue_limit, stale_target, delivery_blocked
+    uint64_t gc_skip_streak = 0, gc_skip_total = 0; bool gc_warned = false;
+};
+static P123Diag g_p123_diag;
+static const char* const kP123DropNames[6] = {"zero_code", "ui_not_allowed", "not_shown", "queue_limit", "stale_target", "delivery_blocked"};
+static void p123_diag_reset() { g_p123_diag = P123Diag{}; }
+static std::string p123_java_stack(int limit) {
+    const auto* st = VMS_EXEC(g_active_stack);
+    if (!st || st->empty()) return "-";
+    std::string out;
+    int n = 0;
+    for (auto it = st->rbegin(); it != st->rend() && n < limit; ++it, ++n) {
+        if (!it->method) continue;
+        if (!out.empty()) out += "<";
+        const int cid = it->method->class_id;
+        out += (cid >= 0 && cid < (int)VMS_CL(g_classes).size() ? VMS_CL(g_classes)[cid].name : std::string("?")) +
+               "." + it->method->name + it->method->desc + "@" + std::to_string(it->op_pc);
+    }
+    return out.empty() ? "-" : out;
+}
+static void p123_note_exit_request(const char* via) {
+    auto& d = g_p123_diag;
+    if (d.exit_captured) return; // the first request is the one that ended the MIDlet
+    d.exit_captured = true; d.exit_via = via;
+    const auto* st = VMS_EXEC(g_active_stack);
+    d.exit_depth = st ? (int)st->size() : 0;
+    d.exit_stack = p123_java_stack(8);
+}
+static void p123_note_key_request(int code, bool release) {
+    auto& d = g_p123_diag;
+    d.last_key = code; d.last_key_release = release; d.last_key_ms = monotonic_ms(); ++d.key_requests;
+}
+static void p123_startup_drop(int reason, int code, bool release) {
+    if (reason < 0 || reason >= 6) return;
+    const uint64_t n = ++g_p123_diag.startup_drops[reason];
+    if (n <= 8)
+        log_line(std::string("STARTUP input_dropped reason=") + kP123DropNames[reason] + " code=" + std::to_string(code) +
+                 " release=" + std::to_string(int(release)) + " n=" + std::to_string(n));
+}
+static void p123_report_input_drops(const P123Diag& d) {
+    uint64_t total = 0; for (uint64_t v : d.startup_drops) total += v;
+    if (!total) return;
+    std::string line = "INPUTDROP schema=1 scope=startup_requests total=" + std::to_string(total);
+    for (int i = 0; i < 6; ++i) line += std::string(" ") + kP123DropNames[i] + "=" + std::to_string(d.startup_drops[i]);
+    log_line(line);
+}
+static void p123_report_self_exit(const P123Diag& d) {
+    const int64_t since = d.last_key_ms >= 0 ? monotonic_ms() - d.last_key_ms : -1;
+    log_line("LIFECYCLE self_exit_detail exit_kind=game_self_exit via=" + (d.exit_captured ? d.exit_via : std::string("unknown")) +
+             " last_key=" + (d.last_key_ms >= 0 ? std::to_string(d.last_key) : std::string("none")) +
+             " last_key_release=" + std::to_string(int(d.last_key_release)) +
+             " since_last_key_ms=" + std::to_string(since) + " key_requests=" + std::to_string(d.key_requests) +
+             " stack_depth=" + std::to_string(d.exit_depth) + " stack=" + (d.exit_captured ? d.exit_stack : std::string("-")));
+}
+static void p123_note_gc_skip(bool skipped) {
+    auto& d = g_p123_diag;
+    if (!skipped) { d.gc_skip_streak = 0; return; }
+    ++d.gc_skip_total;
+    if (++d.gc_skip_streak < 2000 || d.gc_warned) return;
+    d.gc_warned = true;
+    log_line("GCWARN schema=1 reason=run_depth_nonzero consecutive_skips=" + std::to_string(d.gc_skip_streak) +
+             " total_skips=" + std::to_string(d.gc_skip_total) + " threshold=2000 run_depth=" + std::to_string(VMS_EXEC(g_run_depth)) +
+             " alloc_since=" + std::to_string(VMS_HEAP(g_alloc_since)) + " array_alloc_since_gc=" + std::to_string(VMS_HEAP(g_array_alloc_since_gc)) +
+             " heap_slots=" + std::to_string(VMS_HEAP(g_heap).size()) + " once_per_suite=1 behavior=unchanged");
+}
+// 0.2.123 C6: cooperative_poll reject-reason counters (diagnostics only; the
+// poll decision never reads them). Reset together with g_poll_calls.
+enum P123PollReject { kPollShape, kPollShapeRetry, kPollFuse, kPollP1Profile, kPollNotQuiet, kPollNoBudget, kPollValues,
+    kPollClock, kPollWarmup, kPollFrameBudget, kPollNapFused, kPollTail, kPollRecheck, kPollFuseTrip, kPollRejectCount };
+static uint64_t g_p123_poll_reject[kPollRejectCount] = {};
+static const char* const kP123PollRejectNames[kPollRejectCount] = {"shape", "shape_retry", "fuse", "p1_profile", "not_quiet", "no_budget",
+    "values", "clock", "warmup", "frame_budget", "nap_fused", "tail", "recheck", "fuse_trip"};
+static inline void p123_poll_reject(P123PollReject why) { ++g_p123_poll_reject[why]; }
+static void p123_poll_reject_reset() { for (auto& v : g_p123_poll_reject) v = 0; }
+static std::string p123_poll_reject_fields() {
+    std::string out;
+    for (int i = 0; i < kPollRejectCount; ++i) out += std::string(" rej_") + kP123PollRejectNames[i] + "=" + std::to_string(g_p123_poll_reject[i]);
+    return out + " rej_scope=cooperative_poll_since_report";
+}
 static int count_args(const std::string& desc) {
     int n = 0;
     for (size_t i = 1; i < desc.size() && desc[i] != ')'; ++i) {
@@ -837,9 +1766,10 @@ static void resolve_member(const Class& c, int idx, std::string& owner, std::str
 }
 // Pacing recognizers inspect code that has not executed. Reject malformed CP
 // links locally instead of exposing the unchecked execution resolver to scans.
-static bool pacing_resolve_member(const Class& c,int idx,std::string& owner,std::string& name,std::string& desc) {
+static bool pacing_resolve_member(const Class& c,int idx,std::string& owner,std::string& name,std::string& desc,
+                                  bool allow_interface=false) {
     auto tag=[&](int cp,int kind){return cp>0&&size_t(cp)<c.cp.size()&&c.cp[cp].tag==kind;};
-    if(!tag(idx,9)&&!tag(idx,10))return false;
+    if(!tag(idx,9)&&!tag(idx,10)&&!(allow_interface&&tag(idx,11)))return false;
     const auto& e=c.cp[idx];
     if(!tag(e.a,7)||!tag(e.b,12))return false;
     const auto& nt=c.cp[e.b];
@@ -944,6 +1874,16 @@ static const std::string& read_string(int ref) {
     if (ref <= 0 || ref >= (int)VMS_HEAP(g_heap).size()) return empty;
     return VMS_HEAP(g_heap)[ref].text;
 }
+#if J2ME_OPT_ASCII_SCAN
+static int copy_ascii_string_bytes(int self) {
+    const size_t length = read_string(self).size();
+    if (utf8_ascii_span(read_string(self),0,length)!=length) return 0;
+    const int result = alloc_array("[B",length);
+    // Heap growth may move the String. Borrow its bytes only after allocation.
+    if(length)std::memcpy(VMS_HEAP(g_heap)[result].elems.byte_data(),read_string(self).data(),length);
+    return result;
+}
+#endif
 #include "exception_trace.h"
 #include "p8_diag.h"
 static void throw_new(const std::string& cls, const std::string& msg) {
@@ -962,6 +1902,24 @@ static bool class_assignable(int actual, int wanted) {
     if (c.super_id >= 0 && class_assignable(c.super_id, wanted)) return true;
     for (int i : c.interfaces) if (class_assignable(i, wanted)) return true;
     return false;
+}
+static Method* reflective_constructor(int target,int caller) {
+    const auto& cls=VMS_CL(g_classes)[target];
+    Method* ctor=find_method(target,"<init>","()V",false);
+    if(!ctor || (cls.flags&0x0600)) {
+        throw_new("java/lang/InstantiationException",cls.name);return nullptr;
+    }
+    bool same_package=false;
+    if(caller>=0) {
+        const auto& from=VMS_CL(g_classes)[caller].name;
+        const auto end=cls.name.rfind('/');
+        same_package=from.rfind('/')==end && (end==std::string::npos || cls.name.compare(0,end,from,0,end)==0);
+    }
+    const bool ctor_accessible=(ctor->flags&1) || caller==target || (!(ctor->flags&2) && same_package);
+    if(!ctor_accessible || (!(cls.flags&1) && !same_package)) {
+        throw_new("java/lang/IllegalAccessException",cls.name);return nullptr;
+    }
+    return ctor;
 }
 static std::string component_type(const std::string& desc) {
     std::string c = desc.substr(1);
@@ -986,19 +1944,44 @@ static bool type_compatible(int ref, const std::string& want) {
     const auto& o = VMS_HEAP(g_heap)[ref];
     return descriptor_assignable(o.is_array ? o.array_desc : VMS_CL(g_classes)[o.cls].name, want);
 }
+#if J2ME_OPT_OFFLINE_CONNECT_RETRY60
+static void offline_connect_retry60(int, int, const Frame&, int, const std::vector<Frame>&, const Method*, int, size_t);
+namespace m3g_gpu_bridge { static bool trusted_class(int, const char*); }
+#endif
+#if J2ME_OPT_LOADER_RETRY60
+static void loader_retry60_after_catch(int, const Frame&, const std::vector<Frame>&, const Method*, int);
+#endif
 static void throw_ref(int ref) {
+    speed_local_sleep_cancel(current_context());
+    sync_canvas_poll_cancel(current_context());
+    delegated_repaint_cancel(current_context());
+    current_context().forwarded_canvas_poll={};
+    if(current_context().nested_canvas_sleep.loop)speed_nested_canvas_sleep_cancel(current_context());
+    const bool has_nested_frame_work=speed_frame_wait_inside_sync_work();
+    if(!has_nested_frame_work)speed_sync_prefix_disrupt();
+    auto* number_catches=VMS_EXEC(g_exec_ctx).carried_paint_number_catches;
+    if(number_catches&&(has_nested_frame_work||VMS_EXEC(g_run_depth)!=1||VMS_EXEC(g_running_thread)||
+       VMS_HEAP(g_heap)[ref].cls<0||VMS_CL(g_classes)[VMS_HEAP(g_heap)[ref].cls].name!="java/lang/NumberFormatException"))
+        number_catches=nullptr;
+    counter_gate_cancel(current_context());
     cpu_raster_boundary(m3g_raster_scope::Boundary::Exception);
     diag_exception(ref); // Actual throw origin, before searching/unwinding handlers.
     current_context().compensated_sleep.cancel();
+    current_context().accumulated_sleep.cut=0;
     current_context().rechecked_deadline.cancel(); // Same-method catches must earn fresh frame evidence.
     auto& cached_context=current_context();
     cached_context.cached_elapsed.cancel();
+    if(cached_context.buffer_frame.poll_call>=0||cached_context.buffer_frame.inline_flush>=0)cached_context.buffer_frame={};
     cached_context.cached_elapsed.rejected_anchor_us=cached_context.field_gate_anchor.real_us;
     VMS_EXEC(g_thrown) = true;
     auto* st = VMS_EXEC(g_active_stack);
     if (!st) die("throw outside run");
     Method* p1_origin=st->empty()?nullptr:st->back().method;
     const int p1_origin_bci=st->empty()?-1:st->back().op_pc;const size_t p1_origin_depth=st->size();
+#if J2ME_OPT_OFFLINE_CONNECT_RETRY60
+    const int offline_argument = p1_origin && p1_origin_bci == 69 && p1_origin->name == "open" &&
+        !st->back().locals.empty() && !st->back().locals[0].is_long ? st->back().locals[0].ref : 0;
+#endif
     current_context().p1_throw_method=p1_origin;current_context().p1_throw_bci=p1_origin_bci;current_context().p1_throw_frames=p1_origin_depth;
     while (!st->empty()) {
         Frame& fr = st->back();
@@ -1012,12 +1995,31 @@ static void throw_ref(int ref) {
             bool match = h.catch_cp == 0;
             if (!match) match = type_compatible(ref, cp_class(owner, h.catch_cp));
             if (!match) continue;
+            if(has_nested_frame_work&&st->size()<=current_context().wait_frame.depth) {
+                speed_sync_prefix_disrupt();
+            }
+            if(number_catches&&h.catch_cp)++*number_catches;
             p1_caught(ref,fr,h.pc,p1_origin,p1_origin_bci,p1_origin_depth);
             fr.stack.clear();
             fr.stack.push_back(Value::of_ref(ref));
             fr.pc = h.pc;
+#if J2ME_OPT_OFFLINE_CONNECT_RETRY60
+            if (offline_argument)
+                offline_connect_retry60(ref, offline_argument, fr, h.pc, *st, p1_origin, p1_origin_bci, p1_origin_depth);
+#endif
+#if J2ME_OPT_LOADER_RETRY60
+            if (VMS_EXEC(g_running_thread) && st == &current_context().frames && st->size() == 1) {
+                auto& loader = current_context().loader_retry60;
+                if (loader.method == fr.method && (fr.op_pc != 8 || fr.pc != 15)) {
+                    loader.failures = 0;
+                    loader.pending = false;
+                }
+                loader_retry60_after_catch(ref, fr, *st, p1_origin, p1_origin_bci);
+            }
+#endif
             return;
         }
+        if(fr.init_class>=0||fr.sync_acquired)number_catches=nullptr;
         if (st->back().init_class >= 0) {
             complete_class_initialization(st->back(), false, ref);
             if (!type_compatible(ref,"java/lang/Error")) {
@@ -1028,6 +2030,7 @@ static void throw_ref(int ref) {
                 ref=wrapped;
             }
         }
+        startup_frame_finished(st->back(),false);
         release_frame_monitor(st->back());
         st->pop_back();
     }
@@ -1043,17 +2046,87 @@ static void report_uncaught(int ref) {
     diag_fault("JAVA_UNCAUGHT",message.c_str());
     log_line("EX " + message);
     log_exception_trace(ref);
+    if(VMS_EXEC(g_exec_ctx).startup.capture){VMS_EXEC(g_exec_ctx).startup.enqueue_fault=true;return;}
+    if(startup_live()&&!VMS_EXEC(g_running_thread)){
+        auto& r=VMS_EXEC(g_exec_ctx).startup;r.ui_fault=true;r.canvas_failed=true;
+        r.state=startup_compat::startup_reduce(r.state,{startup_compat::EventKind::SelfDestroy,r.state.token}).state;
+        log_line("STARTUP event_callback_failed exit_pending=1 forced_cancel_supported=0");return;
+    }
     if (VMS_EXEC(g_running_thread)) { VMS_EXEC(g_running_thread)->p1_end_reason=1; log_line("THREAD " + message); finish_thread(*VMS_EXEC(g_running_thread)); }
     else die(message);
+}
+// P1 (0.2.124) callback boundary bookkeeping. Key = kind + declaring class +
+// method name + descriptor (strings only; no game/JAR/hash rules).
+namespace p124cb {
+struct Stat { uint64_t streak=0, total=0; };
+static constexpr uint64_t kStorm=300, kFullTraces=50, kTraceEvery=100;
+static std::unordered_map<std::string,Stat> g_stats;
+static uint64_t g_storms=0, g_max_streak=0;
+static const char* name(CallbackKind k){
+    switch(k){case CallbackKind::Paint:return "paint";case CallbackKind::Key:return "key";case CallbackKind::ShowNotify:return "showNotify";
+    case CallbackKind::HideNotify:return "hideNotify";case CallbackKind::SizeChanged:return "sizeChanged";case CallbackKind::CommandAction:return "commandAction";
+    case CallbackKind::ItemStateChanged:return "itemStateChanged";case CallbackKind::Serial:return "serial";default:return "none";}
+}
+static std::string key(CallbackKind k, Method* m){
+    return std::string(name(k))+":"+(m&&m->class_id>=0?VMS_CL(g_classes)[m->class_id].name:std::string("?"))+"."+(m?m->name+m->desc:std::string("?"));
+}
+}
+static bool callback_boundary_fault(CallbackKind kind, Method* entry, int ref, bool nested) {
+    using namespace p124cb;
+    const std::string k=key(kind,entry);
+    auto& s=g_stats[k];++s.streak;++s.total;++g_callback_fault_all;g_max_streak=std::max(g_max_streak,s.streak);
+    std::string cn = (ref > 0 && VMS_HEAP(g_heap)[ref].cls >= 0) ? VMS_CL(g_classes)[VMS_HEAP(g_heap)[ref].cls].name : "exception";
+    std::string msg;
+    if (ref > 0) if (Field* f = find_field(VMS_HEAP(g_heap)[ref].cls, "detail", "Ljava/lang/String;")) msg = read_string(VMS_HEAP(g_heap)[ref].fields[f->slot].ref);
+    const std::string thread=VMS_EXEC(g_running_thread)?std::to_string(VMS_EXEC(g_running_thread)->ref):std::string("main");
+    if (s.streak >= kStorm) {
+        ++g_storms;
+        log_line("CALLBACK_FAULT_STORM kind="+std::string(name(kind))+" key="+k+" exception="+cn+" n="+std::to_string(s.streak)+" total="+std::to_string(s.total)+
+                 " all="+std::to_string(g_callback_fault_all)+" storm_at="+std::to_string(kStorm)+" nested="+(nested?"1":"0")+" thread="+thread+" action=legacy_uncaught");
+        return false; // the caller continues with the unchanged pre-P1 path
+    }
+    if (s.total <= kFullTraces || s.total % kTraceEvery == 0) {
+        log_line("EX uncaught " + cn + (msg.empty() ? "" : " " + msg));
+        log_exception_trace(ref);
+    }
+    log_line("CALLBACK_FAULT kind="+std::string(name(kind))+" key="+k+" exception="+cn+" n="+std::to_string(s.streak)+" total="+std::to_string(s.total)+
+             " all="+std::to_string(g_callback_fault_all)+" storm_at="+std::to_string(kStorm)+" nested="+(nested?"1":"0")+" thread="+thread+" action=continue");
+    if (s.total == 1) { const std::string d = "callback " + k + " " + cn; diag_fault("CALLBACK_FAULT", d.c_str(), false); }
+    g_callback_boundary_faulted = true;
+    return true;
+}
+static void callback_boundary_ok(CallbackKind kind, Method* entry) {
+    if (!g_callback_fault_all) return; // zero cost for games without callback faults
+    auto it = p124cb::g_stats.find(p124cb::key(kind, entry));
+    if (it != p124cb::g_stats.end()) it->second.streak = 0;
+}
+static void callback_boundary_paint_ok() {
+    if (!g_callback_fault_all) return;
+    for (auto& kv : p124cb::g_stats) kv.second.streak = 0;
+}
+// Per-suite: a new launch starts with clean counters (screen switches never reset them).
+static void callback_boundary_reset() {
+    p124cb::g_stats.clear(); p124cb::g_storms = p124cb::g_max_streak = 0; g_callback_fault_all = 0;
+    g_callback_boundary_next = CallbackKind::None; g_callback_boundary_faulted = false;
+}
+static void callback_boundary_report() {
+    if (!g_callback_fault_all) return;
+    log_line("CALLBACK_FAULT_SUMMARY all="+std::to_string(g_callback_fault_all)+" keys="+std::to_string(p124cb::g_stats.size())+
+             " max_streak="+std::to_string(p124cb::g_max_streak)+" storms="+std::to_string(p124cb::g_storms));
 }
 
 static void image_layout_dirty(int ref) {
     Obj& o = VMS_HEAP(g_heap)[ref]; o.image_layout_version = o.image_content_version = resver::tick(); ++resver::g_stats.image_layout;
 }
-static std::vector<uint8_t>* pixels_of(int target, int& w, int& h) {
-    if (target == 0) { w = VMS_RS(g_screen_w); h = VMS_RS(g_screen_h); return &VMS_RS(g_fb); }
-    if (target <= 0 || target >= (int)VMS_HEAP(g_heap).size()) return nullptr;
+static bool pixel_dimensions(int target, int& w, int& h) {
+    if (target == 0) { w = VMS_RS(g_screen_w); h = VMS_RS(g_screen_h); return true; }
+    if (target < 0 || size_t(target) >= VMS_HEAP(g_heap).size()) return false;
     w = VMS_HEAP(g_heap)[target].width; h = VMS_HEAP(g_heap)[target].height;
+    return true;
+}
+static std::vector<uint8_t>* pixels_of(int target, int& w, int& h) {
+    if (!pixel_dimensions(target,w,h)) return nullptr;
+    if (!target) return &VMS_RS(g_fb);
     // P2.5: the mutable image view is the image write barrier (short borrow; pixels and alpha).
     VMS_HEAP(g_heap)[target].image_content_version = resver::tick(); ++resver::g_stats.image_content;
     return &VMS_HEAP(g_heap)[target].pixels;
@@ -1149,8 +2222,10 @@ static void draw_begin() {
     VMS_RS(g_drawacc) = {};
     VMS_RS(g_drawacc).on = VMS_DIAG(g_log_draw) && (VMS_RS(g_game_frames) % 30) == 0;
 }
-static void draw_end(const std::string& who) {
+static ResourceKey resource_key_of(int ref);
+static void draw_end(const std::string& who,int canvas=0) {
     ++VMS_DIAG(g_p1).draw_id;
+    VMS_DIAG(g_p1).draw_canvas=(canvas==VMS_RS(g_current)&&canvas==VMS_RS(g_shown))?resource_key_of(canvas):ResourceKey{};
     VMS_RS(g_game_frames)++;
     VMS_RS(g_frame_metrics).record(paint_clock_us(),VMS_RS(g_fb));
     if (!VMS_RS(g_drawacc).on) return;
@@ -1171,6 +2246,13 @@ static void draw_end(const std::string& who) {
              " sample=" + VMS_RS(g_drawacc).sample);
 }
 #include "small_font12.h"
+static void prepare_game_fonts() {
+    // ROMFS is mounted before this startup call. Keep immutable bitmap reads
+    // out of the first menu/game paint, including the instant-restore path.
+    // Invalid codepoints initialize the existing caches without drawing text.
+    (void)find_cjk(-1);
+    (void)small_font12::find(-1);
+}
 static void draw_string(int gfx, int target, int x, int y, int color, const std::string& s) {
     int tw=0,th=0;auto* px=pixels_of(target,tw,th);if(!px)return;
     auto surface=gfx_surface(gfx,target,*px,tw,th);
@@ -1182,12 +2264,19 @@ static void draw_string(int gfx, int target, int x, int y, int color, const std:
         const uint8_t* cjk=cp>=128?find_cjk(cp):nullptr;
         const uint8_t* native12=h==12?small_font12::find(cp):nullptr;
         const int source_width=cp<128?8:16;
+        const int natural_width=source_width*h/16;
+        const bool squeeze=font.compact_small_monospace()&&cp>=128;
+        const int glyph_width=squeeze?cell:natural_width;
+        const int inset=(cell-glyph_width)/2;
+        const bool squeeze_native=native12&&squeeze;
+        const int raster_width=squeeze_native?natural_width:source_width;
+        const int raster_height=squeeze_native?h:16;
         const unsigned opacity=surface.opacity;
         auto bits_at=[&](int row) {
+            if(squeeze_native)return (native12[row*2]<<8)|native12[row*2+1];
             return cp<128?(cp>=32&&cp<127?int(latin16[cp-32][row]):0):
                 cjk?((cjk[row*2]<<8)|cjk[row*2+1]):(row==0||row==15?0xffff:0x8001);
         };
-        const int glyph_width=source_width*h/16,inset=(cell-glyph_width)/2;
         // 0.2.108: the 16-row Latin source has its baseline on source row 12.
         // Plain 20px scaling put that row on display rows 15-16 (1px below the
         // 20px baseline row 15); sampling one row later ends it on row 15.
@@ -1197,19 +2286,20 @@ static void draw_string(int gfx, int target, int x, int y, int color, const std:
             const int shift=(font.style&2)?(h-1-row)/4:0;
             for(int col=0;col<glyph_width;++col) {
                 unsigned coverage=0;
-                if(native12) {
+                if(native12&&!squeeze) {
                     if(((native12[row*2]<<8)|native12[row*2+1])&(0x8000>>col))coverage=255;
                 } else if(h<16) {
-                    // Integrate the source bitmap area instead of dropping
-                    // strokes when a 16px CJK glyph is reduced to 12px.
-                    const int x0=col*source_width,x1=x0+source_width,y0=row*16,y1=y0+16;
+                    // Keep strokes by integrating the bitmap area when
+                    // reducing its height or fitting it in the compact cell.
+                    const int x0=col*raster_width,x1=x0+raster_width,y0=row*raster_height,y1=y0+raster_height;
                     int ink=0;
                     for(int sy=y0/h;sy<=(y1-1)/h;++sy) {
                         const int wy=std::min(y1,(sy+1)*h)-std::max(y0,sy*h),bits=bits_at(sy);
                         for(int sx=x0/glyph_width;sx<=(x1-1)/glyph_width;++sx)
                             if(bits&(0x8000>>sx))ink+=wy*(std::min(x1,(sx+1)*glyph_width)-std::max(x0,sx*glyph_width));
                     }
-                    coverage=unsigned((ink*255+source_width*8)/(source_width*16));
+                    const int area=raster_width*raster_height;
+                    coverage=unsigned((ink*255+area/2)/area);
                 } else if((row+latin_row_bias)*16/h<16&&(bits_at((row+latin_row_bias)*16/h)&(0x8000>>(col*source_width/glyph_width))))coverage=255;
                 if(!coverage)continue;
                 surface.opacity=(opacity*coverage+127)/255;
@@ -1238,7 +2328,7 @@ static bool gfx_anchor_ok(int anchor, bool text) {
 static void draw_region(int gfx, int target, int image_ref, int sx, int sy, int w, int h, int transform, int dx, int dy);
 // Resolved native ()I queries keep their diagnostic/profiling boundary and
 // original invoke charge, without constructing native argument/result Frames.
-// Non-void queries are excluded by the existing region-JIT Graphics admission.
+// The interpreter and checked compiled queries share this call boundary.
 static int gfx_query_intrinsic(int kind,int self,Method* method) {
     const auto diagnostic=diag_native_enter(method);
     int result=0;
@@ -1491,6 +2581,31 @@ static void read_argb(int target, int tx, int ty, int array, int offset, int sca
     if(array<=0||array>=(int)VMS_HEAP(g_heap).size()||w<=0||h<=0) return;
     int tw=0,th=0;auto* src=pixels_of(target,tw,th);if(!src)return;
     auto& e=VMS_HEAP(g_heap)[array].elems;
+    const int64_t left=int64_t(x)+tx,top=int64_t(y)+ty;
+    const auto* alpha=target>0?&VMS_HEAP(g_heap)[target].alpha:nullptr;
+    const uint64_t image_size=tw>0&&th>0?uint64_t(tw)*th:0;
+    if(left>=0&&top>=0&&left+w<=tw&&top+h<=th&&image_size<=src->size()/3&&
+       (!alpha||alpha->empty()||alpha->size()>=image_size)&&
+       raster_primitives::array_range(e.size(),offset,scan,w,h)){
+        // Validate both planes and the entire strided destination before
+        // taking one short, versioned write view. The partially clipped and
+        // non-int paths below retain the individual-element behavior.
+        if(auto* out=e.int_bytes_for_write()){
+            const uint8_t* alpha_bytes=alpha&&!alpha->empty()?alpha->data():nullptr;
+            for(int yy=0;yy<h;++yy){
+                const size_t source_row=size_t(top+yy)*size_t(tw)+size_t(left);
+                const size_t output_row=size_t(int64_t(offset)+int64_t(yy)*scan);
+                const uint8_t* rgb=src->data()+3*source_row;
+                uint8_t* dst=out+4*output_row;
+                for(int xx=0;xx<w;++xx,rgb+=3,dst+=4){
+                    const uint32_t a=alpha_bytes?alpha_bytes[source_row+size_t(xx)]:255;
+                    const uint32_t argb=(a<<24)|(uint32_t(rgb[0])<<16)|(uint32_t(rgb[1])<<8)|rgb[2];
+                    std::memcpy(dst,&argb,4);
+                }
+            }
+            return;
+        }
+    }
     for(int yy=0;yy<h;++yy)for(int xx=0;xx<w;++xx) {
         int64_t idx=int64_t(offset)+int64_t(yy)*scan+xx;
         if(idx<0||uint64_t(idx)>=e.size())continue;
@@ -1528,7 +2643,7 @@ static void screen_notify_size(int target) {
         screen_meta_set(target,meta);return; // default initial 240x320 keeps its old callback order
     }
     meta.w=VMS_RS(g_screen_w);meta.h=VMS_RS(g_screen_h);meta.notified=true;screen_meta_set(target,meta);
-    if(Method* m=find_method(VMS_HEAP(g_heap)[target].cls,"sizeChanged","(II)V",true))run_event_callback(m,{Value::of_ref(target),Value::of_i(meta.w),Value::of_i(meta.h)});
+    if(Method* m=find_method(VMS_HEAP(g_heap)[target].cls,"sizeChanged","(II)V",true))run_event_callback(m,{Value::of_ref(target),Value::of_i(meta.w),Value::of_i(meta.h)},CallbackKind::SizeChanged);
 }
 static std::string g_canvas_notice;
 static void select_screen_sidecar(const std::string& jar,const std::string& identity="") {
@@ -1644,6 +2759,27 @@ static void install_image(Method* m, std::vector<uint8_t> rgb, std::vector<uint8
 static int32_t int_bits(uint32_t v) { int32_t r; std::memcpy(&r, &v, 4); return r; }
 #include "stream_intrinsics.h"
 #include "runtime/library_intrinsics.inc"
+#if J2ME_OPT_DEADLINE_YIELD60
+static void bind_deadline_console_api(int cid,const std::vector<uint8_t>& bytes) {
+    static constexpr const char* classes[][2]={
+        {"java/lang/System","cdf6aecd81568a0a29df3b73b8c5d9b8a4967361beabb375b4dfd17b56986139"},
+        {"java/lang/StringBuffer","b4868c612ec181ace91d5330f6a4f30d437658a2c31f58b7173a5e6f219f1a47"},
+        {"java/lang/StringBuilder","94c511b2aa2d50840d3e45922c336103dbdb2698accc3b3fca2bb0012f68c53c"},
+        {"java/lang/String","3d3d6603ada831fb02597eab1dfca4b3680f27ee5a36dcb2e06484a59fa670f6"},
+        {"java/lang/Object","543ec848b8ff7743e1cec9600968103c680ff14e77302515b090837d62d73e2f"},
+        {"java/io/PrintStream","dae14d4ebcc2f1764dae633f1010460519ed9f3772938e9a09d5429b0f3d06bb"},
+        {"java/io/Writer","af626f6183e322df5b2da5469a68dda3878085261184fe5d644ed5f1259f4c83"},
+        {"java/io/OutputStream","61a5dc925c28b35782b6e4d0dff1dca44951451be271449c0f835ff5d6966441"},
+        {"java/io/OutputStreamWriter","969a7e15289c0b4e5e86c9a21ed960eea16947b766020859d5edf7ca39e246c8"},
+        {"java/io/ConsoleOutputStream","7feddecdaf3d719853727dc8b9b2dc53b8d8dabd54599bb4989b0b9e465b7e16"},
+    };
+    auto& cls=VMS_CL(g_classes)[cid];
+    for(const auto& entry:classes)if(cls.name==entry[0]) {
+        cls.deadline_console_api=rms_jar_identity(bytes.data(),bytes.size())==entry[1];
+        return;
+    }
+}
+#endif
 static int64_t long_bits(uint64_t v) { int64_t r; std::memcpy(&r, &v, 8); return r; }
 template<class T> static T java_fp_integer(double v) {
     if (std::isnan(v)) return 0;
@@ -1665,16 +2801,76 @@ static int dcmp(double a, double b, int nan) {
     return a > b ? 1 : a < b ? -1 : 0;
 }
 
+// P10 (0.2.124): only after the exact name and the old "dir/file -> root file"
+// fallback both miss. (1) unique case-insensitive full-path match; (2) a root
+// request with an extension matches a unique entry with the same file name in
+// any directory. Ambiguity stays a miss. Never matches .class, META-INF/ or
+// directory entries. Exact hits never reach this function.
+namespace p124res {
+struct Index { const void* map=nullptr; size_t size=0; std::unordered_map<std::string,std::vector<std::string>> lower,base; };
+inline Index g_index; inline uint64_t g_case=0,g_basename=0,g_ambiguous=0,g_logged=0;
+inline std::string lower(std::string v){for(char& c:v)if(c>='A'&&c<='Z')c=char(c-'A'+'a');return v;}
+inline bool eligible(const std::string& name){
+    if(name.empty()||name.back()=='/'||name.compare(0,9,"META-INF/")==0)return false;
+    return !(name.size()>=6&&name.compare(name.size()-6,6,".class")==0);
+}
+}
+static const std::vector<uint8_t>* p124_resource_fallback(const std::string& path) {
+    using namespace p124res;
+    auto& files=VMS_CL(g_jar_files);
+    if(path.empty()||!eligible(path))return nullptr;
+    if(g_index.map!=&files||g_index.size!=files.size()){
+        g_index=Index{};g_index.map=&files;g_index.size=files.size();
+        for(const auto& kv:files){
+            if(!eligible(kv.first))continue;
+            g_index.lower[lower(kv.first)].push_back(kv.first);
+            const size_t slash=kv.first.rfind('/');
+            if(slash!=std::string::npos)g_index.base[kv.first.substr(slash+1)].push_back(kv.first);
+        }
+    }
+    auto note=[&](const char* kind,const std::string& detail){
+        if(++g_logged<=32)log_line(std::string("RESFALLBACK kind=")+kind+" n="+std::to_string(g_logged)+" req="+path+" "+detail);
+    };
+    auto hit=[&](const char* kind,const std::string& name)->const std::vector<uint8_t>*{
+        auto found=files.find(name);if(found==files.end())return nullptr;
+        if(kind[0]=='c')++g_case;else ++g_basename;
+        note(kind,"hit="+name);return &found->second;
+    };
+    auto lc=g_index.lower.find(lower(path));
+    if(lc!=g_index.lower.end()){
+        if(lc->second.size()==1)return hit("case",lc->second.front());
+        ++g_ambiguous;note("ambiguous","rule=case candidates="+std::to_string(lc->second.size()));return nullptr;
+    }
+    const size_t dot=path.rfind('.');
+    if(path.find('/')!=std::string::npos||dot==std::string::npos||dot==0||dot+1==path.size())return nullptr;
+    auto bn=g_index.base.find(path);
+    if(bn==g_index.base.end())return nullptr;
+    if(bn->second.size()==1)return hit("basename",bn->second.front());
+    ++g_ambiguous;note("ambiguous","rule=basename candidates="+std::to_string(bn->second.size()));return nullptr;
+}
+// P11 (0.2.125): entries the tolerant ZIP reader left out because their CRC
+// was wrong. A request for exactly such a name is a miss: it must never be
+// redirected to another file by the root or P10 fallbacks.
+namespace p125zip { inline std::unordered_set<std::string> g_bad; inline uint64_t g_bad_hits=0; }
+static bool p125_known_bad(const std::string& name,const char* via){
+    if(p125zip::g_bad.empty()||!p125zip::g_bad.count(name))return false;
+    if(++p125zip::g_bad_hits<=32)log_line("ZIPBADCRC entry="+name+" reason=crc_mismatch via="+via+" action=miss n="+std::to_string(p125zip::g_bad_hits));
+    return true;
+}
 static const std::vector<uint8_t>* jar_lookup(std::string path) {
     auto scheme = path.find("://");
     if (scheme != std::string::npos) path = path.substr(scheme + 3);
     while (!path.empty() && path.front() == '/') path.erase(path.begin());
+    if (p125_known_bad(path, "resource")) return nullptr;
     auto it = VMS_CL(g_jar_files).find(path);
     if (it == VMS_CL(g_jar_files).end()) {
         auto slash = path.rfind('/');
-        if (slash != std::string::npos) it = VMS_CL(g_jar_files).find(path.substr(slash + 1));
+        if (slash != std::string::npos) {
+            if (p125_known_bad(path.substr(slash + 1), "resource_root")) return nullptr;
+            it = VMS_CL(g_jar_files).find(path.substr(slash + 1));
+        }
     }
-    if (it == VMS_CL(g_jar_files).end()) return nullptr;
+    if (it == VMS_CL(g_jar_files).end()) return p124_resource_fallback(path);
     return &it->second;
 }
 static int stream_from(const std::vector<uint8_t>& data) {
@@ -1686,7 +2882,20 @@ static int stream_from(const std::vector<uint8_t>& data) {
     if (Method* init = find_method(cid, "<init>", "([B)V", false)) run(init, {Value::of_ref(ref), Value::of_ref(bytes)});
     return ref;
 }
+static bool startup_worker_allowed(const JavaThreadContext&);
+static void startup_capture_worker(JavaThreadContext&);
+static void startup_worker_terminated(JavaThreadContext&);
+static bool startup_live();
+static bool startup_ui_allowed(int target,bool boundary=true);
+static bool startup_state_blocked();
+static void startup_publish_screen(int);
+static void startup_frame_finished(Frame&,bool);
+static bool startup_native_request(const std::string&,int,int);
+static void startup_begin_explicit();
+static void startup_reconcile();
+static bool direct_handshake_calc_ready(JavaThreadContext&);
 #include "threading.h"
+#include "startup_compat_runtime.inc"
 #include "m3g_support.h"
 #include "m3g_geometry.h"
 #include "micro3d_support.h"
@@ -1701,6 +2910,8 @@ static int stream_from(const std::vector<uint8_t>& data) {
 #include "m3g_gpu_bridge.inc"
 #include "m3g_cpu_raster_bridge.inc"
 
+static void repaint_input_probe(int,const Method*);
+#include "runtime/media_events.inc"
 #include "runtime/midp_bridge.inc"
 
 static void place_args(std::vector<Value>& locals, const std::vector<Value>& a) {
@@ -1713,6 +2924,8 @@ static void place_args(std::vector<Value>& locals, const std::vector<Value>& a) 
 #include "runtime/native_jit.inc"
 #include "paint_hotspots241.h"
 #include "runtime/deterministic_cost.inc"
+static void gc_interpreter_safepoint();
+#include "ordinary_start_guard.inc"
 #include "runtime/interpreter.inc"
 #include "runtime_diagnostics.inc"
 #include "causal_diagnostics.inc"
@@ -1721,6 +2934,7 @@ static void place_args(std::vector<Value>& locals, const std::vector<Value>& a) 
 
 #include "p7_present_measure.h"
 #include "gc_roots.h"
+static bool gc_slot_live(int r);
 // Mark phase (roots from every module's roots(), then trace). Also the test hook for root-set comparisons.
 static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool allow_parallel = true) {
     auto root = [&](int ref) {
@@ -1733,6 +2947,12 @@ static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool 
         void ref(int x) { r(x); } void val(const Value& x) { rv(x); }
     } visitor{root, root_val};
     j2me_gc::all_roots(visitor);
+    // A top-level native caller may retain pre-entry Values outside RootScope.
+    // Retain those objects AND their newly linked children for this one managed
+    // call. Native reentries are excluded from the new collection boundary.
+    const auto& ages=VMS_HEAP(g_interpreter_gc);
+    if(ages.collecting_inside)for(size_t i=1;i<VMS_HEAP(g_heap).size();++i)
+        if(ages.predates(i)&&gc_slot_live(int(i)))root(int(i));
     const bool p7_adapt = allow_parallel && p7gc::g_enabled && VMS_HEAP(g_heap).size() >= p7gc::MinSlots;
     const int p7_mode = p7_adapt ? (r4::state.active?1:p7gc::g_adapt.choose()) : 0;
     const auto p7_t0 = std::chrono::steady_clock::now();
@@ -1785,6 +3005,61 @@ static void gc_mark_phase(std::vector<char>& mark, std::vector<int>& work, bool 
         }
     }
 }
+static bool timer_queue_idle(const JavaThreadContext& peer,int queue);
+
+// This list is local to one stop-the-world collection. Only consider workers
+// already parked at the library's empty-queue wait, never a queued deadline
+// or a callback that happened to consume the last task.
+struct GcIdleTimers {
+    std::unordered_map<int,JavaThreadContext*> queues;
+    int timer_class=-1, owner_slot=-1, closed_slot=-1;
+
+    GcIdleTimers() {
+        const auto& index=VMS_CL(g_class_index);
+        const auto timer=index.find("java/util/Timer"), queue=index.find("java/util/TimerQueue");
+        if(timer==index.end()||queue==index.end())return;
+        if(!m3g_gpu_bridge::trusted_class(timer->second,"java/util/Timer")||
+           !m3g_gpu_bridge::trusted_class(queue->second,"java/util/TimerQueue"))return;
+        const Field* owner=find_field(timer->second,"queue","Ljava/util/TimerQueue;");
+        const Field* closed=find_field(queue->second,"closed","Z");
+        if(!owner||owner->owner!=timer->second||owner->slot<0||
+           !closed||closed->owner!=queue->second||closed->slot<0)return;
+        timer_class=timer->second;owner_slot=owner->slot;closed_slot=closed->slot;
+        for(auto& peer:VMS_EXEC(g_threads)) {
+            const int ref=peer.monitor;
+            if(peer.executing||ref<=0||size_t(ref)>=VMS_HEAP(g_heap).size()||
+               VMS_HEAP(g_heap)[ref].cls!=queue->second||!timer_queue_idle(peer,ref))continue;
+            const auto monitor=VMS_EXEC(g_monitors).find(ref);
+            if(monitor!=VMS_EXEC(g_monitors).end()&&!monitor->second.owner&&
+               monitor->second.waiters.size()==1&&monitor->second.waiters.front()==&peer) {
+                // Javac's verified frame at this wait retains only this, ready
+                // (null), and the queue monitor. In particular the completed
+                // task and its old monitor temporary must not root its owner.
+                auto& locals=peer.frames[1].locals;
+                for(size_t i=3;i<locals.size();++i)locals[i]=Value{};
+                queues.emplace(ref,&peer);
+            }
+        }
+    }
+
+    void keep_owner(const Obj& object) {
+        if(object.cls<0||size_t(owner_slot)>=object.fields.size())return;
+        const int ref=object.fields[owner_slot].ref;
+        if(!ref)return;
+        auto it=queues.find(ref);
+        if(it!=queues.end()&&class_assignable(object.cls,timer_class))queues.erase(it);
+    }
+
+    void close_orphans() {
+        for(const auto& item:queues) {
+            VMS_HEAP(g_heap)[item.first].fields[closed_slot]=Value::of_i(1);
+            auto& worker=*item.second;
+            cancel_frame_wait_and_prep(worker);
+            begin_monitor_reacquire(worker,"timer_owner_collected",0);
+        }
+    }
+};
+
 static void gc_collect(const std::string& why) {
     cpu_raster_boundary(m3g_raster_scope::Boundary::Yield); P61_SCOPE(3, nullptr); P7_SCOPE(Gc);
     native_prep_runtime::Pause prep_pause;
@@ -1802,12 +3077,28 @@ static void gc_collect(const std::string& why) {
     std::vector<char> mark(VMS_HEAP(g_heap).size(),0);
     std::vector<int> work;
 #endif
+    GcIdleTimers idle_timers;
     gc_mark_phase(mark, work);
     // Derived indexes are weak: discard dead array identities BEFORE reuse.
     VMS_NATIVE(g_library_indexes).sweep([&](int ref) { return ref>0 && size_t(ref)<mark.size() && mark[ref]; });
+    // The allocator removes an entry before reusing it. A verified vacancy
+    // only needs a mark byte, avoiding reads of the sparse Obj deque.
+    const auto& free_slots=VMS_HEAP(g_free);
+    const auto slots=mark.size();
+    const bool sparse_sweep=VMS_EXEC(g_speed_cap)==60&&!r4::state.active&&
+        VMS_HEAP(g_gc_free_slots_vacant)&&slots>=65536&&free_slots.size()>slots-slots/4;
+    constexpr char vacant_mark=2;
+    if(sparse_sweep) {
+        for(const int slot:free_slots)
+            if(slot>0&&size_t(slot)<slots&&!mark[slot])mark[slot]=vacant_mark;
+    }
     int freed = 0, live = 0;
     for (int i = 1; i < (int)VMS_HEAP(g_heap).size(); ++i) {
-        if (mark[i]) { live++; continue; }
+        if(mark[i]==vacant_mark)continue;
+        if (mark[i]) {
+            if(!idle_timers.queues.empty())idle_timers.keep_owner(VMS_HEAP(g_heap)[i]);
+            live++; continue;
+        }
         bool vacant = VMS_HEAP(g_heap)[i].cls < 0 && !VMS_HEAP(g_heap)[i].is_array && VMS_HEAP(g_heap)[i].text.empty() && VMS_HEAP(g_heap)[i].pixels.empty() &&
                       VMS_HEAP(g_heap)[i].fields.empty() && VMS_HEAP(g_heap)[i].elems.empty();
         if (vacant) continue;
@@ -1820,12 +3111,14 @@ static void gc_collect(const std::string& why) {
         VMS_RS(g_gfx_color).erase(i); VMS_RS(g_gfx_target).erase(i); VMS_RS(g_gfx_tx).erase(i); VMS_RS(g_gfx_ty).erase(i); VMS_RS(g_clip).erase(i);
         VMS_HEAP(g_free).push_back(i); freed++;
     }
+    idle_timers.close_orphans();
     if (freed > 0 && (++VMS_HEAP(g_gc_logs) <= 2 || (VMS_HEAP(g_gc_logs) % 20) == 0))
         log_line("GC " + why + " live=" + std::to_string(live) + " freed=" + std::to_string(freed) +
                  " slots=" + std::to_string(VMS_HEAP(g_heap).size()) + " freelist=" + std::to_string(VMS_HEAP(g_free).size()) +
                  " array_bytes=" + std::to_string(VMS_HEAP(g_array_payload_live)) + " array_peak=" + std::to_string(VMS_HEAP(g_array_payload_peak)));
     VMS_HEAP(g_alloc_since) = 0;
     VMS_HEAP(g_array_alloc_since_gc) = 0;
+    if(!VMS_HEAP(g_interpreter_gc).collecting_inside&&!VMS_EXEC(g_run_depth))VMS_HEAP(g_interpreter_gc).outer_due=false;
     VMS_RS(g_frame_metrics).pending.gc_pauses.add(uint64_t(std::max<int64_t>(0,paint_clock_us()-gc_started_us)));
     work.clear(); // No stale object ids can become roots of a later collection.
     diag_native_leave(diagnostic_phase);
@@ -1940,19 +3233,39 @@ static void gc_safepoint_report() {
         " rootscope=" + std::to_string(g.v_rootscope) + ") gc_cycles=" + std::to_string(VMS_HEAP(g_gc_cycles)) + " peak_slots=" + std::to_string(g.peak_slots) +
         " array_peak=" + std::to_string(VMS_HEAP(g_array_payload_peak)) + " mode=count_only");
 }
+static void gc_interpreter_safepoint() {
+    // Most polls have no collection pressure. Keep these independent of the
+    // number of cooperative peers, including those parked in monitor waits.
+    if(VMS_HEAP(g_alloc_since)<4096&&VMS_HEAP(g_array_alloc_since_gc)<4*1024*1024)return;
+    auto& ages=VMS_HEAP(g_interpreter_gc);
+    if(r4::state.active||!ages.run_active||ages.collecting_inside||ages.fence_epoch!=resver::g_epoch||
+       VMS_EXEC(g_run_depth)!=1||VMS_EXEC(g_exec_ctx).native_call_depth||VMS_RS(g_paint_depth)||
+       jit236::active_code_calls()||VMS_HEAP(g_root_stacks).size()!=1||
+       VMS_HEAP(g_root_stacks).back().first!=VMS_EXEC(g_active_stack)||
+       VMS_HEAP(g_root_stacks).back().second!=&current_context()||
+       !VMS_EXEC(g_active_stack)||VMS_EXEC(g_active_stack)->empty())return;
+    if(&current_context()!=&VMS_EXEC(g_main_thread)&&VMS_EXEC(g_main_thread).executing)return;
+    for(const auto& peer:VMS_EXEC(g_threads))if(&peer!=&current_context()&&peer.executing)return;
+    ages.collecting_inside=true;
+    gc_collect("interpreter");
+    ages.collecting_inside=false;
+    ages.outer_due=true; // release conservative pins at the next old safe point
+    gc_verify_frames("interpreter");
+}
 static void gc_safepoint(GcPoint point) {
     const size_t pi = size_t(point); const char* why = point == GcPoint::Threads ? "threads" : "paint";
     ++g_gc_sp.calls[pi]; g_gc_sp.peak_slots = std::max(g_gc_sp.peak_slots, VMS_HEAP(g_heap).size());
+    p123_note_gc_skip(VMS_EXEC(g_run_depth) != 0);
     if (VMS_EXEC(g_run_depth) != 0) { ++g_gc_sp.skipped_depth[pi]; S0_HOOK(++s0.gc_skipped_run_depth); return; } // Host native continuations may still hold unregistered temporary Values.
     // GC stress (test only): J2ME_GC_STRESS=N forces a collection at the next legal safepoint (this function,
     // VMS_EXEC(g_run_depth)==0) once N objects were allocated. 0/unset = production thresholds. GC stays non-moving.
     static const int stress = [] { const char* e = std::getenv("J2ME_GC_STRESS"); const int n = e ? std::atoi(e) : 0; return n > 0 ? n : 0; }();
-    if (stress > 0) {
+    if (stress > 0 && !VMS_HEAP(g_interpreter_gc).outer_due) {
         if (VMS_HEAP(g_alloc_since) < stress) { ++g_gc_sp.below_threshold[pi]; return; }
         if (VMS_HEAP(g_gc_cycles) % 1000 == 0) std::fprintf(stderr, "GC_STRESS every=%d forced_cycles_so_far=%llu\n", stress, (unsigned long long)VMS_HEAP(g_gc_cycles));
     }
     else
-    if (VMS_HEAP(g_alloc_since) < 256 && VMS_HEAP(g_array_alloc_since_gc) < 4 * 1024 * 1024) { ++g_gc_sp.below_threshold[pi]; return; }
+    if (!VMS_HEAP(g_interpreter_gc).outer_due && VMS_HEAP(g_alloc_since) < 256 && VMS_HEAP(g_array_alloc_since_gc) < 4 * 1024 * 1024) { ++g_gc_sp.below_threshold[pi]; return; }
     S0_HOOK(s0_assert_gc_safe());
     if (!gc_safepoint_conditions() && ++g_gc_sp.violations <= 8) log_line("SAFEPOINT gc_safepoint_violation n=" + std::to_string(g_gc_sp.violations) + " point=" + why + " run_depth=" + std::to_string(VMS_EXEC(g_run_depth)) + " pump_depth=" + std::to_string(VMS_EXEC(g_pump_depth)) + " paint_depth=" + std::to_string(VMS_RS(g_paint_depth)) + " open_rootscopes=" + native_roots_open_sites() + " (counted only)");
     ++g_gc_sp.collections[pi];
@@ -1986,8 +3299,16 @@ static void thread_resume() {
     // slice until they block or the shared time budget expires.
     // A host callback may already have painted. Still grant one worker turn
     // so a self-rescheduling UI callback cannot starve background logic.
+#if J2ME_COOPERATIVE_WORKER_IDLE_ENABLED
+    const uint64_t idle_turn = worker_idle_outer() ? ++worker_idle_turn : 0;
+#endif
     while (true) {
-        if (!pump_one_thread() || VMS_EXEC(g_speed_frame_open) || VMS_EXEC(g_repaint_yield_handoff) || monotonic_ms() >= deadline) break;
+#if J2ME_COOPERATIVE_WORKER_IDLE_ENABLED
+        const bool ran = pump_one_thread(idle_turn);
+#else
+        const bool ran = pump_one_thread();
+#endif
+        if (!ran || VMS_EXEC(g_speed_frame_open) || VMS_EXEC(g_repaint_yield_handoff) || monotonic_ms() >= deadline) break;
     }
     VMS_EXEC(g_exec_ctx).native_poll_host_deadline_us=prior_native_deadline;
     if(VMS_EXEC(g_repaint_yield_handoff))runtime_early_repaint_handoff();
@@ -1996,7 +3317,13 @@ static void thread_resume() {
     if (VMS_EXEC(g_pump_depth) == 0 && VMS_EXEC(g_run_depth) == 0) VMS_EXEC(g_threads).remove_if([](const JavaThreadContext& t) { return t.state == ThreadState::Terminated && !t.executing; });
 }
 static void thread_pump() { thread_resume(); }
-static void stop_thread(int p1_reason=2) {
+static void stop_thread(int p1_reason=2, const char* wait_end="suite_reset") {
+    if(wait_trace_on) {
+        wait_trace_end(VMS_EXEC(g_main_thread),"cancel",wait_end);
+        for(auto& t:VMS_EXEC(g_threads))wait_trace_end(t,"cancel",wait_end);
+    }
+    g_ordinary_start_guard={};
+    VMS_EXEC(g_exec_ctx).startup=StartupRuntime{};
     cpu_raster_boundary(m3g_raster_scope::Boundary::Lifecycle);
     if(m3g_cpu_raster_bridge::stats.commands)log_line(m3g_cpu_raster_bridge::counters());
     VMS_EXEC(g_exec_ctx).native_poll_host_deadline_us=0;
@@ -2036,6 +3363,7 @@ static void stop_thread(int p1_reason=2) {
         t.p1_end_reason=p1_reason;p1_thread_end(t);t.state=ThreadState::Terminated;
     }
     if(!VMS_DIAG(g_p1).caught_end_dumped){VMS_DIAG(g_p1).caught_end_dumped=true;VMS_DIAG(g_p1).caught_zero_pending=false;p1_dump_caught_last(p1_reason==3?"destroy":"reset");}
+    log_line("SYNC_REPAINT_YIELD resumes="+std::to_string(VMS_EXEC(g_exec_ctx).sync_repaint_yield_resumes));
     startup_trace("stop/report-before");
     p1_report();p1_flush("reset");
     startup_trace("stop/report-after");
@@ -2060,24 +3388,37 @@ static void stop_thread(int p1_reason=2) {
     VMS_EXEC(g_midlet_state)=MidletState::Empty; VMS_PLAT(g_host_paused)=VMS_EXEC(g_lifecycle_busy)=false;
     VMS_PLAT(g_host_frozen236)=false;VMS_PLAT(g_host_freeze_started236)=0;
     VMS_EXEC(g_notify_destroyed)=VMS_EXEC(g_notify_paused)=VMS_EXEC(g_midlet_resume)=false;
-    VMS_RS(g_shown)=VMS_RS(g_alert_return)=0; VMS_RS(g_alert_deadline)=0; VMS_RS(g_alert_remaining)=-1; VMS_EXEC(g_serial_calls).clear(); cont_new_epoch(); VMS_PLAT(g_pressed_keys).clear(); VMS_PLAT(g_command_keys).clear(); VMS_PLAT(g_key_states)=0;
+    VMS_RS(g_shown)=VMS_RS(g_alert_return)=0; VMS_RS(g_alert_deadline)=0; VMS_RS(g_alert_remaining)=-1; VMS_EXEC(g_serial_calls).clear(); cont_new_epoch(); callback_boundary_reset(); VMS_PLAT(g_pressed_keys).clear(); VMS_PLAT(g_command_keys).clear(); VMS_PLAT(g_key_states)=0;
+    VMS_PLAT(g_rms_restore_guard) = {};
     VMS_PLAT(g_rms_suite).clear(); VMS_PLAT(g_rms_import_legacy) = false;
     VMS_EXEC(g_threads).clear(); VMS_EXEC(g_monitors).clear(); VMS_CL(g_class_objects).clear(); VMS_EXEC(g_main_thread) = JavaThreadContext{};
     VMS_EXEC(g_exec_ctx).event_callback_owner=nullptr;
     VMS_EXEC(g_exec_ctx).active_paint_canvas=0;
+    VMS_EXEC(g_exec_ctx).sync_repaint_yield_resumes=0;
     VMS_EXEC(g_running_thread) = nullptr; VMS_HEAP(g_root_stacks).clear(); native_roots_reset(); VMS_EXEC(g_active_stack) = nullptr;
     VMS_EXEC(g_thread_live) = false; VMS_EXEC(g_resume_request) = VMS_EXEC(g_can_suspend) = false; VMS_EXEC(g_round_robin) = 0; VMS_EXEC(g_pump_depth) = 0;
+    VMS_EXEC(g_exec_ctx).relay_frame_sleep={};
+    VMS_EXEC(g_exec_ctx).dirty_flush_conflict={};
     VMS_EXEC(g_repaint_owner_ref) = 0; VMS_EXEC(g_speed_frame_open) = false; VMS_EXEC(g_speed_serial_serviced) = false;
     VMS_EXEC(g_exec_ctx).frame_wait_request_owner=0;
     VMS_EXEC(g_repaint_yield_canvas)=VMS_EXEC(g_repaint_owner_yields)=0;VMS_EXEC(g_repaint_yield_handoff)=false;
+    VMS_EXEC(g_exec_ctx).frozen_frame_sleep={};
     VMS_EXEC(g_repaint_yield_method)=nullptr;VMS_EXEC(g_repaint_yield_pc)=-1;
     VMS_EXEC(g_speed_budget_owner)=nullptr;VMS_EXEC(g_speed_budget_window_frames)=VMS_EXEC(g_speed_group_timeouts)=0;
     VMS_EXEC(g_speed_last_paint_us) = VMS_EXEC(g_speed_next_us) = 0;
     VMS_EXEC(g_game_clock)={}; VMS_EXEC(g_game_clock_mode)=-1;VMS_EXEC(g_game_clock_inherited)=false;
-    VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;
+    VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;p123_poll_reject_reset();pure_cfg_stats_reset();
     VMS_EXEC(g_completed_paint241).reset();
     paint_hotspots241::reset();
+    p123_diag_reset();
     VMS_RS(g_repaint) = false; VMS_EXEC(g_run_depth) = 0; VMS_RS(g_paint_depth) = 0; VMS_RS(g_offscreen).clear(); VMS_EXEC(g_yield) = VMS_EXEC(g_thrown) = false; VMS_EXEC(g_cuts) = 0;
+    // Switch fatal recovery longjmps past native/RunScope destructors. The
+    // retired VM must not leave collection disabled for the next launch.
+    VMS_EXEC(g_exec_ctx).native_call_depth=0;
+    VMS_EXEC(g_exec_ctx).paint_bracket_sleep=nullptr;
+    VMS_EXEC(g_exec_ctx).paid_paint_prefix_delay=nullptr;
+    pure_cfg_reset();
+    VMS_HEAP(g_interpreter_gc).leave();
     reset_runtime_stats();
 }
 static void reset_runtime_stats() {
@@ -2104,13 +3445,13 @@ static void reset_runtime_stats() {
 #endif
     VMS_EXEC(g_wake_stats)={};VMS_EXEC(g_wake_stats).ignore_before_ms=monotonic_ms();VMS_EXEC(g_pace_aligns)=0;
     VMS_EXEC(g_frame_wait_budget)={};VMS_EXEC(g_frame_work_us)=VMS_EXEC(g_frame_work_finished_us)=0;VMS_EXEC(g_last_slice_us)=0;
-    VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;
+    VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;p123_poll_reject_reset();pure_cfg_stats_reset();
     VMS_EXEC(g_speed_slept_us)=VMS_EXEC(g_speed_cut_us)=VMS_EXEC(g_speed_add_us)=0;
     VMS_EXEC(g_speed_budget_window_frames)=VMS_EXEC(g_speed_group_timeouts)=0;
 }
 // Reporting is only called outside interpreter/native scopes. CPU and wall
 // intervals are deliberately separate; content changes are not logic updates.
-static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWindow& w) {
+static void report_frame_cpu_window(int64_t elapsed_us,const RuntimeProfileWindow& w) {
     const int64_t now=j2me_cpu_clock::now_ns();
     const int64_t host_cpu=j2me_cpu_clock::difference(VMS_PLAT(g_cpu_window_start_ns),now);
     VMS_PLAT(g_cpu_window_start_ns)=now;
@@ -2130,6 +3471,10 @@ static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWi
         frames.draw_intervals.max_us/1000.0,(unsigned long long)frames.gc_pauses.count,
         frames.gc_pauses.quantile_upper(99)/1000.0,frames.gc_pauses.max_us/1000.0);
     log_line(line);
+}
+static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWindow& w) {
+    report_frame_cpu_window(elapsed_us,w);
+    char line[1536];
     std::snprintf(line,sizeof(line),"MEMSTAT schema=1 frame_buffer_reuses=%llu frame_buffer_reserves=%llu pool_retained_bytes=%zu pool_peak_bytes=%zu pool_budget_bytes=%zu pool_discards=%llu gc_mark_capacity_bytes=%zu gc_work_capacity_bytes=%zu frame_snapshot_capacity_bytes=%zu array_payload_bytes=%llu heap_slots=%zu scope=runtime_caches_and_array_payload not_total_RAM=1",
         (unsigned long long)VMS_HEAP(g_frame_buffer_pool).hits,(unsigned long long)VMS_HEAP(g_frame_buffer_pool).misses,
         VMS_HEAP(g_frame_buffer_pool).retained_bytes(),VMS_HEAP(g_frame_buffer_pool).peak_bytes,VMS_HEAP(g_frame_buffer_pool).byte_budget(),
@@ -2290,6 +3635,7 @@ static void p1_configure(){
     log_line("P1CONFIG effective geometry_native="+std::to_string(p.geometry_native)+" host_boundary="+std::to_string(p.host_boundary)+" completed_handoff="+std::to_string(p.completed_handoff)+" sprite_native="+std::to_string(p.sprite_native)+" prep_native="+std::to_string(p.prep_native)+" float_batch="+std::to_string(p.float_batch)+" diagnostics="+std::to_string(p.diagnostics)+" texture_native="+std::to_string(VMS_RS(g_m3g_texture238_enabled))+" span_native="+std::to_string(VMS_RS(g_m3g_span239_enabled))+" row_native="+std::to_string(VMS_RS(g_m3g_row240_enabled))+" speed=native renderer=cpu jit_requested=0");
 }
 static void configure_runtime_diagnostics() {
+    wait_trace_configure();
     log_line("OFFLINE_POLICY schema=2 sms=always_sent payment=always_success log=SMSSKIP dialogs=0 incoming_sms=none network=unavailable bluetooth=unavailable");
     s0_configure_hook();cont_configure();
 #ifdef __SWITCH__
@@ -2584,14 +3930,18 @@ static void audio_reset() {
     VMS_PLAT(g_audio_sink).takeStats();
 #endif
 }
+// A renderer may hold the same acquired surface across several scheduler
+// queries. Only a new presentation renews this thread's early-wake credit.
+static bool native_sleep_slot_available(const JavaThreadContext& t) {
+    return VMS_EXEC(g_speed_cap) != 0 || t.aligned_present_us != VMS_PLAT(g_last_present_us);
+}
 static void align_short_sleep(JavaThreadContext& t, int64_t now) {
     refresh_thread(t);
     if (t.executing || t.state == ThreadState::Terminated) return;
-    if (!pace_align_sleep(t.sleep_request, t.state == ThreadState::Sleeping, t.wake, now)) return;
-    t.sleep_sample_due = t.wake;
-    t.state = ThreadState::Runnable;
-    t.wake = 0;
-    t.sleep_request = 0;
+    if (!pace_align_sleep(t.sleep_request, t.state == ThreadState::Sleeping, t.wake, now) ||
+        !native_sleep_slot_available(t)) return;
+    if (VMS_EXEC(g_speed_cap) == 0) t.aligned_present_us = VMS_PLAT(g_last_present_us);
+    complete_timed_block(t,TimedWake::Vsync,"vsync_align",0);
     ++VMS_EXEC(g_pace_aligns);
 }
 
@@ -2603,8 +3953,19 @@ static int64_t idle_sleep_ms() {
     bool frame_pace = false;
     for (auto& t : VMS_EXEC(g_threads)) {
         refresh_thread(t);
+#if J2ME_OPT_OFFLINE_CONNECT_RETRY60
+        // The precise short retry wake is checked before the next scheduler turn.
+        if (t.offline_ready_us && offline_connect_dispatch_due(t, paint_clock_us())) return 0;
+#endif
+#if J2ME_OPT_LOADER_RETRY60
+        if (t.loader_retry60.ready_us && loader_retry60_due(t, paint_clock_us())) return 0;
+#endif
+#if J2ME_COOPERATIVE_WORKER_IDLE_ENABLED
+        if (worker_idle60(t)) continue;
+#endif
         if (t.state == ThreadState::Runnable && (!t.begun || !t.frames.empty())) return 0;
-        if (t.sleep_request >= 8 && t.sleep_request <= 20 && t.state == ThreadState::Sleeping) frame_pace = true;
+        if (t.sleep_request >= 8 && t.sleep_request <= 20 && t.state == ThreadState::Sleeping &&
+            native_sleep_slot_available(t)) frame_pace = true;
         // A paced wait's compatibility millisecond timer can expire before
         // its precise deadline. Keep that pending timer visible; otherwise
         // the no-timer fallback adds an unrelated 4ms nap near every boundary.
@@ -2622,7 +3983,16 @@ static bool game_runnable() {
     // permanently Runnable and must not keep the display loop spinning.
     for (auto& t : VMS_EXEC(g_threads)) {
         refresh_thread(t);
-        if (t.state != ThreadState::Runnable) continue;
+        if (t.state != ThreadState::Runnable || !startup_worker_allowed(t)) continue;
+#if J2ME_OPT_OFFLINE_CONNECT_RETRY60
+        if (t.offline_ready_us && offline_connect_dispatch_due(t, paint_clock_us())) continue;
+#endif
+#if J2ME_OPT_LOADER_RETRY60
+        if (t.loader_retry60.ready_us && loader_retry60_due(t, paint_clock_us())) continue;
+#endif
+#if J2ME_COOPERATIVE_WORKER_IDLE_ENABLED
+        if (worker_idle60(t)) continue;
+#endif
         if (!t.begun || !t.frames.empty()) return true;
     }
     return false;
@@ -2632,7 +4002,10 @@ static int64_t game_wake_delay() {
     const int64_t now=monotonic_ms();int64_t delay=INT64_MAX;
     for(auto& t:VMS_EXEC(g_threads)) {
         align_short_sleep(t, now);
-        if(t.executing || t.state==ThreadState::Terminated)continue;
+        if(t.executing || t.state==ThreadState::Terminated || !startup_worker_allowed(t))continue;
+#if J2ME_COOPERATIVE_WORKER_IDLE_ENABLED
+        if (worker_idle60(t)) continue;
+#endif
         if(t.state==ThreadState::Runnable)return 0;
         if((t.state==ThreadState::Sleeping||t.state==ThreadState::Waiting) && t.wake_us)continue;
         if(t.state==ThreadState::Sleeping && t.wake>now)delay=std::min(delay,t.wake-now);
@@ -2674,12 +4047,13 @@ static bool host_boundary242_active(){return VMS_RS(g_host_boundary242_enabled)&
 // Incomplete grouped frames still need Java work, and lifecycle work is always
 // serviced by host_events(false). Native's paint-budget policy stays separate.
 static bool host_frame_ready242(){return VMS_RS(g_host_boundary242_enabled)&&VMS_RS(g_fb_dirty)&&!speed_group_incomplete();}
-static void host_lifecycle_poll242(){host_events(!host_boundary242_active()&&!host_frame_ready242());}
+static void host_lifecycle_poll242(){startup_outer_turn();host_events(!host_boundary242_active()&&!host_frame_ready242());}
 static bool host_speculation_allowed242(){
     return !host_boundary242_active()||VMS_EXEC(g_completed_paint241).completed_us<CompletedPaintBudget241::BudgetUs;
 }
 static int sched_worker_slice_ms();
 static void advance_game_frame() {
+    startup_advance_turn();
     CityHostSpan city_host("advance");
     audio_pump_frame();
     const int64_t frame_started=paint_clock_us();
@@ -2713,6 +4087,7 @@ static void advance_game_frame() {
         ++VMS_EXEC(g_completed_paint241).worker_priorities;service_worker();
     }
     if(!VMS_EXEC(g_completed_paint241).exhausted())host_events();
+    startup_pump_input();
     if(!VMS_EXEC(g_completed_paint241).exhausted() && !worker_serviced)service_worker();
     if(!VMS_EXEC(g_completed_paint241).exhausted())host_events();
     if(!VMS_EXEC(g_completed_paint241).exhausted() && VMS_RS(g_repaint) && (!VMS_EXEC(g_speed_frame_open) || speed_pending_group())){
@@ -2729,8 +4104,8 @@ static void advance_game_frame() {
 // The actual Switch work dispatch with host I/O injected for deterministic tests.
 static bool farm_startup_paint_waiting243();
 static bool p1_pending_work(){
-    return !VMS_PLAT(g_host_paused)&&!VMS_PLAT(g_host_frozen236)&&VMS_EXEC(g_midlet_state)!=MidletState::Paused&&
-        VMS_EXEC(g_midlet_state)!=MidletState::Destroyed&&(!VMS_EXEC(g_serial_calls).empty()||(VMS_RS(g_repaint)&&!farm_startup_paint_waiting243())||p7_pending_ends());
+    return !VMS_PLAT(g_host_paused)&&!VMS_PLAT(g_host_frozen236)&&(VMS_EXEC(g_midlet_state)!=MidletState::Paused||startup_ui_allowed(VMS_RS(g_current))||startup_resume_pending())&&
+        VMS_EXEC(g_midlet_state)!=MidletState::Destroyed&&(startup_runtime().flush_pending||!startup_runtime().cleanup_releases.empty()||startup_resume_pending()||!startup_runtime().inputs.empty()||!VMS_EXEC(g_serial_calls).empty()||(VMS_RS(g_repaint)&&!farm_startup_paint_waiting243())||p7_pending_ends());
 }
 template<class Schedule,class Sleep>
 static p1::Work p1_host_work_turn(bool gpu,bool heartbeat,Schedule schedule,Sleep sleep){
@@ -2770,7 +4145,10 @@ static void release_game_keys() {
     Method* m=find_method(VMS_HEAP(g_heap)[target].cls,"keyReleased","(I)V",true);
     if(m)for(int key:keys) {
         if(suppress_actions && game_key_action(key))continue;
-        run_event_callback(m,{Value::of_ref(target),Value::of_i(key)});
+        if(startup_runtime().state.policy==startup_compat::StartupPolicy::ExplicitCompat&&!startup_entry_allowed(m,target)){
+            startup_defer_cleanup_release(target,key);continue;
+        }
+        run_event_callback(m,{Value::of_ref(target),Value::of_i(key)},CallbackKind::Key);
     }
 }
 static bool farm_startup_ready();
@@ -2782,6 +4160,7 @@ static bool startup_defer_visibility(int target) {
          VMS_EXEC(g_farm_startup).profile==FarmStartup::Profile::Demon) && !farm_startup_ready();
 }
 static void display_visibility() {
+    if(startup_live()){startup_display_visibility();return;}
     if(VMS_PLAT(g_host_frozen236))return; // emulator freeze is not MIDP hide/show
 
     int target=(!VMS_PLAT(g_host_paused) && (VMS_EXEC(g_midlet_state)==MidletState::Active || VMS_EXEC(g_midlet_state)==MidletState::Empty)) ? VMS_RS(g_current) : 0;
@@ -2794,14 +4173,15 @@ static void display_visibility() {
         }
         if(target && VMS_EXEC(g_farm_startup).pending_show==target && !startup_defer_visibility(target)) {
             VMS_EXEC(g_farm_startup).pending_show=0;
-            if(Method* m=find_method(VMS_HEAP(g_heap)[target].cls,"showNotify","()V",true))run_event_callback(m,{Value::of_ref(target)});
+            if(Method* m=find_method(VMS_HEAP(g_heap)[target].cls,"showNotify","()V",true))run_event_callback(m,{Value::of_ref(target)},CallbackKind::ShowNotify);
         }
         return;
     }
+    VMS_DIAG(g_p1).draw_canvas={};
     old=VMS_RS(g_shown); VMS_RS(g_shown)=0;
     const bool old_unnotified=old && VMS_EXEC(g_farm_startup).pending_show==old;
     VMS_EXEC(g_farm_startup).pending_show=0;
-    if(old && !old_unnotified) if(Method* m=find_method(VMS_HEAP(g_heap)[old].cls,"hideNotify","()V",true))run_event_callback(m,{Value::of_ref(old)});
+    if(old && !old_unnotified) if(Method* m=find_method(VMS_HEAP(g_heap)[old].cls,"hideNotify","()V",true))run_event_callback(m,{Value::of_ref(old)},CallbackKind::HideNotify);
     // hideNotify may itself have changed the requested screen.
     target=(!VMS_PLAT(g_host_paused) && (VMS_EXEC(g_midlet_state)==MidletState::Active || VMS_EXEC(g_midlet_state)==MidletState::Empty)) ? VMS_RS(g_current) : 0;
     VMS_RS(g_shown)=target;
@@ -2816,12 +4196,16 @@ static void display_visibility() {
             if(VMS_RS(g_current)!=target || VMS_EXEC(g_notify_paused) || VMS_EXEC(g_notify_destroyed) || VMS_PLAT(g_host_paused) ||
                (VMS_EXEC(g_midlet_state)!=MidletState::Active&&VMS_EXEC(g_midlet_state)!=MidletState::Empty)) {VMS_RS(g_repaint)=true;return;}
             VMS_RS(g_shown)=target;
-            if(Method* m=find_method(VMS_HEAP(g_heap)[target].cls,"showNotify","()V",true))run_event_callback(m,{Value::of_ref(target)});
+            if(Method* m=find_method(VMS_HEAP(g_heap)[target].cls,"showNotify","()V",true))run_event_callback(m,{Value::of_ref(target)},CallbackKind::ShowNotify);
         }
         VMS_RS(g_repaint)=true;
     }
 }
 static void lifecycle_pause(bool host) {
+    if(startup_live()){startup_runtime().pause_host=host;host_freeze236(true);return;}
+    if(startup_runtime().state.policy==startup_compat::StartupPolicy::ExplicitCompat&&!startup_runtime().delegating && startup_runtime().state.phase==startup_compat::Phase::Succeeded){
+        startup_runtime().pause_host=host;startup_event(startup_compat::EventKind::HostPause);return;
+    }
     if(VMS_EXEC(g_midlet_state)==MidletState::Destroyed || VMS_EXEC(g_midlet_state)==MidletState::Empty)return;
     if(host)VMS_PLAT(g_host_paused)=true;
     speed_pause_clock(true);
@@ -2839,6 +4223,12 @@ static void lifecycle_pause(bool host) {
     reset_runtime_stats();
 }
 static void lifecycle_resume() {
+    if(VMS_EXEC(g_notify_destroyed))return;
+    if(VMS_EXEC(g_exec_ctx).startup.state.policy==startup_compat::StartupPolicy::ExplicitCompat && !VMS_EXEC(g_exec_ctx).startup.delegating){
+        if(startup_runtime().state.host_frozen){host_freeze236(false);return;}
+        if(startup_live())return;
+        if(VMS_EXEC(g_midlet_state)==MidletState::Paused){startup_begin_explicit();return;}
+    }
     P23_HOOK(p23_reset_service_clock()); // pause time is not a game service gap
     if(!VMS_EXEC(g_midlet) || VMS_EXEC(g_midlet_state)!=MidletState::Paused || VMS_EXEC(g_notify_destroyed))return;
     VMS_PLAT(g_host_paused)=false;
@@ -2870,7 +4260,56 @@ static void lifecycle_resume() {
 }
 // User-controlled emulator freeze: no MIDlet pauseApp/startApp or visibility
 // callbacks. Real MIDP lifecycle transitions above remain available unchanged.
+static ExecutionContext::FrozenFrameSleep host_frame_sleep_at_freeze(int64_t now) {
+    const int period=speed_period_us();
+    if(!period || !VMS_RS(g_current))return {};
+    const auto capture=[&](JavaThreadContext& owner)->ExecutionContext::FrozenFrameSleep {
+        if((owner.state!=ThreadState::Runnable && owner.state!=ThreadState::Sleeping) || !owner.frame_due_us ||
+           thread_interrupted(owner.ref))return {};
+        const int64_t remaining=owner.frame_due_us-now;
+        if(remaining < -period || remaining > period)return {};
+        return {owner.ref,VMS_RS(g_current),VMS_EXEC(g_speed_cap),resver::g_epoch,
+                std::max<int64_t>(0,remaining),resource_key_of(owner.ref).generation};
+    };
+    auto* owner=VMS_EXEC(g_speed_budget_owner);
+    // A dead worker can have left the budget-owner pointer behind.
+    if(owner!=&VMS_EXEC(g_main_thread)){
+        auto& threads=VMS_EXEC(g_threads);
+        if(std::none_of(threads.begin(),threads.end(),[&](const auto& t){return &t==owner;}))owner=nullptr;
+    }
+    if(owner && owner->owned_draws && !owner->auto_fps.verified_gate_seen &&
+       owner->frame_due_us==VMS_EXEC(g_speed_next_us))return capture(*owner);
+    const auto& previous=VMS_EXEC(g_exec_ctx).frozen_frame_sleep;
+    if(previous.owner_ref<0||!previous.resumed_deadline_us||previous.epoch!=resver::g_epoch||
+       previous.canvas!=VMS_RS(g_current)||previous.cap!=VMS_EXEC(g_speed_cap))return {};
+    owner=thread_context(previous.owner_ref);
+    if(!owner||owner->frame_due_us!=previous.resumed_deadline_us||
+       resource_key_of(owner->ref).generation!=previous.owner_generation)return {};
+    return capture(*owner);
+}
 static void host_freeze236(bool freeze) {
+    if(startup_live()){
+        auto& r=startup_runtime();if(r.state.host_frozen==freeze)return;
+        if(freeze&&!host_render_lifecycle::barrier())return;
+        startup_event(freeze?startup_compat::EventKind::HostFreeze:startup_compat::EventKind::HostUnfreeze);
+        if(freeze){
+            if(!host_render_lifecycle::barrier())return;
+            r.inputs.clear();release_game_keys();
+            VMS_PLAT(g_host_freeze_started236)=paint_clock_us();
+            if(!VMS_EXEC(g_game_clock_inherited)){VMS_EXEC(g_game_clock).start(paint_clock_us(),now_ms());VMS_EXEC(g_game_clock_inherited)=true;}
+            speed_pause_clock(true);audio_suspend(true);
+        }else{
+            const int64_t us=std::max<int64_t>(0,paint_clock_us()-VMS_PLAT(g_host_freeze_started236));
+            const int64_t ms=(us+999)/1000;
+            auto shift=[](int64_t& v,int64_t delta){if(v>0)v=v>INT64_MAX-delta?INT64_MAX:v+delta;};
+            for(auto& t:VMS_EXEC(g_threads)){shift(t.wake,ms);shift(t.wake_us,us);t.sleep_sample_due=0;}
+            VMS_PLAT(g_host_freeze_started236)=0;speed_pause_clock(false);
+        }
+        VMS_PLAT(g_host_paused)=freeze;VMS_PLAT(g_host_frozen236)=freeze;return;
+    }
+    if(startup_runtime().state.policy==startup_compat::StartupPolicy::ExplicitCompat &&
+       (startup_runtime().state.phase==startup_compat::Phase::Succeeded||startup_runtime().state.phase==startup_compat::Phase::Paused))
+        startup_event(freeze?startup_compat::EventKind::HostFreeze:startup_compat::EventKind::HostUnfreeze);
     if(VMS_EXEC(g_midlet_state)==MidletState::Destroyed || VMS_EXEC(g_midlet_state)==MidletState::Empty)return;
     if(freeze) {
         if(!host_render_lifecycle::barrier()){log_line("RENDEROWNER freeze deferred: not quiescent");return;}
@@ -2884,7 +4323,9 @@ static void host_freeze236(bool freeze) {
             VMS_EXEC(g_game_clock).start(paint_clock_us(),now_ms());VMS_EXEC(g_game_clock_inherited)=true;
         }
         VMS_PLAT(g_host_frozen236)=true;VMS_PLAT(g_host_paused)=true;VMS_PLAT(g_host_freeze_started236)=paint_clock_us();
+        const auto credit=host_frame_sleep_at_freeze(VMS_PLAT(g_host_freeze_started236));
         speed_pause_clock(true);VMS_EXEC(g_farm_startup).pause(monotonic_ms());
+        VMS_EXEC(g_exec_ctx).frozen_frame_sleep=credit;
         if(VMS_RS(g_alert_deadline)){VMS_RS(g_alert_remaining)=std::max<int64_t>(0,VMS_RS(g_alert_deadline)-monotonic_ms());VMS_RS(g_alert_deadline)=0;}
         audio_suspend(true);VMS_PLAT(g_key_states)=0;reset_runtime_stats();
         log_line("HOSTFREEZE frozen=1 callbacks=none");
@@ -2898,13 +4339,30 @@ static void host_freeze236(bool freeze) {
     resume_deadlines(VMS_EXEC(g_main_thread));for(auto& t:VMS_EXEC(g_threads))resume_deadlines(t);
     VMS_PLAT(g_host_frozen236)=false;VMS_PLAT(g_host_paused)=false;VMS_PLAT(g_host_freeze_started236)=0;
     g_device_diag.owner.paused=false;g_device_diag.live.publish(g_device_diag.owner);g_device_diag.detector.reset();
+    const auto credit=VMS_EXEC(g_exec_ctx).frozen_frame_sleep;
     speed_pause_clock(false);VMS_EXEC(g_farm_startup).resume(monotonic_ms());
+    if(credit.owner_ref>=0 && credit.cap==VMS_EXEC(g_speed_cap) && credit.canvas==VMS_RS(g_current) &&
+       credit.epoch==resver::g_epoch && VMS_EXEC(g_midlet_state)==MidletState::Active){
+        auto* owner=thread_context(credit.owner_ref);
+        if(owner && (owner->state==ThreadState::Runnable || owner->state==ThreadState::Sleeping) &&
+           !thread_interrupted(credit.owner_ref) &&
+           resource_key_of(owner->ref).generation==credit.owner_generation){
+            owner->frame_due_us=paint_clock_us()+credit.remaining_us;
+            auto& restored=VMS_EXEC(g_exec_ctx).frozen_frame_sleep;
+            restored=credit;restored.resumed_deadline_us=owner->frame_due_us;
+        }
+    }
     if(VMS_RS(g_alert_remaining)>=0){VMS_RS(g_alert_deadline)=monotonic_ms()+VMS_RS(g_alert_remaining);VMS_RS(g_alert_remaining)=-1;}
     if(VMS_EXEC(g_midlet_state)==MidletState::Active)audio_suspend(false);
     VMS_RS(g_fb_dirty)=true;reset_runtime_stats();
     log_line("HOSTFREEZE frozen=0 callbacks=none shifted_deadlines_ms="+std::to_string(ms));
 }
 static void lifecycle_destroy(bool notify_only) {
+    auto& startup=VMS_EXEC(g_exec_ctx).startup;
+    if(startup.state.policy==startup_compat::StartupPolicy::ExplicitCompat&&!startup.delegating && startup.state.phase!=startup_compat::Phase::None){
+        startup_event(notify_only?startup_compat::EventKind::SelfDestroy:startup_compat::EventKind::RequestExit);
+        startup_reconcile();return;
+    }
     if(VMS_EXEC(g_run_depth) || VMS_EXEC(g_pump_depth)) {VMS_EXEC(g_notify_destroyed)=true;return;}
     if(VMS_EXEC(g_midlet_state)==MidletState::Destroyed || VMS_EXEC(g_midlet_state)==MidletState::Empty)return;
     if(!host_render_lifecycle::barrier()){VMS_EXEC(g_notify_destroyed)=true;log_line("RENDEROWNER destroy deferred: not quiescent");return;}
@@ -2912,11 +4370,19 @@ static void lifecycle_destroy(bool notify_only) {
     VMS_EXEC(g_midlet_state)=MidletState::Destroyed; VMS_PLAT(g_key_states)=0;
     audio_suspend(true); display_visibility();
     if(!notify_only && VMS_EXEC(g_midlet)) {
-        if(Method* m=find_method(VMS_HEAP(g_heap)[VMS_EXEC(g_midlet)].cls,"__vmDestroy","()V",true))run(m,{Value::of_ref(VMS_EXEC(g_midlet))});
+        if(Method* m=find_method(VMS_HEAP(g_heap)[VMS_EXEC(g_midlet)].cls,"__vmDestroy","()V",true)){
+            startup.in_destroy_callback=true;
+            run(m,{Value::of_ref(VMS_EXEC(g_midlet))});
+            startup.in_destroy_callback=false;
+        }
     }
-    stop_thread(3); VMS_EXEC(g_midlet_state)=MidletState::Destroyed;
+    const P123Diag p123_diag=g_p123_diag; // P9: stop_thread resets the per-suite diagnostics
+    stop_thread(3,notify_only?"self_exit":"host_exit"); VMS_EXEC(g_midlet_state)=MidletState::Destroyed;
     VMS_EXEC(g_midlet)=VMS_RS(g_current)=VMS_RS(g_display)=0;
     log_line(std::string("LIFECYCLE destroyed source=")+(notify_only?"notifyDestroyed":"host"));
+    if(notify_only)p123_report_self_exit(p123_diag);
+    p123_report_input_drops(p123_diag);
+    p125_report_inputs();
     if(notify_only) {   // 0.2.112 F2: the MIDlet ended itself; the host menu shows one neutral hint line
         VMS_EXEC(g_self_exit)=true;
         log_line("SELFEXIT last_msg="+(VMS_EXEC(g_last_console_line).empty()?std::string("-"):self_exit_hint::clean(VMS_EXEC(g_last_console_line))));
@@ -2989,7 +4455,8 @@ static void host_events(bool callbacks) {
 #ifndef __SWITCH__
     audio_pump();
 #endif
-    if(VMS_EXEC(g_run_depth) || VMS_EXEC(g_pump_depth) || VMS_EXEC(g_lifecycle_busy))return;
+    if(VMS_EXEC(g_run_depth) || VMS_EXEC(g_pump_depth) || VMS_RS(g_paint_depth) || VMS_EXEC(g_lifecycle_busy))return;
+    startup_reconcile();
     VMS_EXEC(g_lifecycle_busy)=true;
     if(VMS_EXEC(g_notify_destroyed)) { lifecycle_destroy(true);VMS_EXEC(g_lifecycle_busy)=false;return; }
     if(VMS_PLAT(g_host_frozen236)){VMS_EXEC(g_lifecycle_busy)=false;return;}
@@ -3007,7 +4474,9 @@ static void host_events(bool callbacks) {
     }
     if(VMS_EXEC(g_midlet_resume) && !VMS_PLAT(g_host_paused)) {VMS_EXEC(g_midlet_resume)=false;lifecycle_resume();}
     display_visibility();
+    startup_drain_flushes();
     if(callbacks && VMS_EXEC(g_midlet_state)!=MidletState::Paused && VMS_EXEC(g_midlet_state)!=MidletState::Destroyed && !VMS_PLAT(g_host_paused)) {
+        media_events::collect();
         farm_startup_update();
         if(VMS_RS(g_alert_deadline) && monotonic_ms()>=VMS_RS(g_alert_deadline)) {
             VMS_RS(g_alert_deadline)=0;
@@ -3019,20 +4488,31 @@ static void host_events(bool callbacks) {
         // A callback owed after the prior turn's completed paint runs before
         // a new self-repaint. No callback is dropped, reordered in its queue,
         // or interrupted; synchronous serviceRepaints still completes inline.
-        size_t count=(VMS_EXEC(g_completed_paint241).exhausted() || (speed_period_us() && VMS_EXEC(g_speed_serial_serviced))) ? 0 : std::min<size_t>(VMS_EXEC(g_serial_calls).size(),64);
+        // If the exact queued successor owns the just-completed draw, give
+        // the host a chance to present it before invoking the successor.
+        size_t count=(VMS_EXEC(g_completed_paint241).exhausted() ||
+            (speed_period_us() && VMS_EXEC(g_speed_serial_serviced)) || speed_serial_canvas_defer())
+            ? 0 : std::min<size_t>(VMS_EXEC(g_serial_calls).size(),64);
+        if(count && media_events::pending(VMS_EXEC(g_serial_calls).front()))count=0;
         if(count)VMS_EXEC(g_completed_paint241).serviced_serial();
         if(count && speed_period_us())VMS_EXEC(g_speed_serial_serviced)=true;
         while(count-- && !VMS_EXEC(g_serial_calls).empty() && !VMS_EXEC(g_notify_destroyed) && !VMS_EXEC(g_notify_paused)) {
+            // A Java producer can be suspended between reservation and commit.
+            // Leave its FIFO position intact and return to the ordinary scheduler.
+            if(media_events::pending(VMS_EXEC(g_serial_calls).front()))break;
             p1_serial_pop();const size_t queued=VMS_EXEC(g_serial_calls).size();int ref=VMS_EXEC(g_serial_calls).front();VMS_EXEC(g_serial_calls).pop_front();
             { RootScope roots(ReentrySite::Serial,{&ref}); cont_run_serial(ref,queued); } // S5: popped Runnable is only in C++ now
             if(VMS_EXEC(g_speed_frame_open) || VMS_EXEC(g_completed_paint241).exhausted())break;
         }
-        int handle;
-        for(int n=0;n<64 && !VMS_EXEC(g_notify_destroyed) && p7_poll_end(handle);++n) {
-            audio_event("end handle="+std::to_string(handle)+" media_us="+std::to_string(VMS_PLAT(g_audio).time(handle)));
-            if(VMS_PLAT(g_tones).erase(handle)) {VMS_PLAT(g_audio).close(handle);continue;}
-            auto found=VMS_CL(g_class_index).find("javax/microedition/media/NativePlayer");
-            if(found!=VMS_CL(g_class_index).end())if(Method* m=find_method(found->second,"dispatchEnd","(I)V",false))run(m,{Value::of_i(handle)});
+        // The frozen compatibility API uses its original END entry point.
+        if(p7_pending_ends()&&media_events::queued_player_class()<0){
+            int handle;
+            for(size_t n=0;n<j2me_audio::Engine::MaxHandles&&!VMS_EXEC(g_notify_destroyed)&&p7_poll_end(handle);++n){
+                audio_event("end handle="+std::to_string(handle)+" media_us="+std::to_string(VMS_PLAT(g_audio).time(handle)));
+                if(VMS_PLAT(g_tones).erase(handle)) {VMS_PLAT(g_audio).close(handle);continue;}
+                auto found=VMS_CL(g_class_index).find("javax/microedition/media/NativePlayer");
+                if(found!=VMS_CL(g_class_index).end())if(Method* m=find_method(found->second,"dispatchEnd","(I)V",false))run(m,{Value::of_i(handle)});
+            }
         }
     }
     VMS_EXEC(g_lifecycle_busy)=false;
@@ -3070,13 +4550,238 @@ static void speed_wait_until_us(int64_t due, bool account_added) {
 // Runtime-only Timer evidence is separate from the existing learner.
 #include "timer_pacing.inc"
 #include "wait_frame_runtime.inc"
+#include "timer_notify_pacing.inc"
+#include "timer_counter_frame.inc"
+#include "timer_delegated_repaint.inc"
+#include "timer_canvas_task_repaint.inc"
+#include "timer_fixed_rate_delegate.inc"
+#include "controller_combat_sleep.inc"
+static bool board_elapsed_presentation_supported();
+#include "prepaint_sleep_runtime.inc"
+#include "long_frame_sleep_runtime.inc"
+#include "paired_frame_sleep_runtime.inc"
+#include "split_sleep_cycle_runtime.inc"
+#include "nested_canvas_sleep_runtime.inc"
+#include "postpaint_sleep_pair_runtime.inc"
+#include "bracketed_draw_sleep_runtime.inc"
+#include "board_frame_gate_runtime.inc"
+#include "delegated_repaint_poll_runtime.inc"
+#include "repeat_frame_sleep_runtime.inc"
 #include "residual_sleep_runtime.inc"
 #include "rechecked_deadline_runtime.inc"
+#include "direct_handshake_runtime.inc"
+#include "dirty_flush_sleep_runtime.inc"
 #include "cached_elapsed_runtime.inc"
 #include "cooperative_poll_runtime.inc"
+#include "repaint_input_probe.inc"
+
+static bool repaint_only_canvas_loop(const JavaThreadContext& owner,int canvas) {
+    if(canvas<=0||size_t(canvas)>=VMS_HEAP(g_heap).size()||!owner.ref||
+       owner.frames.empty()||owner.state!=ThreadState::Runnable||
+       owner.interrupt_exception||thread_interrupted(owner.ref)||owner.auto_fps.grouped_update()||
+       owner.service_repaints_deferred||owner.owned_clock_wait.origin||owner.unhandled||
+       owner.board_frame_gate.phase!=BoardFrameGate::None)return false;
+    const auto& frame=owner.frames.back();
+    const auto* loop=frame.method;
+    if(!loop||!frame.entry_checked||frame.init_class>=0||frame.sync_acquired||frame.locals.empty()||
+       frame.locals[0].is_long||frame.locals[0].ref!=canvas||loop->native||loop->name!="run"||
+       loop->desc!="()V"||(loop->flags&0x0028)||!loop->handlers.empty()||loop->code.size()!=7||
+       !frame_wait_bytes(*loop,0,{0x2a,0xb6,-1,-1,0xa7,0xff,0xfc})||
+       !frame_wait_member(VMS_CL(g_classes)[loop->class_id],frame_wait_operand(*loop,1,0xb6),
+           "javax/microedition/lcdui/Canvas","repaint","()V")||
+       !frame_wait_canvas_native(VMS_HEAP(g_heap)[canvas].cls,"repaint","()V","javax/microedition/lcdui/Canvas")||
+       thread_field(owner.ref,"target","Ljava/lang/Runnable;").ref!=canvas)return false;
+    for(const auto& monitor:VMS_EXEC(g_monitors))
+        if(monitor.second.owner==&owner&&monitor.second.depth)return false;
+    return true;
+}
+
+// A worker whose entire Java loop is repaint(this) has no update to run
+// between two pending requests. Return the ordinary host paint its turn.
+static bool redundant_canvas_repaint_handoff(int canvas, const Method* repaint) {
+    const auto& exec=VMS_EXEC(g_exec_ctx);
+    if(VMS_EXEC(g_speed_cap)!=60||!VMS_RS(g_repaint)||canvas<=0||canvas!=VMS_RS(g_current)||
+       canvas!=VMS_RS(g_shown)||canvas!=VMS_EXEC(g_repaint_yield_canvas)||
+       !VMS_EXEC(g_can_suspend)||exec.g_run_depth!=1||exec.g_pump_depth!=1||exec.native_call_depth!=1||
+       VMS_RS(g_paint_depth)||VMS_EXEC(g_speed_frame_open)||VMS_PLAT(g_host_paused)||VMS_PLAT(g_host_frozen236)||
+       VMS_EXEC(g_midlet_state)!=MidletState::Active||VMS_EXEC(g_lifecycle_busy)||VMS_EXEC(g_notify_paused)||
+       VMS_EXEC(g_notify_destroyed)||r4::state.active||startup_live()||VMS_DIAG(g_p1_profile).active)return false;
+    auto* owner=exec.g_running_thread;
+    if(!owner||!owner->ref||owner->ref!=VMS_EXEC(g_repaint_owner_ref)||!owner->owned_draws||
+       VMS_EXEC(g_active_stack)!=&owner->frames||owner->frames.empty()||VMS_EXEC(g_thrown))return false;
+    const auto& frame=owner->frames.back();
+    return frame.op_pc==1&&frame.pc==4&&frame.stack.empty()&&repaint->native&&repaint->desc=="()V"&&
+        VMS_CL(g_classes)[repaint->class_id].name=="javax/microedition/lcdui/Canvas"&&repaint_only_canvas_loop(*owner,canvas);
+}
+
+// A clock-display worker updates only two integers and the five digits of its
+// own int array between ordinary sleeps. It has no display or paint handshake.
+static bool paint_prefix_timer_peer(const JavaThreadContext& peer) {
+    if(!peer.ref||peer.frames.size()!=2||startup_worker_holds_monitor(peer))return false;
+    const auto& outer=peer.frames.front();
+    const auto thread=VMS_CL(g_class_index).find("java/lang/Thread");
+    if(thread==VMS_CL(g_class_index).end()||!outer.method||
+       find_method(thread->second,"run","()V",false)!=outer.method||!outer.entry_checked||
+       outer.init_class>=0||outer.sync_acquired||outer.locals.empty()||
+       outer.locals[0].is_long||outer.locals[0].ref!=peer.ref)return false;
+    const auto& fr=peer.frames.back();
+    const auto* loop=fr.method;
+    if(!loop||loop->native||loop->name!="run"||loop->desc!="()V"||(loop->flags&0x0028)||
+       loop->code.size()!=194||loop->handlers.size()!=1||fr.op_pc!=10||fr.pc!=13||
+       !fr.entry_checked||fr.init_class>=0||fr.sync_acquired||fr.locals.empty()||
+       fr.locals[0].is_long||!fr.stack.empty())return false;
+    constexpr int cp=-1;
+    if(!frame_wait_bytes(*loop,0,{
+       0x2a,0xb4,cp,cp,0x99,0,187,0x14,cp,cp,0xb8,cp,cp,0x2a,0xb4,cp,cp,0x99,0,33,
+       0x2a,0xb4,cp,cp,0x99,0,16,0x2a,0x59,0xb4,cp,cp,0x04,0x60,0xb5,cp,cp,0xa7,0,13,
+       0x2a,0x59,0xb4,cp,cp,0x04,0x64,0xb5,cp,cp,0x2a,0x2a,0xb4,cp,cp,0x10,10,0x6c,0xb5,cp,cp,
+       0x2a,0xb4,cp,cp,0x03,0x2a,0xb4,cp,cp,0x10,60,0x6c,0x10,100,0x6c,0x4f,
+       0x2a,0xb4,cp,cp,0x03,0x2e,0x9e,0,38,
+       0x2a,0xb4,cp,cp,0x04,0x10,9,0x4f,0x2a,0xb4,cp,cp,0x05,0x10,9,0x4f,
+       0x2a,0xb4,cp,cp,0x06,0x10,9,0x4f,0x2a,0xb4,cp,cp,0x07,0x10,9,0x4f,0xa7,255,138,
+       0x2a,0xb4,cp,cp,0x04,0x2a,0xb4,cp,cp,0x10,60,0x6c,0x10,100,0x70,0x10,10,0x6c,0x4f,
+       0x2a,0xb4,cp,cp,0x05,0x2a,0xb4,cp,cp,0x10,60,0x6c,0x10,10,0x70,0x4f,
+       0x2a,0xb4,cp,cp,0x06,0x2a,0xb4,cp,cp,0x10,60,0x70,0x10,10,0x6c,0x4f,
+       0x2a,0xb4,cp,cp,0x07,0x2a,0xb4,cp,cp,0x10,60,0x70,0x10,10,0x70,0x4f,
+       0xa7,255,68,0xb1,0x57,0xb1}))return false;
+    const auto& cls=VMS_CL(g_classes)[loop->class_id];
+    const auto& h=loop->handlers.front();
+    const auto member=[&](int at){return frame_wait_operand(*loop,at,loop->code[at]);};
+    const auto field=[&](int at,const char* type) {
+        return wrapped_wait_field(cls,loop->class_id,member(at),type,false,true);
+    };
+    const auto* ticks=field(29,"I");
+    const auto* seconds=field(58,"I");
+    const auto* digits=field(62,"[I");
+    const auto* running=field(1,"Z");
+    const int duration=member(7);
+    if(h.start!=0||h.end!=191||h.pc!=192||!frame_wait_catch_is(cls,h.catch_cp,"java/lang/Exception")||
+       duration<=0||size_t(duration)>=cls.cp.size()||cls.cp[duration].tag!=5||cls.cp[duration].l!=100||
+       !frame_wait_member(cls,member(10),"java/lang/Thread","sleep","(J)V")||
+       !pure_wait_native_static("java/lang/Thread","sleep","(J)V",nullptr)||
+       !running||!field(14,"Z")||!field(21,"Z")||!ticks||!seconds||ticks==seconds||!digits)return false;
+    for(int at:{34,42,47,52})if(member(at)!=member(29))return false;
+    for(int at:{67,127,146,162,178})if(member(at)!=member(58))return false;
+    for(int at:{78,87,95,103,111,122,141,157,173})if(member(at)!=member(62))return false;
+    const auto& heap=VMS_HEAP(g_heap);
+    const int self=fr.locals[0].ref;
+    if(self<=0||size_t(self)>=heap.size()||heap[self].cls!=loop->class_id||
+       thread_field(peer.ref,"target","Ljava/lang/Runnable;").ref!=self||
+       size_t(running->slot)>=heap[self].fields.size()||
+       size_t(digits->slot)>=heap[self].fields.size())return false;
+    const auto& running_flag=heap[self].fields[running->slot];
+    if(running_flag.ref||running_flag.is_long||running_flag.i!=1)return false;
+    const int arr=heap[self].fields[digits->slot].ref;
+    return arr>0&&size_t(arr)<heap.size()&&heap[arr].is_array&&heap[arr].array_desc=="[I"&&heap[arr].elems.size()>=5;
+}
+
+// Only the leading frame delay of an ordinary, worker-owned paint may use
+// the previous presented frame's cap slot. No Java call or field read moves.
+static int64_t paint_prefix_delay_due(const JavaThreadContext* owner,int canvas,const Method& paint) {
+    const auto& p1=VMS_DIAG(g_p1);
+    if(VMS_EXEC(g_speed_cap)!=60||!board_elapsed_presentation_supported()||
+       !owner||owner!=VMS_EXEC(g_speed_budget_owner)||
+       !owner->owned_draws||!owner->frame_due_us||owner->frame_due_us!=VMS_EXEC(g_speed_next_us)||
+       canvas!=VMS_RS(g_shown)||VMS_EXEC(g_repaint_owner_ref)!=owner->ref||VMS_EXEC(g_repaint_yield_canvas)!=canvas||
+       !p1.draw_id||p1.draw_id!=p1.present_draw_id||!(p1.draw_canvas==resource_key_of(canvas))||
+       !p1.pending_first_id||p1.pending_first_id>p1.request_id||VMS_RS(g_fb_dirty)||
+       VMS_EXEC(g_run_depth)||VMS_EXEC(g_pump_depth)||VMS_EXEC(g_running_thread)||VMS_EXEC(g_lifecycle_busy)||
+       VMS_EXEC(g_midlet_state)!=MidletState::Active||VMS_EXEC(g_notify_paused)||VMS_EXEC(g_notify_destroyed)||
+       VMS_PLAT(g_host_frozen236)||startup_live()||r4::state.active||g_timer_clock_owner||
+       !frame_wait_real_clock()||VMS_DIAG(g_p1_profile).active||!VMS_EXEC(g_serial_calls).empty()||
+       !VMS_EXEC(g_main_thread).frames.empty()||
+       !repaint_only_canvas_loop(*owner,canvas))return 0;
+    // Sleeping workers retain their own deadlines and the usual round-robin
+    // turn. A runnable peer must still get the original paint wait's chance.
+    for(const auto& peer:VMS_EXEC(g_threads))
+        if(&peer!=owner&&peer.state!=ThreadState::Terminated&&peer.state!=ThreadState::Sleeping)return 0;
+    if(paint.native||paint.flags!=0x0014||paint.class_id!=VMS_HEAP(g_heap)[canvas].cls||
+       paint.code.size()!=24||paint.handlers.size()!=1||
+       !frame_wait_bytes(paint,0,{0x2a,0xb4,-1,-1,0xb4,-1,-1,0x05,0x6c,0x85,0xb8,-1,-1,
+           0x2a,0xb4,-1,-1,0x2b,0xb6,-1,-1,0xb1,0x57,0xb1})||
+       frame_wait_operand(paint,1,0xb4)!=frame_wait_operand(paint,14,0xb4))return 0;
+    const auto& pool=VMS_CL(g_classes)[paint.class_id];
+    const auto& caught=paint.handlers.front();
+    if(caught.start!=0||caught.end!=21||caught.pc!=22||
+       !frame_wait_catch_is(pool,caught.catch_cp,"java/lang/Exception")||
+       !frame_wait_member(pool,frame_wait_operand(paint,10,0xb8),"java/lang/Thread","sleep","(J)V"))return 0;
+    int64_t now=paint_clock_us();
+    if(now<VMS_EXEC(g_speed_last_paint_us)||now-VMS_EXEC(g_speed_last_paint_us)>120000)return 0;
+    return speed_paint_wait_deadline(speed_period_us(),VMS_EXEC(g_speed_next_us),VMS_EXEC(g_speed_last_paint_us));
+}
+
+static bool speed_paint_prefix_delay_paid(int64_t requested) {
+    auto*& credit=VMS_EXEC(g_exec_ctx).paid_paint_prefix_delay;
+    const auto* stack=VMS_EXEC(g_active_stack);
+    if(!credit||requested<18||requested>120||VMS_EXEC(g_speed_cap)!=60||VMS_EXEC(g_can_suspend)||
+       VMS_RS(g_paint_depth)!=1||!stack||stack->size()!=1||stack->back().method!=credit||
+       stack->back().op_pc!=10||stack->back().pc!=13||!stack->back().stack.empty()||
+       VMS_EXEC(g_exec_ctx).active_paint_canvas!=VMS_RS(g_current)||
+       VMS_RS(g_current)!=VMS_RS(g_shown)||VMS_EXEC(g_notify_paused)||VMS_EXEC(g_notify_destroyed)||
+       !VMS_EXEC(g_serial_calls).empty()||VMS_EXEC(g_lifecycle_busy)||!frame_wait_real_clock())return false;
+    credit=nullptr;
+    const auto& main=VMS_EXEC(g_main_thread);
+    if(&current_context()!=&main||!main.frames.empty()||main.interrupt_exception||main.unhandled||
+       thread_interrupted(main.ref)||VMS_EXEC(g_thrown))return false;
+    const auto* owner=VMS_EXEC(g_speed_budget_owner);
+    const int64_t now_us=paint_clock_us(),now_ms=monotonic_ms();
+    bool owner_live=false;
+    for(const auto& peer:VMS_EXEC(g_threads)) {
+        if(&peer==owner) {
+            owner_live=repaint_only_canvas_loop(peer,VMS_RS(g_current));
+        } else if(peer.state!=ThreadState::Terminated) {
+            if(peer.state!=ThreadState::Sleeping||peer.interrupt_exception||thread_interrupted(peer.ref)||
+               (peer.wake_us?peer.wake_us<=now_us:peer.wake<=now_ms))return false;
+            const bool within_wait=peer.wake_us?peer.wake_us-now_us<=requested*1000:peer.wake-now_ms<=requested;
+            if(within_wait&&!paint_prefix_timer_peer(peer))return false;
+        }
+    }
+    if(!owner_live)return false;
+    if(wait_trace_on)log_line("PAINT_PREFIX_DELAY paid_ms="+std::to_string(requested));
+    return true;
+}
+#if J2ME_OPT_ZERO_SLEEP_DEADLINE60
+#include "zero_sleep_deadline60.inc"
+#endif
+#if J2ME_OPT_DEADLINE_YIELD60
+#include "deadline_yield60.inc"
+#endif
+#if J2ME_OPT_PUBLISHED_CLOCK60
+#include "published_clock60.inc"
+#endif
+#if J2ME_OPT_ELAPSED_YIELD60
+#include "elapsed_yield_idle.inc"
+#endif
+#if J2ME_OPT_TIGHT_FIELD_CLOCK60
+#include "tight_field_clock.inc"
+#endif
+#if J2ME_OPT_ARRAY_PERIOD_POLL60
+#include "array_period_poll.h"
+#include "array_period_runtime.inc"
+#endif
+#if J2ME_OPT_GUARDED_CLOCK_YIELD || J2ME_OPT_GUARDED_CLOCK_YIELD60
+#include "guarded_yield_shape.h"
+#include "guarded_yield_runtime.inc"
+#endif
 #include "compensated_sleep_runtime.inc"
+#include "sync_sleep_feedback_runtime.inc"
+#include "compound_sleep_runtime.inc"
+#include "serial_midlet_clock_runtime.inc"
+#include "serial_canvas_poll_runtime.inc"
+#include "serial_worker_frame_wait_runtime.inc"
+#include "fixed_step_frame_runtime.inc"
+#include "midlet_frame_loop_runtime.inc"
+#include "local_sleep_gate_runtime.inc"
+#if J2ME_OPT_PREUPDATE_CLOCK60
+#include "preupdate_clock_frame.inc"
+#endif
+#include "array_ack_frame_runtime.inc"
+#include "locked_ack_frame_runtime.inc"
 #include "event_frame_sleep_runtime.inc"
+#include "relay_frame_sleep_runtime.inc"
+#include "counter_gate_runtime.inc"
 static bool speed_group_helper(JavaThreadContext* owner) {
+    counter_gate_before_paint(owner);
     if(owner&&speed_timer_helper(*owner))return true;
     const int period=speed_period_us();
     if(!period || !owner || !owner->auto_fps.helper_drawing())return false;
@@ -3090,9 +4795,19 @@ static bool speed_group_helper(JavaThreadContext* owner) {
     }
     return owner==VMS_EXEC(g_speed_budget_owner);
 }
+static JavaThreadContext* speed_repaint_request_owner(int canvas) {
+    const int ref=VMS_EXEC(g_repaint_owner_ref);
+    auto* owner=ref?thread_context(ref):&VMS_EXEC(g_main_thread);
+    const int requested_canvas=VMS_EXEC(g_repaint_yield_canvas);
+    // Only the sleep-driven path can wrongly reset another Canvas's clock.
+    // Keep prior asynchronous poll attribution for compatibility. Paint the
+    // actual Canvas regardless; a mismatched sleeper cannot get its receipt.
+    if(VMS_EXEC(g_speed_cap)==60 && requested_canvas>0 && requested_canvas!=canvas &&
+       owner&&(owner->sleep_paced||owner->frame_sleep_bridge))return nullptr;
+    return owner;
+}
 static bool speed_pending_group() {
-    auto* owner=VMS_EXEC(g_repaint_owner_ref)?thread_context(VMS_EXEC(g_repaint_owner_ref)):&VMS_EXEC(g_main_thread);
-    return speed_group_helper(owner);
+    return speed_group_helper(speed_repaint_request_owner(VMS_RS(g_current)));
 }
 static bool speed_group_incomplete() {
     speed_timer_expire_clock();
@@ -3103,6 +4818,7 @@ static bool speed_group_incomplete() {
     return speed_group_helper(owner) && !owner->auto_fps.group_complete && owner->state==ThreadState::Runnable;
 }
 static int64_t speed_begin_frame(JavaThreadContext* owner) {
+    counter_gate_before_paint(owner,true);
     const int period = speed_period_us();
     if(owner) {
         if(!period || speed_group_helper(owner))owner->frame_prep.reset();
@@ -3112,8 +4828,13 @@ static int64_t speed_begin_frame(JavaThreadContext* owner) {
         speed_wait_until_us(speed_paint_wait_deadline(period,VMS_EXEC(g_speed_next_us),VMS_EXEC(g_speed_last_paint_us)),true);
     return paint_clock_us();
 }
-static void speed_note_paint(int64_t started_us, JavaThreadContext* owner) {
+static void speed_note_paint(int64_t started_us, JavaThreadContext* owner, const TimerFrameTask* async_timer, bool counter_frame, bool local_serial_paced) {
+    counter_gate_before_paint(owner,true);
     speed_sync_clock();
+    const bool notified_paint=g_timer_clock_owner&&speed_timer_notify_paint(*g_timer_clock_owner,owner);
+    if(g_timer_clock_owner&&g_timer_clock_owner->timer.draw.async_canvas&&
+       !counter_frame&&!notified_paint&&(owner!=g_timer_clock_owner||!async_timer||!g_timer_clock_owner->timer.draw.same_task(*async_timer)))
+        speed_timer_release(*g_timer_clock_owner);
     if(owner)++owner->owned_draws;
     const int period = speed_period_us();
     if (!period) return;
@@ -3130,7 +4851,8 @@ static void speed_note_paint(int64_t started_us, JavaThreadContext* owner) {
     }
     const int64_t game_us=VMS_EXEC(g_game_clock).value_us(paint_clock_us());
     const bool legacy_timing=owner&&owner->auto_fps.stable>=5&&owner->auto_fps.polling_cycle(game_us,VMS_EXEC(g_game_clock).scale);
-    const bool slept=owner && (owner->sleep_paced || owner->frame_sleep_bridge);
+    const bool slept=owner && (owner->sleep_paced || owner->frame_sleep_bridge) &&
+        !(async_timer&&async_timer->prefix_sleep);
     const bool sleep_gap=slept && owner->auto_fps.bridge_sleep_gap(game_us,VMS_EXEC(g_game_clock).scale,owner->mixed_wait);
     const bool mixed=slept && (sleep_gap || owner->auto_fps.polling_cycle(game_us,VMS_EXEC(g_game_clock).scale));
     if(owner) {
@@ -3139,8 +4861,22 @@ static void speed_note_paint(int64_t started_us, JavaThreadContext* owner) {
             " proof="+(owner->auto_fps.verified_period_us>0?std::string("certified_gate"):std::string("poll_cycle")));
         if(slept)owner->mixed_wait=mixed;
     }
-    if (slept && !mixed) {
+    // 0.2.118-zxfml1: a mixed loop that still polled the clock this cycle keeps
+    // its just-established rate for at most two sleep drawings (see poll_regime.h).
+    if (slept && !mixed && !g_timer_clock_owner &&
+        owner->poll_regime.bridge(owner->auto_fps,VMS_EXEC(g_game_clock).scale,period,paint_clock_us())) {
+        log_line("SPEED regime_bridge owner="+std::to_string(owner->ref)+
+            " polls="+std::to_string(owner->auto_fps.polls)+" stable="+std::to_string(owner->auto_fps.stable)+
+            " mem_stable="+std::to_string(owner->poll_regime.stable)+" mem_candidate_us="+std::to_string(int64_t(owner->poll_regime.candidate))+
+            " bridges="+std::to_string(owner->poll_regime.bridges)+" age_us="+std::to_string(paint_clock_us()-owner->poll_regime.saved_us)+
+            " scale="+std::to_string(VMS_EXEC(g_game_clock).scale));
+        // Same accounting as bridge_sleep_gap: start a new cycle, do not feed the
+        // sleep as a measured period, do not change the clock.
+        owner->auto_fps.cycle_game_us=game_us;owner->auto_fps.draws=owner->auto_fps.polls=owner->auto_fps.yields=0;
+        owner->mixed_wait=true;
+    } else if (slept && !mixed) {
         speed_timer_block(*owner);
+        owner->poll_regime.reset();
         if(VMS_EXEC(g_game_clock).scale>1.01)log_line("SPEED sleep_reset owner="+std::to_string(owner->ref)+
             " polls="+std::to_string(owner->auto_fps.polls)+" yields="+std::to_string(owner->auto_fps.yields)+
             " stable="+std::to_string(owner->auto_fps.stable)+" gaps="+std::to_string(owner->auto_fps.sleep_gaps)+
@@ -3151,25 +4887,77 @@ static void speed_note_paint(int64_t started_us, JavaThreadContext* owner) {
             log_line("SPEED clock_scale=1 path=sleep");
         }
     } else if (owner && !sleep_gap) {
+        // A deadline shortened by a local comparison is not a measure of
+        // the application's requested Java period.
+        if(local_serial_paced) {
+            owner->auto_fps.cycle_game_us=game_us;
+            owner->auto_fps.draws=owner->auto_fps.polls=owner->auto_fps.yields=0;
+            return;
+        }
         // Only the owner's gate evidence may change Java time. Paint, present,
         // loading and host scheduling gaps are not a requested game period.
+        const unsigned stable_before=owner->auto_fps.stable;
         double learned=owner->auto_fps.drawing(game_us,period,VMS_EXEC(g_game_clock).scale);
-        const double timer_learned=speed_timer_drawing(*owner,anchor,slept||legacy_timing);
-        if(learned>=1.0){g_timer_clock_owner=nullptr;}else learned=timer_learned;
+        // 0.2.118-zxfml1 diagnostics only: record when an established learner loses
+        // stability while the clock is boosted (one line per transition, not per frame).
+        if(stable_before>=5 && owner->auto_fps.stable<5 && VMS_EXEC(g_game_clock).scale>1.01)
+            log_line("SPEED learner_drop owner="+std::to_string(owner->ref)+" stable_before="+std::to_string(stable_before)+
+                " stable_after="+std::to_string(owner->auto_fps.stable)+" started="+std::to_string(owner->auto_fps.started?1:0)+
+                " candidate_us="+std::to_string(int64_t(owner->auto_fps.candidate))+" scale="+std::to_string(VMS_EXEC(g_game_clock).scale));
+        owner->poll_regime.note(owner->auto_fps,VMS_EXEC(g_game_clock).scale,period,paint_clock_us());
+        const double timer_learned=speed_timer_drawing(*owner,anchor,slept||legacy_timing,async_timer);
+        if(counter_frame||notified_paint)learned=0;
+        else if(learned>=1.0){g_timer_clock_owner=nullptr;}
+        else learned=timer_learned;
         if(learned>=1.0 && learned<=8.0 && std::fabs(learned-VMS_EXEC(g_game_clock).scale)>0.03) {
             const double recovered=J2ME_OPT_GATE_RECOVERY?owner->gate_recovery.consume(learned,period,paint_clock_us()):0;
-            const double next=recovered>VMS_EXEC(g_game_clock).scale?recovered:
+            // 0.2.119-zxfml2: a rate this owner held within 3 s and re-proved on two
+            // consecutive drawings is restored in one step (see held_rate.h).
+            const double held=recovered>0?0:owner->held_rate.restore(owner->auto_fps,learned,VMS_EXEC(g_game_clock).scale,period,paint_clock_us());
+            const double next=recovered>VMS_EXEC(g_game_clock).scale?recovered:held>VMS_EXEC(g_game_clock).scale?held:
                 std::max(VMS_EXEC(g_game_clock).scale-0.2,std::min(VMS_EXEC(g_game_clock).scale+0.2,learned));
+            if(held>VMS_EXEC(g_game_clock).scale && !(recovered>VMS_EXEC(g_game_clock).scale))
+                log_line("SPEED held_restore owner="+std::to_string(owner->ref)+" from="+std::to_string(VMS_EXEC(g_game_clock).scale)+
+                    " to="+std::to_string(held)+" held="+std::to_string(owner->held_rate.rate)+" age_us="+std::to_string(paint_clock_us()-owner->held_rate.saved_us));
             VMS_EXEC(g_game_clock).rate(paint_clock_us(),next);
-            log_line("SPEED clock_scale="+std::to_string(next)+" path="+(recovered>0?"certified-recovery":"poll")+" owner="+std::to_string(owner->ref));
+            log_line("SPEED clock_scale="+std::to_string(next)+" path="+(recovered>0?"certified-recovery":held>0?"held":"poll")+" owner="+std::to_string(owner->ref));
+        } else if(owner) {
+            owner->held_rate.note(owner->auto_fps,learned,VMS_EXEC(g_game_clock).scale,period,paint_clock_us());
         }
     }
 }
+#include "flush_remainder_sleep_runtime.inc"
+#include "flush_inline_clock_poll_runtime.inc"
+#include "buffer_lead_sleep_runtime.inc"
+#include "buffer_update_poll_runtime.inc"
+#include "elapsed_repaint_poll_runtime.inc"
+#include "counted_repaint_poll_runtime.inc"
+#include "sync_canvas_poll_runtime.inc"
+#include "paint_schedule_runtime.inc"
+#include "forwarded_canvas_poll_runtime.inc"
+#include "dirty_paint_sleep.inc"
+#include "fixed_tick_batch_runtime.inc"
 static int64_t speed_frame_wake_us(int64_t requested_ms) {
     const int period = speed_period_us();
     auto& t = current_context();
     if (!period) { t.frame_due_us = 0; t.sleep_paced=false; t.frame_prep.reset(); return 0; }
-    if (requested_ms < 8 || requested_ms > 120) {
+#if J2ME_OPT_PREUPDATE_CLOCK60
+    if(preupdate_clock_sleep_paid(t,requested_ms))return -1;
+#endif
+    if(speed_sync_remainder_original_sleep(t,requested_ms)||board_post_request_original_sleep(t,requested_ms))return 0;
+    if(speed_nested_split_original_sleep(t,requested_ms))return 0;
+    if(const int64_t wake=speed_flush_remainder_wake(t,requested_ms);wake>0)return wake;
+    if(const int64_t wake=speed_buffer_lead_wake(t,requested_ms);wake>0)return wake;
+    if(const int64_t step=speed_fixed_step_sleep_wake_us(requested_ms);step>0){
+        ++g_frame_sleep_stats.owned;
+        return step;
+    }
+    if(const int64_t movement=speed_sync_movement_frame_wake(t,requested_ms);movement>0){
+        ++g_frame_sleep_stats.owned;
+        return movement;
+    }
+    if (requested_ms < 8 || (requested_ms > 120 && !speed_long_sync_sleep_owned(t,requested_ms)&&
+        !remainder_debt_frame_sleep(t,requested_ms))) {
         if(requested_ms<8)++g_frame_sleep_stats.short_calls;
         else ++g_frame_sleep_stats.long_calls;
         if (requested_ms > 120) {
@@ -3180,6 +4968,7 @@ static int64_t speed_frame_wake_us(int64_t requested_ms) {
     }
     // Only a completed drawing earns one paced sleep. Background timers and
     // additional sleeps without another drawing retain their Java duration.
+    speed_paired_frame_second(t,requested_ms);
     if(!t.frame_due_us){++g_frame_sleep_stats.unowned;return 0;}
     ++g_frame_sleep_stats.owned;
     const int64_t due=t.frame_due_us;
@@ -3187,36 +4976,116 @@ static int64_t speed_frame_wake_us(int64_t requested_ms) {
     t.sleep_paced=true;
     const Frame* caller=VMS_EXEC(g_active_stack) && !VMS_EXEC(g_active_stack)->empty()?&VMS_EXEC(g_active_stack)->back():nullptr;
     t.frame_prep.arm(VMS_RS(g_current),period,caller?caller->method:nullptr,caller?caller->op_pc:-1);
+    t.frame_prep.sleep_draws=t.owned_draws;
+    speed_flush_remainder_prepared(t,caller,requested_ms);
+    speed_buffer_lead_prepared(t,caller,requested_ms);
+    speed_buffer_clock_poll_prepared(t,caller,requested_ms);
+    speed_buffer_inline_clock_poll_prepared(t,caller,requested_ms);
     const int64_t now=paint_clock_us();
     const int64_t wake_due=t.frame_prep.wake_deadline(due,now,period);
-    return speed_owned_frame_deadline(wake_due,now,requested_ms,VMS_EXEC(g_speed_cut_us),VMS_EXEC(g_speed_add_us));
+    const int64_t wake=speed_owned_frame_deadline(wake_due,now,requested_ms,VMS_EXEC(g_speed_cut_us),VMS_EXEC(g_speed_add_us));
+    speed_sync_sleep_feedback_begin(t,caller,requested_ms,now,wake);
+    return wake;
 }
 static void speed_wait_paced_sleep() {
     if (!speed_period_us() || VMS_RS(g_fb_dirty) || VMS_RS(g_repaint) || !VMS_EXEC(g_serial_calls).empty() || game_runnable()) return;
     int64_t now = paint_clock_us(), due = 0;
+#if J2ME_OPT_OFFLINE_CONNECT_RETRY60 || J2ME_OPT_LOADER_RETRY60
+    bool retry_wait = false;
+#endif
     for (const auto& t : VMS_EXEC(g_threads)) {
         if ((t.state == ThreadState::Sleeping || t.state == ThreadState::Waiting) && t.wake_us > now && (!due || t.wake_us < due)) due = t.wake_us;
+#if J2ME_OPT_OFFLINE_CONNECT_RETRY60
+        if (t.offline_ready_us) {
+            const int64_t retry_due = offline_connect_dispatch_due(t, now);
+            if (!retry_due && t.state == ThreadState::Runnable && startup_worker_allowed(t)) return;
+            if (retry_due > 0) {
+                retry_wait = true;
+                if (!due || retry_due < due) due = retry_due;
+            }
+        }
+#endif
+#if J2ME_OPT_LOADER_RETRY60
+        if (t.loader_retry60.ready_us) {
+            const auto retry_due = loader_retry60_due(t, now);
+            if (!retry_due && t.state == ThreadState::Runnable && startup_worker_allowed(t)) return;
+            if (retry_due > 0) {
+                retry_wait = true;
+                if (!due || retry_due < due) due = retry_due;
+            }
+        }
+#endif
     }
+#if J2ME_OPT_OFFLINE_CONNECT_RETRY60 || J2ME_OPT_LOADER_RETRY60
+    if (retry_wait) {
+        if (p1_pending_work()) return;
+        due = bound_worker_retry_wake(due);
+        if (due <= paint_clock_us()) return;
+    }
+#endif
     if (!due) return;
     // Return to the host loop after one short wait so input and pending work
     // can be checked, rather than parking it for a full frame period.
     speed_wait_until_us(std::min<int64_t>(due,paint_clock_us()+2000),false);
 }
 #include "scheduler_core.inc"
-static void repaint_current() {
+#include "sync_repaint_wait.inc"
+static void repaint_current(int synchronous_canvas) {
     if(VMS_EXEC(g_notify_paused)&&VMS_RS(g_shown)!=VMS_RS(g_current))return; // sizeChanged paused before first visibility
-    if (VMS_RS(g_current) <= 0 || VMS_RS(g_paint_depth) || VMS_PLAT(g_host_paused) || VMS_EXEC(g_notify_destroyed) || VMS_EXEC(g_midlet_state) == MidletState::Paused || VMS_EXEC(g_midlet_state) == MidletState::Destroyed) return;
+    if (VMS_RS(g_current) <= 0 || VMS_RS(g_paint_depth) || VMS_PLAT(g_host_paused) || VMS_EXEC(g_notify_destroyed) || (VMS_EXEC(g_midlet_state) == MidletState::Paused && !startup_ui_allowed(VMS_RS(g_current))) || VMS_EXEC(g_midlet_state) == MidletState::Destroyed) return;
     if (farm_startup_defer_paint()) { VMS_RS(g_repaint) = true; return; }
+    std::unique_ptr<native_prep_runtime::Pause> startup_prep;
+    if(startup_live()){
+        if(!host_render_lifecycle::barrier()){VMS_RS(g_repaint)=true;return;}
+        startup_prep.reset(new native_prep_runtime::Pause);
+    }
     CityHostSpan city_host("paint");
     const int canvas = VMS_RS(g_current);
     Method* paint = find_method(VMS_HEAP(g_heap)[canvas].cls, "paint", "(Ljavax/microedition/lcdui/Graphics;)V", true);
+    if(startup_live()&&(!startup_ui_allowed(canvas)||!startup_entry_allowed(paint,canvas))){VMS_RS(g_repaint)=true;return;}
     if (!paint) return;
     // Zero is a host/main request, even when a worker services it synchronously.
-    JavaThreadContext* frame_owner = VMS_EXEC(g_repaint_owner_ref)?thread_context(VMS_EXEC(g_repaint_owner_ref)):&VMS_EXEC(g_main_thread);
+    JavaThreadContext* frame_owner = speed_repaint_request_owner(canvas);
+    const bool owns_synchronous_request=synchronous_canvas==canvas && frame_owner && frame_owner->ref &&
+        VMS_EXEC(g_repaint_yield_canvas)==canvas && VMS_EXEC(g_repaint_owner_ref)==frame_owner->ref;
     if (VMS_EXEC(g_speed_frame_open) && VMS_EXEC(g_can_suspend) && !speed_group_helper(frame_owner)) {
         VMS_RS(g_repaint) = true;VMS_EXEC(g_yield) = true;return;
     }
-    const uint64_t wait_request=speed_frame_wait_paint_token(frame_owner,canvas);
+    const TimerFrameTask async_timer=speed_timer_take_request(frame_owner,canvas);
+    const uint64_t wait_request=speed_frame_wait_paint_token(frame_owner,canvas,owns_synchronous_request);
+    const bool guarded_wait_request=wait_request&&
+        (frame_owner->wait_frame.pattern.sync_paint()||frame_owner->wait_frame.pattern.wrapped.valid()||
+         frame_owner->wait_frame.pattern.async_canvas.valid()||frame_owner->wait_frame.pattern.async_helper.valid()||
+         frame_owner->wait_frame.pattern.async_elapsed||frame_owner->wait_frame.pattern.self_thread_monitor()||
+         frame_owner->wait_frame.pattern.worker_floor()||
+         (frame_owner->wait_frame.pattern.worker_receiver()&&frame_owner->wait_frame.pattern.wait_pc==36));
+    const uint64_t sync_wait_disruptions=VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions;
+    const uint64_t relay_request=relay_paint_token(frame_owner,canvas);
+    const uint64_t long_request=speed_long_frame_paint_token(frame_owner,canvas);
+    const uint64_t array_ack=speed_array_ack_token(frame_owner,canvas,paint);
+    PaintBracketSleepReceipt bracket;
+    if(long_request&&frame_owner->long_frame_sleep.pattern.paint_bracket()&&
+       paint->class_id==frame_owner->long_frame_sleep.method->class_id) {
+        bracket.paint=paint;
+        bracket.owner=&current_context();
+    }
+    const uint64_t locked_ack=speed_locked_ack_paint_token(frame_owner,canvas,paint);
+    const uint64_t local_request=speed_local_sleep_paint_token(frame_owner,canvas);
+    const bool paint_schedule=speed_paint_schedule_token(frame_owner,canvas,paint);
+    const uint64_t serial_request=speed_serial_midlet_paint_token(frame_owner,canvas,paint);
+    const uint64_t serial_canvas_request=speed_serial_canvas_paint_token(frame_owner,canvas,paint);
+    const uint64_t serial_worker_request=serial_worker_paint_token(frame_owner,canvas);
+    const uint64_t clock_request=frame_owner&&frame_owner->owned_clock_wait.deadline_request?
+        VMS_EXEC(g_exec_ctx).long_frame_repaint_serial:0;
+    const bool carried_paint=clock_request&&speed_period_us()==16667&&
+        frame_owner->owned_clock_wait.carried_subtract_pc>=0&&!synchronous_canvas&&
+        !VMS_EXEC(g_run_depth)&&!VMS_EXEC(g_pump_depth)&&!VMS_EXEC(g_running_thread);
+    const uint64_t paired_request=speed_paired_frame_paint_token(frame_owner,canvas);
+    const uint64_t board_request=speed_board_frame_gate_paint_token(frame_owner,canvas);
+    const uint64_t delegated_request=delegated_repaint_token(frame_owner,canvas);
+    const uint64_t repeated_request=speed_repeat_frame_token(frame_owner,canvas,paint);
+    const uint64_t nested_request=speed_nested_canvas_sleep_token(frame_owner,canvas,synchronous_canvas!=0);
+    const int64_t prefix_due=synchronous_canvas?0:paint_prefix_delay_due(frame_owner,canvas,*paint);
     VMS_EXEC(g_repaint_owner_ref) = 0;
     VMS_EXEC(g_repaint_yield_canvas)=VMS_EXEC(g_repaint_owner_yields)=0;VMS_EXEC(g_repaint_yield_handoff)=false;
     const int64_t paint_started_us = speed_begin_frame(frame_owner);
@@ -3235,24 +5104,193 @@ static void repaint_current() {
     const int previous_paint_canvas=VMS_EXEC(g_exec_ctx).active_paint_canvas;
     VMS_EXEC(g_exec_ctx).active_paint_canvas=canvas;
     ++VMS_RS(g_paint_depth);
-    { RootScope roots(ReentrySite::Paint,{&canvas,&gid}); run(paint, {Value::of_ref(canvas), Value::of_ref(gid)}); } // S5: scope ends before the paint GC safepoint
+    // P1: paint is a system-dispatched callback with its own boundary.
+    const bool previous_callback_fault=g_callback_boundary_faulted;g_callback_boundary_faulted=false;
+#if J2ME_OPT_DEADLINE_YIELD60
+    auto& paint_deadline=VMS_EXEC(g_main_thread).deadline_yield60;
+    paint_deadline.paint_tail_cap=0;
+    const uint64_t paint_budget_before=VMS_EXEC(g_speed_budget_frames);
+#endif
+#if J2ME_OPT_PUBLISHED_CLOCK60
+    auto paint_fields=published_paint_frame_begin(owns_synchronous_request?frame_owner:nullptr,paint,canvas,paint_started_us);
+    auto*& active_published_paint=VMS_EXEC(g_exec_ctx).published_paint_frame;
+    auto* previous_published_paint=active_published_paint;
+    active_published_paint=paint_fields.owner?&paint_fields:nullptr;
+#endif
+    auto*& active_bracket=VMS_EXEC(g_exec_ctx).paint_bracket_sleep;
+    auto* previous_bracket=active_bracket;
+    active_bracket=bracket.paint?&bracket:nullptr;
+    auto*& active_prefix=VMS_EXEC(g_exec_ctx).paid_paint_prefix_delay;
+    auto* previous_prefix=active_prefix;
+    active_prefix=prefix_due>0&&paint_started_us>=prefix_due?paint:nullptr;
+    auto*& active_schedule=VMS_EXEC(g_exec_ctx).paint_schedule_owner;
+    auto* previous_schedule=active_schedule;
+    active_schedule=paint_schedule?frame_owner:nullptr;
+    // A numeric parse failure caught inside this top-level paint is ordinary
+    // Java work. Keep all other callback interruptions strict, including on
+    // unrelated paint receipts, and still require this exact paint to finish.
+    uint64_t number_catches=0;
+    auto*& active_number_catches=VMS_EXEC(g_exec_ctx).carried_paint_number_catches;
+    auto* previous_number_catches=active_number_catches;
+    active_number_catches=carried_paint?&number_catches:nullptr;
+    { RootScope roots(ReentrySite::Paint,{&canvas,&gid}); g_callback_boundary_next=CallbackKind::Paint; run(paint, {Value::of_ref(canvas), Value::of_ref(gid)}); } // S5: scope ends before the paint GC safepoint
+    active_number_catches=previous_number_catches;
+    active_schedule=previous_schedule;
+    active_prefix=previous_prefix;
+    active_bracket=previous_bracket;
+#if J2ME_OPT_PUBLISHED_CLOCK60
+    active_published_paint=previous_published_paint;
+#endif
+    const bool paint_faulted=g_callback_boundary_faulted;g_callback_boundary_faulted=previous_callback_fault;
+    // A host-serviced paint runs in a different Java context from its owner.
+    // Hidden blocking/caught exceptions revoke the captured owner's cycle,
+    // without confusing a reentrant replacement with this older callback.
+    if(guarded_wait_request&&(sync_wait_disruptions==UINT64_MAX||
+       sync_wait_disruptions!=VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions))
+        speed_frame_wait_paint_failed(frame_owner,canvas,wait_request);
+    if(!paint_faulted)callback_boundary_paint_ok();
     --VMS_RS(g_paint_depth);
+    // A faulted paint still presents what it drew, but is never counted as a completed frame.
+    if(!paint_faulted&&startup_runtime().state.policy==startup_compat::StartupPolicy::ExplicitCompat)++startup_runtime().paint_completed;
     VMS_EXEC(g_exec_ctx).active_paint_canvas=previous_paint_canvas;
     VMS_RS(g_graphics_profile).end_paint(graphics_token);
     const int64_t paint_finished_us=paint_clock_us();
-    p1_paint_complete(paint_finished_us-paint_started_us);
-    if(r4::state.active)++r4::state.paints;else VMS_EXEC(g_completed_paint241).painted(paint_finished_us-paint_started_us);
+    if(local_request&&(paint_faulted||sync_wait_disruptions!=VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions||
+       sync_wait_disruptions==UINT64_MAX))speed_local_sleep_paint_failed(frame_owner,canvas,local_request);
+    if(!paint_faulted){
+        p1_paint_complete(paint_finished_us-paint_started_us);
+        if(r4::state.active)++r4::state.paints;else VMS_EXEC(g_completed_paint241).painted(paint_finished_us-paint_started_us);
+    }
     RuntimePaintAttribution paint_attribution;
-    if(VMS_EXEC(g_runtime_profile).end_paint(paint_token,paint_finished_us,&paint_attribution))
+    if(VMS_EXEC(g_runtime_profile).end_paint(paint_token,paint_finished_us,&paint_attribution)&&!paint_faulted)
         VMS_RS(g_paint_stats).completed(paint_finished_us-paint_started_us);
     paint_hotspots241::finish(paint_finished_us-paint_started_us,paint_attribution);
-    speed_note_paint(paint_started_us, frame_owner);
-    speed_frame_wait_painted(frame_owner,canvas,wait_request);
-    if (!r4::state.active && VMS_EXEC(g_can_suspend) && (VMS_EXEC(g_completed_paint241).exhausted() ||
-        (speed_period_us() && !(frame_owner && frame_owner->auto_fps.grouped_update())))) VMS_EXEC(g_yield) = true;
-    draw_end(VMS_CL(g_classes)[VMS_HEAP(g_heap)[canvas].cls].name);
-    p8_frame_end(paint_clock_us(),paint_finished_us-paint_started_us);
+    if(!paint_faulted){
+        const auto budget_before=VMS_EXEC(g_speed_budget_frames);
+        const auto& serial_poll=VMS_EXEC(g_main_thread).serial_canvas_poll;
+        const bool local_serial_paced=serial_canvas_request&&serial_poll.instance_yield()&&serial_poll.paced_task&&
+            serial_poll.paint_request==VMS_DIAG(g_p1).start_id&&
+            serial_poll.paint_request==VMS_DIAG(g_p1).started_first_id;
+        speed_note_paint(paint_started_us, frame_owner, &async_timer,false,local_serial_paced);
+        if(frame_owner&&VMS_EXEC(g_speed_budget_frames)==budget_before+1&&
+           sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions) {
+            speed_elapsed_repaint_drawn(*frame_owner,canvas,paint);
+            speed_counted_repaint_drawn(*frame_owner,canvas);
+            if(paint_schedule)speed_paint_schedule_painted(*frame_owner);
+            speed_midlet_feedback_drawn(*frame_owner,canvas);
+        }
+        if(serial_request&&VMS_EXEC(g_speed_budget_frames)!=budget_before&&
+           sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions)
+            speed_serial_midlet_painted(canvas,serial_request);
+        if(serial_canvas_request)
+            speed_serial_canvas_painted(serial_canvas_request,VMS_EXEC(g_speed_budget_frames)==budget_before+1&&
+                sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions);
+        if(owns_synchronous_request&&frame_owner==&current_context()&&VMS_EXEC(g_speed_budget_frames)!=budget_before)
+            speed_fixed_step_drawn(*frame_owner,canvas,VMS_EXEC(g_speed_budget_frames)==budget_before+1&&
+                sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions);
+        if(owns_synchronous_request&&frame_owner==&current_context()&&VMS_EXEC(g_speed_budget_frames)==budget_before+1&&
+           sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions) {
+            speed_sync_sleep_feedback_drawn(*frame_owner,canvas,sync_wait_disruptions);
+            split_sleep_cycle_drawn(*frame_owner,canvas);
+            speed_postpaint_sleep_pair_drawn(*frame_owner,canvas);
+            bracketed_draw_sleep_painted(*frame_owner,canvas);
+            speed_nested_sync_wait_painted(*frame_owner,canvas);
+            speed_delegated_sync_wait_painted(*frame_owner,canvas);
+            speed_repeat_sync_painted(*frame_owner,canvas);
+            sync_canvas_poll_drawn(*frame_owner,canvas);
+            forwarded_canvas_drawn(*frame_owner,canvas);
+        }
+        if(clock_request&&(!frame_owner->owned_clock_wait.deadline_requires_paint||
+           (VMS_EXEC(g_speed_budget_frames)==budget_before+1&&
+            VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions!=UINT64_MAX&&
+            VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions-sync_wait_disruptions==number_catches)))
+            speed_owned_clock_painted(frame_owner,canvas,clock_request);
+        if(paired_request)speed_paired_frame_painted(frame_owner,paired_request,VMS_EXEC(g_speed_budget_frames)!=budget_before&&
+            sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions);
+        if(board_request)speed_board_frame_gate_painted(frame_owner,board_request,VMS_EXEC(g_speed_budget_frames)!=budget_before&&
+            sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions);
+        if(delegated_request)delegated_repaint_painted(*frame_owner,delegated_request,
+            VMS_EXEC(g_speed_budget_frames)==budget_before+1&&sync_wait_disruptions!=UINT64_MAX&&
+            sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions);
+        if(repeated_request)speed_repeat_frame_painted(*frame_owner,repeated_request,VMS_EXEC(g_speed_budget_frames)!=budget_before&&
+            sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions);
+        if(nested_request)speed_nested_canvas_sleep_painted(*frame_owner,nested_request,
+            VMS_EXEC(g_speed_budget_frames)==budget_before+1&&sync_wait_disruptions!=UINT64_MAX&&
+            sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions);
+        speed_local_sleep_painted(frame_owner,canvas,local_request,VMS_EXEC(g_speed_budget_frames)!=budget_before&&
+            sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions);
+        relay_painted(frame_owner,canvas,relay_request,VMS_EXEC(g_speed_budget_frames)==budget_before+1&&
+            sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions);
+        if(locked_ack&&VMS_EXEC(g_speed_budget_frames)==budget_before+1&&sync_wait_disruptions!=UINT64_MAX&&
+           sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions)
+            speed_locked_ack_painted(frame_owner,locked_ack);
+        if(array_ack&&VMS_EXEC(g_speed_budget_frames)==budget_before+1&&sync_wait_disruptions!=UINT64_MAX&&
+           sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions)
+            speed_array_ack_painted(frame_owner,array_ack);
+        speed_frame_wait_painted(frame_owner,canvas,wait_request,VMS_EXEC(g_speed_budget_frames)!=budget_before);
+        speed_long_frame_painted(frame_owner,canvas,long_request,VMS_EXEC(g_speed_budget_frames)!=budget_before&&
+            sync_wait_disruptions!=UINT64_MAX&&sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions,
+            VMS_EXEC(g_speed_budget_frames)==budget_before+1,
+            bracket.complete(),owns_synchronous_request&&frame_owner==&current_context());
+        if(serial_worker_request)serial_worker_painted(frame_owner,serial_worker_request,
+            VMS_EXEC(g_speed_budget_frames)!=budget_before&&sync_wait_disruptions!=UINT64_MAX&&
+            sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions);
+    }else{
+        if(paired_request)speed_paired_frame_painted(frame_owner,paired_request,false);
+        if(board_request)speed_board_frame_gate_painted(frame_owner,board_request,false);
+        if(delegated_request)delegated_repaint_painted(*frame_owner,delegated_request,false);
+        if(repeated_request)speed_repeat_frame_painted(*frame_owner,repeated_request,false);
+        if(nested_request)speed_nested_canvas_sleep_painted(*frame_owner,nested_request,false);
+        if(serial_worker_request)serial_worker_painted(frame_owner,serial_worker_request,false);
+        relay_painted(frame_owner,canvas,relay_request,false);
+        speed_frame_wait_paint_failed(frame_owner,canvas,wait_request);
+        speed_long_frame_paint_failed(frame_owner,canvas,long_request);
+        VMS_RS(g_drawacc)={};
+    }
+    if(!r4::state.active && VMS_EXEC(g_can_suspend)) {
+        if(VMS_EXEC(g_completed_paint241).exhausted())VMS_EXEC(g_yield)=true;
+        else if(speed_period_us() && !(frame_owner && frame_owner->auto_fps.grouped_update())) {
+            // Withhold only this cap-induced yield. The frame stays open and
+            // the original Java yield still runs before the next repaint.
+            if(!paint_faulted && owns_synchronous_request && sync_wait_disruptions!=UINT64_MAX &&
+               sync_wait_disruptions==VMS_EXEC(g_exec_ctx).sync_wait_paint_disruptions &&
+               sync_repaint_can_continue(canvas,*frame_owner)) {
+                if(!VMS_EXEC(g_exec_ctx).sync_repaint_yield_resumes++)
+                    log_line("SYNC_REPAINT_YIELD first=1 scale="+std::to_string(VMS_EXEC(g_game_clock).scale));
+            } else VMS_EXEC(g_yield)=true;
+        }
+    }
+    if(!paint_faulted){
+        draw_end(VMS_CL(g_classes)[VMS_HEAP(g_heap)[canvas].cls].name,canvas);
+        if(p8::g_frame_on)p8_frame_end(paint_clock_us(),paint_finished_us-paint_started_us);
+    }else{
+        VMS_DIAG(g_p1).draw_canvas={};
+    }
     VMS_RS(g_fb_dirty) = true;
+#if J2ME_OPT_PUBLISHED_CLOCK60
+    published_paint_frame_end(paint_fields,paint_faulted);
+#endif
+#if J2ME_OPT_DEADLINE_YIELD60
+    paint_deadline.paint_credit=0;
+    if(!paint_faulted && paint_deadline.paint_tail_cap && paint_deadline.method==paint &&
+       frame_owner==&VMS_EXEC(g_main_thread) &&
+       VMS_EXEC(g_speed_budget_owner)==frame_owner && VMS_EXEC(g_speed_cap)==paint_deadline.paint_tail_cap &&
+       VMS_EXEC(g_speed_budget_frames)!=paint_budget_before && VMS_EXEC(g_speed_last_paint_us)==paint_started_us &&
+       canvas==VMS_RS(g_current) && canvas==VMS_RS(g_shown) && VMS_RS(g_repaint) &&
+       VMS_EXEC(g_repaint_yield_canvas)==canvas && VMS_EXEC(g_repaint_owner_ref)==frame_owner->ref) {
+        const auto& object=VMS_HEAP(g_heap)[canvas];
+        const auto& receipt=VMS_DIAG(g_p1);
+        const size_t field=size_t(paint_deadline.written_slot);
+        if(field<object.fields.size()&&object.fields[field].is_long&&receipt.request_id>receipt.start_id) {
+            paint_deadline.paint_credit=frame_owner->owned_draws;
+            paint_deadline.paint_credit_draw=receipt.draw_id;
+            paint_deadline.paint_credit_request=receipt.request_id;
+            paint_deadline.paint_credit_canvas=receipt.draw_canvas;
+            paint_deadline.paint_credit_timestamp=object.fields[field].l;
+            paint_deadline.paint_credit_cap=paint_deadline.paint_tail_cap;
+        }
+    }
+#endif
     S0_HOOK(s0_surface());
     gc_safepoint(GcPoint::Paint);
 }
@@ -3262,95 +5300,20 @@ static bool read_whole(const std::string& path, std::vector<uint8_t>& out) {
     out.assign(std::istreambuf_iterator<char>(in), {});
     return true;
 }
-static uint32_t crc32(const uint8_t* data, size_t n);
-static bool unzip(const std::vector<uint8_t>& zip, std::unordered_map<std::string, std::vector<uint8_t>>& out, std::string& err) {
-    auto fail = [&](const std::string& why) { err=why; return false; };
-    err.clear();
-    if(zip.size()>=20&&ru32le(zip.data())==0x10201a7a&&ru32le(zip.data()+16)==12)return fail("Symbian SIS/SISX package is not a Java JAR (renamed extension)");
-    if(zip.size()<22)return fail("zip end directory missing");
-    size_t eocd=zip.size(),first=zip.size()>65557?zip.size()-65557:0;
-    // Find an end record whose comment and directory end at the declared bounds.
-    for(size_t pos=zip.size()-22;;--pos) {
-        if(ru32le(&zip[pos])==0x06054b50 && pos+22+ru16le(&zip[pos+20])==zip.size()) {
-            uint64_t end=(uint64_t)ru32le(&zip[pos+16])+ru32le(&zip[pos+12]);
-            if(end==pos){eocd=pos;break;}
-        }
-        if(pos==first)break;
-    }
-    if(eocd==zip.size())return fail("zip end directory invalid or ZIP64 unsupported");
-    uint16_t count=ru16le(&zip[eocd+10]);
-    if(ru16le(&zip[eocd+4]) || ru16le(&zip[eocd+6]) || count!=ru16le(&zip[eocd+8]))return fail("zip split archive unsupported");
-    if(count==0xffff)return fail("zip ZIP64 unsupported");
-    size_t pos=ru32le(&zip[eocd+16]);
-    std::unordered_map<std::string,std::vector<uint8_t>> extracted;
-    for(unsigned entry=0;entry<count;++entry) {
-        if(pos>eocd || eocd-pos<46 || ru32le(&zip[pos])!=0x02014b50)return fail("zip central header truncated");
-        uint16_t flags=ru16le(&zip[pos+8]),method=ru16le(&zip[pos+10]);
-        uint32_t crc=ru32le(&zip[pos+16]),csize=ru32le(&zip[pos+20]),usize=ru32le(&zip[pos+24]);
-        size_t nlen=ru16le(&zip[pos+28]),elen=ru16le(&zip[pos+30]),clen=ru16le(&zip[pos+32]);
-        if(nlen+elen+clen>eocd-pos-46)return fail("zip central name truncated");
-        std::string name((const char*)&zip[pos+46],nlen);
-        if(flags & (1|64))return fail("zip encryption unsupported: "+name);
-        if(csize==0xffffffff || usize==0xffffffff || ru32le(&zip[pos+42])==0xffffffff)return fail("zip ZIP64 unsupported");
-        if(ru16le(&zip[pos+34]))return fail("zip split entry unsupported");
-        size_t local=ru32le(&zip[pos+42]),central=ru32le(&zip[eocd+16]);
-        if(local>central || central-local<30 || ru32le(&zip[local])!=0x04034b50)return fail("zip local header invalid: "+name);
-        size_t ln=ru16le(&zip[local+26]),le=ru16le(&zip[local+28]);
-        if(ln+le>central-local-30)return fail("zip local name truncated: "+name);
-        uint16_t flag_diff=ru16le(&zip[local+6])^flags;
-        // ASCII filenames have identical bytes in UTF-8 and legacy ZIP encodings.
-        // Some writers add bit 11 only to the central directory when repacking.
-        bool ascii_name=std::all_of(name.begin(),name.end(),[](unsigned char c){return c<128;});
-        if(ru16le(&zip[local+8])!=method || (flag_diff & ~0x0800) || ((flag_diff & 0x0800) && !ascii_name) ||
-           std::string((const char*)&zip[local+30],ln)!=name)return fail("zip header mismatch: "+name);
-        size_t data=local+30+ln+le;
-        if(csize>central-data)return fail("zip data truncated: "+name);
-        // Central sizes locate data; descriptors may have either 12 or 16 bytes.
-        std::vector<uint8_t> raw;
-        if(method==0) {
-            if(csize!=usize)return fail("zip stored size mismatch: "+name);
-            raw.assign(zip.begin()+data,zip.begin()+data+csize);
-        } else if(method==8) {
-            raw.resize(usize?usize:1);
-            unsigned long dlen=raw.size(),slen=csize;
-            int rc=j2me_image::inflate_raw(raw.data(),&dlen,zip.data()+data,&slen);
-            if(rc || dlen!=usize || slen!=csize)return fail("zip inflate mismatch: "+name);
-            raw.resize(usize);
-        } else return fail("zip method unsupported: "+std::to_string(method));
-        if(crc32(raw.data(),raw.size())!=crc)return fail("zip CRC mismatch: "+name);
-        if(!name.empty() && name.back()!='/')extracted[name]=std::move(raw);
-        pos+=46+nlen+elen+clen;
-    }
-    if(pos!=eocd)return fail("zip directory size mismatch");
-    out=std::move(extracted);return true;
-}
+#include "jar_archive.inc"
+#include "compat_asset_pack.inc"
 static std::string trim_copy(std::string s) {
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.pop_back();
     size_t i = 0; while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
     return s.substr(i);
 }
-static void add_prop_line(const std::string& row, bool overwrite) {
-    auto c = row.find(':');
-    if (c == std::string::npos) return;
-    std::string key = trim_copy(row.substr(0, c));
-    if (key.empty()) return;
-    if (!overwrite && VMS_CL(g_props).find(key) != VMS_CL(g_props).end()) return;
-    VMS_CL(g_props)[key] = trim_copy(row.substr(c + 1));
-}
-static void load_text_props(std::string text, bool overwrite) {
-    if (text.size() >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF)
-        text = text.substr(3);
-    std::string line, folded;
-    auto flush = [&]() { if (!folded.empty()) add_prop_line(folded, overwrite); folded.clear(); };
-    for (size_t i = 0; i <= text.size(); ++i) {
-        char ch = i < text.size() ? text[i] : '\n';
-        if (ch == '\r') continue;
-        if (ch != '\n') { line.push_back(ch); continue; }
-        if (!line.empty() && (line[0] == ' ' || line[0] == '\t')) folded += trim_copy(line);
-        else { flush(); folded = line; }
-        line.clear();
-    }
-    flush();
+static void load_text_props(const std::string& text,bool manifest) {
+    auto& props=VMS_CL(g_props);
+    manifest_attributes::read(text,manifest,[&](const std::string& name,const std::string& value){
+        const std::string key=trim_copy(name);
+        if(key.empty())return;
+        props[key]=manifest?value:trim_copy(value);
+    });
 }
 static void load_props() {
     auto it = VMS_CL(g_jar_files).find("META-INF/MANIFEST.MF");
@@ -3368,22 +5331,24 @@ static void load_props() {
     load_text_props(text, true);
 }
 static bool has_midlet_prop() {
-    for (auto& kv : VMS_CL(g_props)) {
-        std::string key = kv.first;
-        for (char& c : key) if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-        if (key == "midlet-1") return true;
+    for (const auto& kv : VMS_CL(g_props)) {
+        std::string key=kv.first;
+        for (char& c : key) if (c >= 'A' && c <= 'Z') c=char(c-'A'+'a');
+        if (key=="midlet-1") return true;
     }
     return false;
 }
 static void load_sidecar_jad(const std::string& jar_path) {
-    if (has_midlet_prop()) return;
     auto dot = jar_path.rfind('.');
     if (dot == std::string::npos) return;
     std::string jad = jar_path.substr(0, dot) + ".jad";
     std::vector<uint8_t> bytes;
-    if (!read_whole(jad, bytes) && !read_whole(jar_path.substr(0, dot) + ".JAD", bytes)) return;
+    if (!read_whole(jad, bytes)) {
+        jad=jar_path.substr(0,dot)+".JAD";
+        if (!read_whole(jad,bytes)) return;
+    }
     load_text_props(std::string(bytes.begin(), bytes.end()), false);
-    if (has_midlet_prop()) log_line("JAD " + jad);
+    log_line("JAD " + jad);
 }
 static std::string class_super_name(const std::vector<uint8_t>& data) {
     if (data.size() < 10 || ru32(&data[0]) != 0xCAFEBABE) return "";
@@ -3518,7 +5483,8 @@ static std::string manifest_midlet() {
     }
     return "";
 }
-static void launch_class(const std::string& main, const std::string& suite = "", bool import_legacy = false) {
+static void launch_class(const std::string& main, const std::string& suite = "", bool import_legacy = false, LaunchOptions options = {}) {
+    if(startup_state_blocked()){log_line("STARTUP launch_refused reason=initialization_or_exit_pending");return;}
     if(!host_render_lifecycle::barrier()||!host_render_lifecycle::epoch_changed(uint64_t(resver::g_epoch)+1)){
         log_line("RENDEROWNER launch deferred: not quiescent");return;
     }
@@ -3527,11 +5493,18 @@ static void launch_class(const std::string& main, const std::string& suite = "",
     startup_trace("launch/stop-before");
     stop_thread();
     startup_trace("launch/stop-after");
+    // Process lifetime allocator: stop/restore never resets it or reuses tokens.
+    static uint64_t launch_generation=0;
+    if(launch_generation==UINT64_MAX)die("startup launch identity exhausted");
+    VMS_EXEC(g_exec_ctx).startup.state=startup_compat::startup_initial(options.startup,++launch_generation);
+    VMS_EXEC(g_main_thread).startup_launch=launch_generation;
     native_image::totals::reset();
     m3g_gpu_bridge::stats={};
     VMS_EXEC(g_last_console_line).clear(); VMS_EXEC(g_self_exit)=false;   // 0.2.112 F2: per-launch
     p1_new_launch(identity,main);
     VMS_PLAT(g_rms_suite) = identity; VMS_PLAT(g_rms_import_legacy) = import_legacy;
+    if (!suite.empty() && options.startup == startup_compat::StartupPolicy::ExplicitCompat && !r4::state.active)
+        load_compat_asset_pack(identity);
     // This released package selects absent sound1.mp3 by default but supplies
     // only sound1.mid. Supply the missing JAD property, never change its bytes.
     if(identity=="0e5e8024cbe7405614aff5d1366f6b9fc6bb1824023ecedbf03dc973c26521fe" &&
@@ -3552,12 +5525,20 @@ static void launch_class(const std::string& main, const std::string& suite = "",
     native_prep_runtime::epoch_changed(resver::g_epoch);
     p7::pool().epoch_clear(resver::g_epoch); p7::counters_reset(); p8_caught_reset(); // P7.2 / P8.2
     VMS_HEAP(g_heap).assign(1, Obj{}); VMS_HEAP(g_free).clear();
+    VMS_HEAP(g_gc_free_slots_vacant) = true;
     VMS_DIAG(g_exception_traces).clear();
     VMS_HEAP(g_array_payload_live) = VMS_HEAP(g_array_payload_peak) = VMS_HEAP(g_array_alloc_since_gc) = 0;
     VMS_HEAP(g_gc_array_refs_scanned) = VMS_HEAP(g_gc_cycles) = 0; VMS_HEAP(g_alloc_since) = 0;
     VMS_RS(g_gfx_color).clear(); VMS_RS(g_gfx_target).clear(); VMS_RS(g_gfx_tx).clear(); VMS_RS(g_gfx_ty).clear(); VMS_RS(g_clip).clear();
     VMS_RS(g_current) = 0; VMS_RS(g_display) = 0; VMS_EXEC(g_midlet) = 0; VMS_RS(g_paint_serial) = 0;
     if ((int)VMS_RS(g_fb).size() != VMS_RS(g_screen_w) * VMS_RS(g_screen_h) * 3) VMS_RS(g_fb).assign((size_t)VMS_RS(g_screen_w) * VMS_RS(g_screen_h) * 3, 0x20);
+    if (options.startup == startup_compat::StartupPolicy::ExplicitCompat &&
+        options.fixed_date && !r4::state.active) {
+        // Reuse the continuous VM clock before any game class or constructor runs.
+        VMS_EXEC(g_game_clock).start(paint_clock_us(), compat_start_date::epoch_ms);
+        VMS_EXEC(g_game_clock_inherited) = true;
+        log_line("STARTUP clock_origin=compat_date epoch_ms=" + std::to_string(compat_start_date::epoch_ms));
+    }
     startup_trace("launch/class-before");
     int cid = ensure_class(main);
     startup_trace("launch/class-after");
@@ -3565,18 +5546,25 @@ static void launch_class(const std::string& main, const std::string& suite = "",
     Method* start = find_method(cid, "startApp", "()V", true);
     if (!init || !start) die("MIDlet needs <init> and startApp");
     int self = alloc_obj(cid); VMS_EXEC(g_midlet) = self;
+    if(options.startup==startup_compat::StartupPolicy::ExplicitCompat)startup_runtime().midlet=self;
     startup_trace("launch/init-before");
     { RootScope roots(ReentrySite::LaunchInit,{&self}); run(init, {Value::of_ref(self)}); } // S5: scope ends before startApp/host turns
     startup_trace("launch/init-after");
     VMS_EXEC(g_midlet_state)=MidletState::Paused;
     startup_trace("launch/resume-before");
+    g_ordinary_start_guard.watch_input_wait=options.watch_input_wait;
+    g_ordinary_start_guard.armed=options.startup==startup_compat::StartupPolicy::PreserveDefault &&
+        !r4::state.active && !VMS_DIAG(g_p1_profile).active;
     lifecycle_resume();
+    g_ordinary_start_guard={};
     startup_trace("launch/resume-after");
     host_events();
     if (VMS_EXEC(g_thread_live)) thread_pump();
     else if (VMS_RS(g_current)) repaint_current();
     p1_flush("launch");
-    log_line("LAUNCH ok canvas=" + (VMS_RS(g_current) > 0 ? VMS_CL(g_classes)[VMS_HEAP(g_heap)[VMS_RS(g_current)].cls].name : std::string("-")) +
+    const char* launch_status=options.startup==startup_compat::StartupPolicy::ExplicitCompat ?
+        (VMS_EXEC(g_midlet_state)==MidletState::Destroyed?"LAUNCH explicit_compat terminated canvas=":"LAUNCH explicit_compat enqueued canvas=") : "LAUNCH ok canvas=";
+    log_line(std::string(launch_status) + (VMS_RS(g_current) > 0 ? VMS_CL(g_classes)[VMS_HEAP(g_heap)[VMS_RS(g_current)].cls].name : std::string("-")) +
              " thread=" + std::string(VMS_EXEC(g_thread_live) ? "1" : "0") +
              " slots=" + std::to_string(VMS_HEAP(g_heap).size()) + " freelist=" + std::to_string(VMS_HEAP(g_free).size()));
 }
@@ -3590,11 +5578,13 @@ static int adapt_key(int code) {
     return code;
 }
 static void dispatch_key(int code, bool release) {
+    if(!startup_runtime().delivering_input)p123_note_key_request(code,release);
+    if(startup_queue_input(code,release))return;
     {char line[144];std::snprintf(line,sizeof(line),"code=%d release=%d canvas=%d paused=%d lifecycle=%d",code,int(release),VMS_RS(g_current),int(VMS_PLAT(g_host_paused)),int(VMS_EXEC(g_midlet_state)));const auto now=paint_clock_us();g_device_diag.flight.note(now,"input",line);g_device_diag.owner.input_us=now;g_device_diag.owner.key=code;g_device_diag.owner.release=release;g_device_diag.live.publish(g_device_diag.owner);}
     // Command presses never reached keyPressed. Match their raw host release
     // even if commandAction switched screen, changed key mapping, or paused.
     if(release && VMS_PLAT(g_command_keys).erase(code))return;
-    if (!code || VMS_RS(g_current) <= 0 || VMS_PLAT(g_host_paused) || VMS_EXEC(g_notify_destroyed) || VMS_EXEC(g_midlet_state) == MidletState::Paused || VMS_EXEC(g_midlet_state) == MidletState::Destroyed) return;
+    if (!code || VMS_RS(g_current) <= 0 || VMS_PLAT(g_host_paused) || VMS_EXEC(g_notify_destroyed) || (VMS_EXEC(g_midlet_state) == MidletState::Paused && !startup_ui_allowed(VMS_RS(g_current))) || VMS_EXEC(g_midlet_state) == MidletState::Destroyed) return;
     if (VMS_EXEC(g_farm_startup).waiting()) {
         if (VMS_EXEC(g_farm_startup).enqueue(code,release)) {
             log_line(std::string("COMPAT reviewed startup queued ") + (release ? "release" : "press") + " code=" + std::to_string(code));
@@ -3606,9 +5596,14 @@ static void dispatch_key(int code, bool release) {
     // discarded its old release. Ignored paused/startup input keeps old capture.
     if(!release)VMS_PLAT(g_command_keys).erase(code);
     int send = adapt_key(code);
+    if(startup_live()){
+        const int target=VMS_RS(g_current);
+        if(VMS_RS(g_shown)!=target||!startup_ui_allowed(target)||
+           !startup_entry_allowed(find_method(VMS_HEAP(g_heap)[target].cls,release?"keyReleased":"keyPressed","(I)V",true),target)){p123_startup_drop(5,code,release);return;}
+    }
     p1_event("key code=%d effective=%d release=%d canvas=%d",code,send,int(release),VMS_RS(g_current));
     const int target=VMS_RS(g_current);
-    if(!release && VMS_EXEC(g_midlet_state)==MidletState::Active && VMS_RS(g_shown)==target &&
+    if(!release && (VMS_EXEC(g_midlet_state)==MidletState::Active || startup_ui_allowed(target)) && VMS_RS(g_shown)==target &&
        type_compatible(target,"javax/microedition/lcdui/Canvas") &&
        !type_compatible(target,"com/nokia/mid/ui/FullCanvas") &&
        !type_compatible(target,"javax/microedition/lcdui/game/GameCanvas") &&
@@ -3623,8 +5618,9 @@ static void dispatch_key(int code, bool release) {
             // Use the existing Displayable binding/menu contract. FIRE and
             // numeric/directional keys belong to Canvas unless its menu is open.
             Method* command=find_method(cls,"dispatchCommand","(I)Z",false);
+            if(startup_live()&&!startup_entry_allowed(command,target))return;
             VMS_PLAT(g_command_keys).insert(code);
-            if(run_event_callback(command,{Value::of_ref(target),Value::of_i(send)}).i) {
+            if(run_event_callback(command,{Value::of_ref(target),Value::of_i(send)},CallbackKind::CommandAction).i) {
                 log_line("KEY midp command code="+std::to_string(send));
                 VMS_RS(g_repaint)=true;
                 if(!VMS_EXEC(g_notify_destroyed) && !VMS_EXEC(g_thread_live))repaint_current();
@@ -3655,7 +5651,7 @@ static void dispatch_key(int code, bool release) {
     // Do not drop the clock on a key. A tiled map repeats the same text and
     // image count, so the static test fired while walking and pulled 60 down to 30.
     CityKeySpan city_key(code,send,release,VMS_RS(g_current),m,VMS_EXEC(g_fast_ops)+VMS_EXEC(g_slow_ops));
-    run_event_callback(m, {Value::of_ref(VMS_RS(g_current)), Value::of_i(send)});
+    run_event_callback(m, {Value::of_ref(VMS_RS(g_current)), Value::of_i(send)}, CallbackKind::Key);
     city_key.end();
     if (!release && VMS_RS(g_current) && !type_compatible(VMS_RS(g_current),"javax/microedition/lcdui/Canvas"))VMS_RS(g_repaint)=true;
     if (!release && !VMS_EXEC(g_thread_live)) repaint_current();
@@ -3751,7 +5747,7 @@ static void maybe_emit_runtime_stats(){
         VMS_EXEC(g_fast_ops)=VMS_EXEC(g_fast_blocks)=VMS_EXEC(g_slow_ops)=VMS_EXEC(g_fast_float241_ops)=0;
         VMS_RS(g_decoded_images).reset_counters();VMS_RS(g_png_fast)=VMS_RS(g_png_fallback)=VMS_RS(g_image_decode_us)=VMS_RS(g_image_copy_us)=0;
         VMS_NATIVE(g_library_indexes).reset_stats();VMS_NATIVE(g_library_leaf_calls)=0;
-        VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;
+        VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;p123_poll_reject_reset();pure_cfg_stats_reset();
         VMS_EXEC(g_speed_budget_window_frames)=VMS_EXEC(g_speed_group_timeouts)=0;
         VMS_EXEC(g_speed_slept_us)=VMS_EXEC(g_speed_cut_us)=VMS_EXEC(g_speed_add_us)=0; VMS_EXEC(g_pace_aligns)=0;
         g_frame_sleep_stats={};
@@ -3850,8 +5846,10 @@ static void maybe_emit_runtime_stats(){
              " game_clock_scale=" + std::to_string(VMS_EXEC(g_game_clock).scale) +
              " speed_wait_ms=" + std::to_string(VMS_EXEC(g_speed_slept_us) / 1000) +
              " speed_cut_ms=" + std::to_string(VMS_EXEC(g_speed_cut_us) / 1000) +
-             " speed_add_ms=" + std::to_string(VMS_EXEC(g_speed_add_us) / 1000));
-    log_line("POLLSTAT calls="+std::to_string(VMS_EXEC(g_poll_calls))+" gate_reads="+std::to_string(VMS_EXEC(g_poll_gate_reads))+" waits="+std::to_string(VMS_EXEC(g_poll_waits))+" wait_ms="+std::to_string(VMS_EXEC(g_poll_wait_us)/1000));
+             " speed_add_ms=" + std::to_string(VMS_EXEC(g_speed_add_us) / 1000) +
+             " sync_repaint_yield_resumes=" + std::to_string(VMS_EXEC(g_exec_ctx).sync_repaint_yield_resumes));
+    pure_cfg_report();
+    log_line("POLLSTAT calls="+std::to_string(VMS_EXEC(g_poll_calls))+" gate_reads="+std::to_string(VMS_EXEC(g_poll_gate_reads))+" waits="+std::to_string(VMS_EXEC(g_poll_waits))+" wait_ms="+std::to_string(VMS_EXEC(g_poll_wait_us)/1000)+p123_poll_reject_fields());
     log_line("SLEEPSTAT short_1_7="+std::to_string(g_frame_sleep_stats.short_calls)+
         " long_over_120="+std::to_string(g_frame_sleep_stats.long_calls)+
         " paced_8_120="+std::to_string(g_frame_sleep_stats.owned)+
@@ -3870,7 +5868,7 @@ static void maybe_emit_runtime_stats(){
     }
     log_line("PREPSTAT ready_owners="+std::to_string(prep_ready)+" lead_max_ms="+std::to_string(prep_lead_us/1000.0)+" scope=owned_sleep_wake_to_draw_before_cap");
     log_line("LOGCOST schema=1 main_log_us="+std::to_string(j2melog::main_us_snapshot())+" drops="+std::to_string(j2melog::g_drops)+" shed="+std::to_string(j2melog::g_shed)+" bytes="+std::to_string(j2melog::g_bytes)+" sync="+std::string(j2melog::g_sync?"1":"0"));
-    VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;
+    VMS_EXEC(g_poll_calls)=VMS_EXEC(g_poll_gate_reads)=VMS_EXEC(g_poll_waits)=VMS_EXEC(g_poll_wait_us)=0;p123_poll_reject_reset();pure_cfg_stats_reset();
     VMS_EXEC(g_speed_budget_window_frames)=VMS_EXEC(g_speed_group_timeouts)=0;
     VMS_EXEC(g_speed_slept_us)=0; VMS_EXEC(g_speed_cut_us)=0; VMS_EXEC(g_speed_add_us)=0; VMS_EXEC(g_pace_aligns)=0;
 }

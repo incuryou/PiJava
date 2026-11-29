@@ -5,10 +5,18 @@ public class LayerManager {
     int count;
     int viewX, viewY, viewW, viewH;
     public LayerManager() {
-        layers = new Layer[16]; count = 0; viewW = 240; viewH = 320;
+        layers = new Layer[16]; count = 0; viewW = Integer.MAX_VALUE; viewH = Integer.MAX_VALUE;
     }
-    public void append(Layer layer) { insert(layer, count); }
-    public void insert(Layer layer, int index) {
+    public void append(Layer layer) { place(layer,count,true); }
+    public void insert(Layer layer, int index) { place(layer,index,false); }
+    private void place(Layer layer, int index, boolean atEnd) {
+        if (layer == null) throw new NullPointerException();
+        if (index < 0 || index > count) throw new IndexOutOfBoundsException();
+        int copies = 0;
+        for (int i = 0; i < count; i++) if (layers[i] == layer) copies++;
+        if (!atEnd && index > count - copies) throw new IndexOutOfBoundsException();
+        if (copies != 0) detach(layer);
+        if (atEnd) index = count;
         if (count + 1 > layers.length) {
             Layer[] next = new Layer[layers.length * 2];
             System.arraycopy(layers, 0, next, 0, count);
@@ -20,32 +28,44 @@ public class LayerManager {
         count = count + 1;
     }
     public void remove(Layer layer) {
-        int i = 0;
-        while (i < count) {
-            if (layers[i] == layer) { removeIndex(i); return; }
-            i = i + 1;
+        if (layer == null) throw new NullPointerException();
+        detach(layer);
+    }
+    private void detach(Layer layer) {
+        // Older snapshots can contain the same layer more than once.
+        int write = 0;
+        for (int i = 0; i < count; i++) if (layers[i] != layer) {
+            if (write != i) layers[write] = layers[i];
+            write++;
         }
+        for (int i = write; i < count; i++) layers[i] = null;
+        count = write;
     }
-    private void removeIndex(int index) {
-        int i = index;
-        while (i + 1 < count) { layers[i] = layers[i + 1]; i = i + 1; }
-        count = count - 1; layers[count] = null;
+    public Layer getLayerAt(int index) {
+        if (index < 0 || index >= count) throw new IndexOutOfBoundsException();
+        return layers[index];
     }
-    public Layer getLayerAt(int index) { return layers[index]; }
     public int getSize() { return count; }
-    public void setViewWindow(int x, int y, int width, int height) { viewX = x; viewY = y; viewW = width; viewH = height; }
+    public void setViewWindow(int x, int y, int width, int height) {
+        if (width < 0 || height < 0) throw new IllegalArgumentException();
+        viewX = x; viewY = y; viewW = width; viewH = height;
+    }
     public void paint(Graphics g, int x, int y) {
         int cx = g.getClipX(), cy = g.getClipY(), cw = g.getClipWidth(), ch = g.getClipHeight();
-        g.setClip(x, y, viewW, viewH);
-        int i = count - 1;
-        while (i >= 0) {
-            Layer layer = layers[i];
-            int ox = layer.getX(), oy = layer.getY();
-            layer.setPosition(ox - viewX + x, oy - viewY + y);
-            layer.paint(g);
-            layer.setPosition(ox, oy);
-            i = i - 1;
+        int tx = g.getTranslateX(), ty = g.getTranslateY();
+        g.clipRect(x, y, viewW, viewH);
+        g.translate(x - viewX, y - viewY);
+        try {
+            if (g.getClipWidth() == 0 || g.getClipHeight() == 0) return;
+            long right = (long)viewX + viewW, bottom = (long)viewY + viewH;
+            for (int i = count - 1; i >= 0; i--) {
+                Layer layer = layers[i];
+                if (layer.visible && layer.x < right && layer.y < bottom &&
+                    (long)layer.x + layer.w > viewX && (long)layer.y + layer.h > viewY) layer.paint(g);
+            }
+        } finally {
+            g.translate(tx - g.getTranslateX(), ty - g.getTranslateY());
+            g.setClip(cx, cy, cw, ch);
         }
-        g.setClip(cx, cy, cw, ch);
     }
 }

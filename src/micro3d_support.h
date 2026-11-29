@@ -1,4 +1,5 @@
 #pragma once
+#include "target_pixels.h"
 // Private Micro3D/MIDP pixel transfer. All owning state is in Java Graphics,
 // Images and arrays. No allocation, callback, suspension or retained pointer.
 struct Micro3DTargetView {
@@ -30,16 +31,23 @@ static int micro3d_target_dimension(int graphics,bool height) {
     Micro3DTargetView target;if(!micro3d_target_view(graphics,target))return 0;
     return height?target.height:target.width;
 }
-static bool micro3d_read_target(int graphics,int array) {
-    Micro3DTargetView target;if(!micro3d_target_view(graphics,target))return false;
+static bool micro3d_read_target(int graphics,int array,int x=0,int y=0,int width=INT32_MAX,int height=INT32_MAX) {
+    Micro3DTargetView target;if(width<0||height<0||!micro3d_target_view(graphics,target))return false;
     const size_t count=size_t(target.width)*target.height;
     auto* dest=m3g_array(array,"[I",count);if(!dest)return false;
+    const auto rect=raster_primitives::intersect({0,0,target.width,target.height},
+        {x,y,int64_t(x)+width,int64_t(y)+height});
+    if(rect.left>=rect.right||rect.top>=rect.bottom)return true;
     auto* bytes=dest->int_bytes_for_write();if(!bytes)return false;
-    const bool alpha=target.alpha&&!target.alpha->empty();
-    for(size_t i=0;i<count;++i){
-        uint32_t pixel=(uint32_t(alpha?(*target.alpha)[i]:255)<<24)|
-            (uint32_t((*target.pixels)[i*3])<<16)|(uint32_t((*target.pixels)[i*3+1])<<8)|(*target.pixels)[i*3+2];
-        std::memcpy(bytes+i*4,&pixel,4);
+    const auto* alpha=target.alpha&&!target.alpha->empty()?target.alpha->data():nullptr;
+    const auto pack=[&](size_t index,size_t length){
+        target_pixels::pack_argb(target.pixels->data()+3*index,alpha?alpha+index:nullptr,bytes+4*index,length);
+    };
+    if(rect.left==0 && rect.right==target.width) {
+        pack(size_t(rect.top)*target.width,size_t(rect.bottom-rect.top)*target.width);
+    } else {
+        for(int64_t row=rect.top;row<rect.bottom;++row)
+            pack(size_t(row)*target.width+size_t(rect.left),size_t(rect.right-rect.left));
     }
     return true;
 }
@@ -54,10 +62,9 @@ static bool micro3d_write_target(int graphics,int array,int x,int y,int width,in
     int w=0,h=0;auto* pixels=pixels_of(target.target,w,h);
     auto* alpha=target.target&&target.alpha&&!target.alpha->empty()?&VMS_HEAP(g_heap)[target.target].alpha:nullptr;
     const uint8_t* bytes=src->raw_payload();
-    for(int64_t yy=clip.top;yy<clip.bottom;++yy)for(int64_t xx=clip.left;xx<clip.right;++xx){
-        const size_t i=size_t(yy)*target.width+size_t(xx);uint32_t pixel;std::memcpy(&pixel,bytes+i*4,4);
-        (*pixels)[i*3]=uint8_t(pixel>>16);(*pixels)[i*3+1]=uint8_t(pixel>>8);(*pixels)[i*3+2]=uint8_t(pixel);
-        if(alpha)(*alpha)[i]=uint8_t(pixel>>24);
+    for(int64_t yy=clip.top;yy<clip.bottom;++yy){
+        const size_t i=size_t(yy)*target.width+size_t(clip.left);
+        target_pixels::unpack_argb(bytes+i*4,pixels->data()+i*3,alpha?alpha->data()+i:nullptr,size_t(clip.right-clip.left));
     }
     if(!target.target)VMS_RS(g_fb_dirty)=true;
     return true;

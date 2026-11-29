@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "source": "java/javax/microedition/lcdui/game/Sprite.java",
+  "source_sha256": "57ea4889e259a0836148672f4625080b4553f1aca2e4146a2b286838fd01f2bc",
+  "class": "javax/microedition/lcdui/game/Sprite.class",
+  "class_sha256": "5617d92c54b63d1a6145379e41d142ecf480b944b6b33817e680f49db5fe8ea0",
+  "compiler_contract": "javac source8 target8 UTF-8 implicit:none, no other API source",
+  "scope": "MIDP Sprite collision, transform/reference positioning; all field descriptors/order/flags preserved"
+}

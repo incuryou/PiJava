@@ -1,5 +1,6 @@
 #pragma once
 
+#include "host_menu_settings.h"
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -31,7 +32,12 @@ inline const char* log_name(int value) {
 }
 
 inline bool load(const std::string& path, std::map<std::string, int>& out) {
-    std::ifstream input(path.c_str(), std::ios::binary);
+    using namespace host_menu::settings_detail;
+    if (path.empty() || path.find('\0') != std::string::npos) return false;
+    const auto status = file_status(path);
+    if (status == FileStatus::error) return false;
+    const std::string source = status == FileStatus::missing ? path + ".previous" : path;
+    std::ifstream input(source.c_str(), std::ios::binary);
     if (!input) return false;
     std::string line;
     if (!std::getline(input, line)) return false;
@@ -55,28 +61,13 @@ inline bool load(const std::string& path, std::map<std::string, int>& out) {
 }
 
 inline bool save(const std::string& path, const std::map<std::string, int>& speeds) {
-    const std::string temporary = path + ".tmp";
-    std::ofstream output(temporary.c_str(), std::ios::binary | std::ios::trunc);
-    if (!output) return false;
-    output << "J2ME_SPEED 1\n";
+    std::string record = "J2ME_SPEED 1\n";
     for (const auto& item : speeds) {
         if (item.first.empty() || item.first.find('\t') != std::string::npos ||
             item.first.find('\n') != std::string::npos) return false;
-        output << item.first << '\t' << normalize(item.second) << '\n';
+        record += item.first + '\t' + std::to_string(normalize(item.second)) + '\n';
     }
-    output.close();
-    if (output.fail()) {
-        std::remove(temporary.c_str());
-        return false;
-    }
-    if (std::rename(temporary.c_str(), path.c_str()) != 0) {
-        std::remove(path.c_str());
-        if (std::rename(temporary.c_str(), path.c_str()) != 0) {
-            std::remove(temporary.c_str());
-            return false;
-        }
-    }
-    return true;
+    return host_menu::save_record(path, record);
 }
 
 } // namespace host_speed

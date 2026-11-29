@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include "menu_acquire_log.h"
 #ifdef __SWITCH__
 #include <switch.h>
 #else
@@ -25,6 +26,7 @@ struct Completion {
 struct Snapshot {
     uint64_t accepted=0,submitted=0,fence_completed=0,cancelled=0,failed=0;
     bool processing=false,pending=false,credit_reserved=false,accepting=false;
+    menu_acquire_log::Window acquire;
 };
 
 // Backend contract (all four methods run on the same owner thread):
@@ -49,8 +51,9 @@ private:
     bool closing_=false,paused_=false,failed_=false,processing_=false,credit_=false;
     uint64_t minimum_epoch_=0,last_sequence_=0,barrier_requested_=0,barrier_done_=0;
     Snapshot totals_;
-    Completion latest_,first_error_,last_submitted_;
-    bool has_latest_=false,has_error_=false,error_recorded_=false;
+    Completion latest_,first_error_,last_submitted_,slow_acquire_;
+    menu_acquire_log::Window acquire_window_;
+    bool has_latest_=false,has_error_=false,error_recorded_=false,has_slow_acquire_=false;
 #ifdef __SWITCH__
     Thread thread_{};
     static void entry(void* self){static_cast<Queue*>(self)->run();}
@@ -105,7 +108,10 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     processing_=false;
-                    if(ok){completion.status=Status::Submitted;++totals_.submitted;last_submitted_=completion;publish_locked(std::move(completion));}
+                    if(ok){completion.status=Status::Submitted;++totals_.submitted;last_submitted_=completion;
+                        acquire_window_.note(completion.acquire_wait_us,completion.gpu_wait_us,completion.upload_us,completion.total_us);
+                        if(menu_acquire_log::is_slow(completion.acquire_wait_us,completion.total_us)){slow_acquire_=completion;has_slow_acquire_=true;}
+                        publish_locked(std::move(completion));}
                     else {
                         completion.status=Status::ProcessFailed;
                         cancel_pending_locked();error_locked(std::move(completion));
@@ -179,6 +185,27 @@ public:
         credit_=true;return true;
     }
     void release_credit(){std::lock_guard<std::mutex> lock(mutex_);credit_=false;wake_.notify_all();}
+    // UI-only replacement: never touch the frame already executing on owner,
+    // a reserved game credit, or an unrelated pending command. The producer
+    // supplies a predicate accepting BOTH old and new immutable menu payloads.
+    template<class IsMenu> bool submit_latest_menu(Frame&& frame,IsMenu is_menu) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!accepting_locked()||credit_||!is_menu(frame)||frame.epoch<minimum_epoch_||frame.sequence<=last_sequence_)return false;
+        if(pending_&&(!is_menu(*pending_)||pending_->epoch!=frame.epoch))return false;
+        if(pending_)cancel_pending_locked();
+        pending_=std::make_unique<Frame>(std::move(frame));
+        last_sequence_=pending_->sequence;++totals_.accepted;wake_.notify_all();return true;
+    }
+    // Menu presents: keep the already-queued frame. The owner will take it;
+    // the producer retries on the next 16 ms slot. Same guards as
+    // submit_latest_menu, but never cancel_pending_locked.
+    template<class IsMenu> bool submit_menu_when_idle(Frame&& frame,IsMenu is_menu) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!accepting_locked()||credit_||!is_menu(frame)||frame.epoch<minimum_epoch_||frame.sequence<=last_sequence_)return false;
+        if(pending_)return false;
+        pending_=std::make_unique<Frame>(std::move(frame));
+        last_sequence_=pending_->sequence;++totals_.accepted;wake_.notify_all();return true;
+    }
     bool submit(Frame&& frame) {
         std::lock_guard<std::mutex> lock(mutex_);
         if(!credit_)return false;
@@ -232,10 +259,14 @@ public:
     // submitted draws are never dropped and cumulative counters remain exact.
     // Fatal error has a separate sticky mailbox, so no polling cadence loses it.
     bool poll_completion(Completion& completion){std::lock_guard<std::mutex> lock(mutex_);if(!has_latest_)return false;completion=latest_;has_latest_=false;return true;}
+    bool peek_completion(Completion& completion)const{std::lock_guard<std::mutex> lock(mutex_);if(!has_latest_)return false;completion=latest_;return true;}
+    bool poll_slow_acquire(Completion& completion){std::lock_guard<std::mutex> lock(mutex_);if(!has_slow_acquire_)return false;completion=slow_acquire_;has_slow_acquire_=false;return true;}
+    menu_acquire_log::Window take_acquire_window(){std::lock_guard<std::mutex> lock(mutex_);auto w=acquire_window_;acquire_window_={};return w;}
+    menu_acquire_log::Window peek_acquire_window()const{std::lock_guard<std::mutex> lock(mutex_);return acquire_window_;}
     bool poll_error(Completion& completion){std::lock_guard<std::mutex> lock(mutex_);if(!has_error_)return false;completion=first_error_;has_error_=false;return true;}
     Snapshot stats()const {
         std::lock_guard<std::mutex> lock(mutex_);Snapshot result=totals_;
-        result.processing=processing_;result.pending=bool(pending_);result.credit_reserved=credit_;result.accepting=accepting_locked();return result;
+        result.processing=processing_;result.pending=bool(pending_);result.credit_reserved=credit_;result.accepting=accepting_locked();result.acquire=acquire_window_;return result;
     }
 };
 }

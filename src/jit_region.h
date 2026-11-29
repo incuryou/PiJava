@@ -5,7 +5,7 @@
 // Graphics intrinsics with no Java allocation/callback/throw may execute inside
 // a region. A region starts at a verified bytecode/stack boundary and runs native code with
 // EXACTLY the semantics of execute_fast_batch (interpreter_fast.inc): bounded by the caller's op budget, no Java
-// calls, no allocation, no monitors, no GC. Opt-in iastore uses a checked helper and the existing array write
+// calls, no allocation, no monitors, no GC. Opt-in integer-family array stores use checked helpers and the existing array write
 // barrier; other heap/statics writes stay interpreted. An unsupported or failing op (null, bounds) exits BEFORE executing it, at that
 // op's pc, with locals/stack materialised, so the interpreter re-executes it and owns every exception.
 // Values are (i, ref) int32 pairs, identical to Value{i,ref,l=0,is_long=0}. Heap reads go through C++ helpers.
@@ -18,13 +18,18 @@ using jit236::Bytes; using jit236::Constant;
 using Helper = uint64_t (*)(int32_t a, int32_t b, int32_t c);
 struct Helpers { Helper getfield = nullptr, aload = nullptr, alen = nullptr;
     Helper icget = nullptr, icchk = nullptr, cast = nullptr, inst = nullptr, icgfx = nullptr;
-    Helper iastore = nullptr, getstatic = nullptr; };
+    Helper iastore = nullptr, getstatic = nullptr;
+    Helper bastore = nullptr, castore = nullptr, sastore = nullptr;
+    Helper icreadleaf = nullptr, icreadleaf_args = nullptr, icvector_read = nullptr; };
 // T3 monomorphic IC. A call site whose receiver class was seen once (the interpreter's own QuickSite cache) is
 // compiled as a class guard plus the inlined body of a trivial callee. Guard miss / null -> exit at the invoke pc
 // (not executed), so the interpreter dispatches or throws. cost = 1 (invoke) + callee bytecodes (incl. return),
 // exactly the ops the interpreter would count, and the whole sequence must fit the remaining budget.
-enum IcKind : uint8_t { IC_NONE = 0, IC_GET = 1, IC_CONST = 2, IC_VOID = 3, IC_SELF = 4, IC_GFX = 6 };
-struct IcSite { uint8_t kind = IC_NONE, argc = 0, cost = 0; int32_t cls = -1, slot = 0, value = 0; };
+enum IcKind : uint8_t { IC_NONE = 0, IC_GET = 1, IC_CONST = 2, IC_VOID = 3, IC_SELF = 4, IC_READLEAF = 5, IC_GFX = 6, IC_READLEAF_ARGS = 7, IC_VECTOR_READ = 8, IC_STATIC_ABS = 9 };
+inline bool graphics_query(unsigned id) { return id>=10&&id<=16; }
+using OpCost = uint8_t;
+constexpr OpCost AbsNonnegativeCost=5,AbsNegativeCost=7;
+struct IcSite { uint8_t kind = IC_NONE, argc = 0; OpCost cost = 0; int32_t cls = -1, slot = 0, value = 0; };
 constexpr uint64_t Bail = 0xFFFFFFFF00000000ull;
 inline uint64_t pack(int32_t i, int32_t ref) { return (uint64_t(uint32_t(ref)) << 32) | uint32_t(i); }
 struct StaticSite { int32_t cls = -1, slot = -1; };
@@ -35,21 +40,22 @@ struct Spec {
     unsigned entry_depth = 0;                           // T3: operand stack depth at entry (values copied in by the glue)
     const std::vector<IcSite>* ic = nullptr;            // T3: per pc, virtual/special/interface IC (kind 0 = exit)
     const std::vector<int>* cast_site = nullptr;        // T3: per pc, checkcast/instanceof cache index (-1 = exit)
-    bool int_array_stores = false;                     // requires Helpers::iastore; no reference-array writes
+    bool int_array_stores = false;                     // int/byte/bool/char/short stores; checked helpers, no reference writes
     const std::vector<StaticSite>* static_site = nullptr; // resolved class/slot indices only; helper rechecks initialization/value
 };
 enum Kind : uint8_t { K_NONE = 0, K_OP = 1, K_EXIT = 2 };
-struct Ins { int pc = 0, next = 0, op = 0, index = 0, target = -1, depth = 0; int32_t value = 0, aux = 0; unsigned cost = 1, argc = 0; Kind kind = K_NONE;
+struct Ins { int pc = 0, next = 0, op = 0, index = 0, target = -1, depth = 0; int32_t value = 0, aux = 0; OpCost cost = 1; unsigned argc = 0; Kind kind = K_NONE;
     std::vector<std::pair<int32_t, int>> sw; };   // P6.7: tableswitch/lookupswitch (key -> target pc); target = default
 constexpr size_t MaxSwitchCases = 64;
 inline int32_t s32(const uint8_t* p) { return int32_t((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3])); }
 constexpr int OP_IC = 0x100;   // synthetic: OP_IC + IcKind
 struct Region {
-    std::vector<Ins> ins; std::vector<int16_t> depth;   // depth[pc] for every reached pc (-1 = not in region)
+    std::vector<Ins> ins; std::vector<int8_t> depth;   // depth[pc] for every reached pc (-1 = not in region)
     std::vector<uint8_t> stored;                        // locals written by the region
     unsigned locals = 0, stack = 0; int ops = 0;        // ops = compiled (non-exit) instructions
 };
 constexpr unsigned MaxLocals = 255, MaxStack = 64; constexpr size_t MaxIns = 2048;
+static_assert(MaxStack <= INT8_MAX, "verified depths and the unreachable sentinel must fit in int8_t");
 inline int s16(const uint8_t* p) { int v = (p[0] << 8) | p[1]; return v < 32768 ? v : v - 65536; }
 inline bool load_op(int op) { return op == 21 || op == 25 || (op >= 26 && op <= 29) || (op >= 42 && op <= 45); }
 inline bool store_op(int op) { return op == 54 || op == 58 || (op >= 59 && op <= 62) || (op >= 75 && op <= 78); }
@@ -60,9 +66,9 @@ inline bool build(const Spec& s, Region& r) {
     r = Region{}; if (!s.code || !s.size || s.size > 65535 || size_t(s.entry) >= s.size) return false;
     if (s.max_locals > MaxLocals || s.max_stack > MaxStack || s.entry_depth > s.max_stack) return false;
     r.locals = s.max_locals; r.stack = s.max_stack; r.depth.assign(s.size, -1); r.stored.assign(s.max_locals, 0);
-    std::vector<int> work{s.entry}; r.depth[size_t(s.entry)] = int16_t(s.entry_depth); std::vector<int> at(s.size, -1);
+    std::vector<int> work{s.entry}; r.depth[size_t(s.entry)] = int8_t(s.entry_depth); std::vector<int> at(s.size, -1);
     auto send = [&](int pc, int d) { if (pc < 0 || size_t(pc) >= s.size) return false;
-        if (r.depth[size_t(pc)] < 0) { r.depth[size_t(pc)] = int16_t(d); work.push_back(pc); return true; } return r.depth[size_t(pc)] == d; };
+        if (r.depth[size_t(pc)] < 0) { r.depth[size_t(pc)] = int8_t(d); work.push_back(pc); return true; } return r.depth[size_t(pc)] == d; };
     while (!work.empty()) {
         const int pc = work.back(); work.pop_back(); if (at[size_t(pc)] >= 0) continue;
         if (r.ins.size() >= MaxIns) return false;
@@ -81,7 +87,7 @@ inline bool build(const Spec& s, Region& r) {
         else if ((op >= 59 && op <= 62) || (op >= 75 && op <= 78)) { n.index = (op - 59) % 4; need = 1; delta = -1; }
         else if (op == 132) { if (!have(2)) return false; n.index = s.code[pc + 1]; n.value = int8_t(s.code[pc + 2]); len = 3; }
         else if (op == 46 || op == 48 || op == 50 || op == 51 || op == 52 || op == 53) { need = 2; delta = -1; }
-        else if (op == 79 && s.int_array_stores) { need = 3; delta = -3; }
+        else if ((op == 79 || op == 84 || op == 85 || op == 86) && s.int_array_stores) { need = 3; delta = -3; }
         else if (op == 190) { need = 1; }
         else if (op == 178) { if (!have(2)) return false; len = 3; delta = 1;
             if (!s.static_site || size_t(pc) >= s.static_site->size() || (*s.static_site)[size_t(pc)].cls < 0 || (*s.static_site)[size_t(pc)].slot < 0) ok = false;
@@ -98,14 +104,24 @@ inline bool build(const Spec& s, Region& r) {
         else if (op == 167) { if (!have(2)) return false; len = 3; n.target = pc + s16(s.code + pc + 1); }
         else if (op == 192 || op == 193) { if (!have(2)) return false; len = 3; need = 1;
             if (!s.cast_site || size_t(pc) >= s.cast_site->size() || (*s.cast_site)[size_t(pc)] < 0) ok = false; else n.index = (*s.cast_site)[size_t(pc)]; }
+        else if(op==184){
+            if(!have(2))return false;
+            len=3;need=1;
+            const auto* ic=s.ic&&size_t(pc)<s.ic->size()?&(*s.ic)[size_t(pc)]:nullptr;
+            if(!ic||ic->kind!=IC_STATIC_ABS||ic->argc!=1||ic->cost!=AbsNonnegativeCost||
+               ic->value!=AbsNegativeCost)ok=false;
+            else{n.op=OP_IC+IC_STATIC_ABS;n.cost=ic->cost;n.value=ic->value;}
+        }
         else if (op == 182 || op == 183 || op == 185) { len = op == 185 ? 5 : 3; if (!have(size_t(len - 1))) return false;
             const IcSite* ic = s.ic && size_t(pc) < s.ic->size() ? &(*s.ic)[size_t(pc)] : nullptr;
             if (!ic || ic->kind == IC_NONE || ic->cost < 1) ok = false;
             else if (op == 185 && (s.code[pc + 3] != unsigned(ic->argc) + 1 || s.code[pc + 4] != 0)) ok = false;
             else { n.op = OP_IC + ic->kind; n.argc = ic->argc; n.cost = ic->cost; n.aux = ic->cls; n.index = ic->slot; n.value = ic->value;
                 need = int(ic->argc) + 1;
-                if (ic->kind == IC_VOID || ic->kind == IC_GFX) delta = -need;
-                else if (ic->kind == IC_SELF || ic->kind == IC_GET || ic->kind == IC_CONST) delta = -int(ic->argc);
+                if (ic->kind == IC_GFX && graphics_query(unsigned(ic->value))) {
+                    if(ic->argc!=0)ok=false;
+                } else if (ic->kind == IC_VOID || ic->kind == IC_GFX) delta = -need;
+                else if (ic->kind == IC_SELF || ic->kind == IC_GET || ic->kind == IC_CONST || ic->kind == IC_READLEAF || ic->kind == IC_READLEAF_ARGS || ic->kind == IC_VECTOR_READ) delta = -int(ic->argc);
                 else ok = false; } }
         else if (op == 170 || op == 171) {   // P6.7: switch = one op, pops the int key, jumps (no fall-through)
             const size_t base = (size_t(pc) + 4) & ~size_t(3); need = 1; delta = -1;
@@ -141,11 +157,11 @@ inline unsigned off_stack(const Region& r, unsigned d) { return 8 + 8 * (r.local
 using Fn = uint64_t (*)(int32_t*, uint32_t);
 inline bool binop(int op) { return op == 96 || op == 100 || op == 104 || op == 108 || op == 112 || op == 120 || op == 122 || op == 124 || op == 126 || op == 128 || op == 130; }
 // 0.2.114: side-effect classification of a built region. WHITELIST: an op is pure only if it reads the heap or
-// writes nothing but the region's own local/stack slot copies (which a bad exit discards). iastore (79) and the
+// writes nothing but the region's own local/stack slot copies (which a bad exit discards). Primitive stores (79,84..86) and the
 // fillRect IC (OP_IC+IC_GFX) write outside the frame; any op not listed here counts as a write as well.
 inline bool pure_op(const Ins& n) {
     const int op = n.op;
-    if (op >= OP_IC) return op == OP_IC + IC_GET || op == OP_IC + IC_CONST || op == OP_IC + IC_VOID || op == OP_IC + IC_SELF;
+    if (op >= OP_IC) return op == OP_IC + IC_GET || op == OP_IC + IC_CONST || op == OP_IC + IC_VOID || op == OP_IC + IC_SELF || op == OP_IC + IC_READLEAF || op == OP_IC + IC_READLEAF_ARGS || op == OP_IC + IC_VECTOR_READ || op == OP_IC + IC_STATIC_ABS;
     if ((op >= 1 && op <= 8) || (op >= 16 && op <= 19) || op == 21 || op == 25 || (op >= 26 && op <= 29) || (op >= 42 && op <= 45)) return true;      // consts, loads
     if (op == 54 || op == 58 || (op >= 59 && op <= 62) || (op >= 75 && op <= 78) || op == 132) return true;                  // local stores, iinc
     if (op == 46 || op == 48 || op == 50 || op == 51 || op == 52 || op == 53 || op == 190 || op == 178 || op == 180) return true;          // heap reads
@@ -163,11 +179,28 @@ inline bool bad_exit_must_fail(bool pure, int done) { return !pure && done != 0;
 // On mismatch it returns (StaleMark<<32 | own id) without executing any op, calling any helper or writing any slot.
 constexpr uint32_t StaleMark = 0xffffffffu;
 inline bool stale_result(uint64_t rc) { return uint32_t(rc >> 32) == StaleMark; }
-inline std::vector<uint8_t> emit_x64(const Region& r, const Helpers& h, uint32_t id = 0) {
+// Explicit 0/1 overrides both emitters. The measured default is Linux x86-64 only.
+#ifdef J2ME_EXPERIMENTAL_REGION_FALLTHROUGH
+constexpr bool X64Fallthrough = J2ME_EXPERIMENTAL_REGION_FALLTHROUGH;
+constexpr bool A64Fallthrough = J2ME_EXPERIMENTAL_REGION_FALLTHROUGH;
+#else
+#if defined(__linux__) && defined(__x86_64__)
+constexpr bool X64Fallthrough = true;
+#else
+constexpr bool X64Fallthrough = false;
+#endif
+constexpr bool A64Fallthrough = false;
+#endif
+inline std::vector<uint8_t> emit_x64(const Region& r, const Helpers& h, uint32_t id = 0,
+                                     bool elide_adjacent = X64Fallthrough) {
     Bytes o; std::vector<size_t> label(r.depth.size(), SIZE_MAX), stub(r.depth.size(), SIZE_MAX);
     struct Fix { size_t at; int pc; bool to_stub; }; std::vector<Fix> fix;
     auto ld = [&](int reg, unsigned off) { o.b(0x8b); o.b(uint8_t(0x83 | (reg << 3))); o.u32(off); };  // mov r32,[rbx+off]
     auto st = [&](int reg, unsigned off) { o.b(0x89); o.b(uint8_t(0x83 | (reg << 3))); o.u32(off); };
+    // Copy a complete (int, reference) slot without decoding either word.
+    auto ld64 = [&](int reg, unsigned off) { o.b(0x48); ld(reg,off); };
+    auto st64 = [&](int reg, unsigned off) { o.b(0x48); st(reg,off); };
+    auto copy_slot = [&](unsigned from, unsigned to) { ld64(0,from); st64(0,to); };
     auto movi = [&](int reg, uint32_t v) { o.b(uint8_t(0xb8 + reg)); o.u32(v); };
     auto jcc_stub = [&](uint8_t cc, int pc) { o.b(0x0f); o.b(cc); fix.push_back({o.v.size(), pc, true}); o.u32(0); };
     auto jmp_stub = [&](int pc) { o.b(0xe9); fix.push_back({o.v.size(), pc, true}); o.u32(0); };
@@ -181,9 +214,27 @@ inline std::vector<uint8_t> emit_x64(const Region& r, const Helpers& h, uint32_t
     jmp_lab(r.ins.empty() ? 0 : -1);   // patched below to the entry label
     const size_t entry_fix = fix.size() - 1;
     auto helper_call = [&](Helper fn) { o.b(0x48); o.b(0xb8); uint64_t a = uint64_t(reinterpret_cast<uintptr_t>(fn)); for (int i = 0; i < 8; ++i) o.b(uint8_t(a >> (8 * i))); o.b(0xff); o.b(0xd0); };
-    for (const auto& n : r.ins) {
+    for (size_t i = 0; i < r.ins.size(); ++i) {
+        const auto& n = r.ins[i];
+        auto transfer = [&](int pc) {
+            if (elide_adjacent && i + 1 < r.ins.size() && r.ins[i + 1].pc == pc) return;
+            jmp_lab(pc);
+        };
         label[size_t(n.pc)] = o.v.size();
         if (n.kind == K_EXIT) { jmp_stub(n.pc); continue; }
+        if(n.op==OP_IC+IC_STATIC_ABS){
+            const auto slot=off_stack(r,unsigned(n.depth)-1);
+            ld(2,slot+4);o.b(0x85);o.b(0xd2);jcc_stub(0x85,n.pc);  // Reference operand: leave invoke untouched.
+            ld(0,slot);o.b(0x85);o.b(0xc0);                          // test eax,eax
+            movi(1,n.cost);movi(6,uint32_t(n.value));
+            for(uint8_t b:{0x0f,0x48,0xce})o.b(b);                   // cmovs ecx,esi
+            for(uint8_t b:{0x44,0x89,0xea,0x44,0x29,0xe2})o.b(b);   // mov edx,r13d; sub edx,r12d
+            o.b(0x39);o.b(0xd1);jcc_stub(0x87,n.pc);                  // cmp ecx,edx; ja exit
+            for(uint8_t b:{0x41,0x01,0xcc,0x99,0x31,0xd0,0x29,0xd0})o.b(b);
+            // add r12d,ecx; cdq; xor eax,edx; sub eax,edx. INT_MIN wraps.
+            st64(0,slot);o.b(0x41);o.b(0xbe);o.u32(uint32_t(n.pc));
+            transfer(n.next);continue;
+        }
         // budget: if (count >= budget) exit before this op
         if (n.cost == 1) { o.b(0x45); o.b(0x39); o.b(0xec); jcc_stub(0x83, n.pc);   // cmp r12d,r13d ; jae stub
             o.b(0x41); o.b(0xff); o.b(0xc4); }                                         // inc r12d
@@ -200,14 +251,14 @@ inline std::vector<uint8_t> emit_x64(const Region& r, const Helpers& h, uint32_t
             jmp_stub(n.pc);
             o.v[skip_at] = uint8_t(o.v.size() - skip_at - 1);
         };
-        if (load_op(op)) { ld(0, L(unsigned(n.index))); ld(2, L(unsigned(n.index)) + 4); st(0, S(d)); st(2, S(d) + 4); }
-        else if (store_op(op)) { ld(0, S(d - 1)); ld(2, S(d - 1) + 4); st(0, L(unsigned(n.index))); st(2, L(unsigned(n.index)) + 4); }
+        if (load_op(op)) copy_slot(L(unsigned(n.index)),S(d));
+        else if (store_op(op)) copy_slot(S(d-1),L(unsigned(n.index)));
         else if ((op >= 2 && op <= 8) || op == 16 || op == 17 || op == 18 || op == 19) { movi(0, uint32_t(n.value)); st(0, S(d)); movi(2, 0); st(2, S(d) + 4); }
         else if (op == 1) { movi(0, 0); st(0, S(d)); st(0, S(d) + 4); }
         else if (op == 132) { ld(0, L(unsigned(n.index))); o.b(0x05); o.u32(uint32_t(n.value)); st(0, L(unsigned(n.index))); }
         else if (op == 87) { }
-        else if (op == 89) { ld(0, S(d - 1)); ld(2, S(d - 1) + 4); st(0, S(d)); st(2, S(d) + 4); }
-        else if (op == 95) { ld(0, S(d - 1)); ld(2, S(d - 1) + 4); ld(1, S(d - 2)); ld(6, S(d - 2) + 4); st(0, S(d - 2)); st(2, S(d - 2) + 4); st(1, S(d - 1)); st(6, S(d - 1) + 4); }
+        else if (op == 89) copy_slot(S(d-1),S(d));
+        else if (op == 95) { ld64(0,S(d-1)); ld64(1,S(d-2)); st64(0,S(d-2)); st64(1,S(d-1)); }
         else if (op == 108 || op == 112) {
             ld(0, S(d - 2)); ld(1, S(d - 1));
             // Zero divisor: undo this op count and leave operands/last-pc intact for the interpreter.
@@ -226,9 +277,10 @@ inline std::vector<uint8_t> emit_x64(const Region& r, const Helpers& h, uint32_t
             st(0, S(d - 1)); movi(2, 0); st(2, S(d - 1) + 4); }
         else if (op == 46 || op == 48 || op == 50 || op == 51 || op == 52 || op == 53) {
             ld(7, S(d - 2) + 4); ld(6, S(d - 1)); movi(2, uint32_t(op)); helper_call(h.aload); bail_check(); st(0, S(d - 2)); st(2, S(d - 2) + 4); }
-        else if (op == 79) {
-            if(!h.iastore)return {};
-            ld(7, S(d - 3) + 4); ld(6, S(d - 2)); ld(2, S(d - 1)); helper_call(h.iastore); bail_check(); }
+        else if (op == 79 || op == 84 || op == 85 || op == 86) {
+            const Helper store=op==79?h.iastore:op==84?h.bastore:op==85?h.castore:h.sastore;
+            if(!store)return {};
+            ld(7, S(d - 3) + 4); ld(6, S(d - 2)); ld(2, S(d - 1)); helper_call(store); bail_check(); }
         else if (op == 190) { ld(7, S(d - 1) + 4); movi(6, 0); movi(2, 0); helper_call(h.alen); bail_check(); st(0, S(d - 1)); st(2, S(d - 1) + 4); }
         else if (op == 178) {
             if (!h.getstatic) return {};
@@ -239,29 +291,36 @@ inline std::vector<uint8_t> emit_x64(const Region& r, const Helpers& h, uint32_t
         else if (op > OP_IC) {
             const unsigned rd = d - 1 - n.argc;
             if (op == OP_IC + IC_GFX) {
-                if(n.value==1||n.value==2||n.value==9){movi(0,uint32_t(n.pc));st(0,0);} // Image compatibility/diagnostic call BCI; exit keeps original last-pc register.
+                if(n.value==1||n.value==2||n.value==9||graphics_query(unsigned(n.value))){movi(0,uint32_t(n.pc));st(0,0);} // Image compatibility/diagnostic call BCI; exit keeps original last-pc register.
                 ld(7, S(rd) + 4); movi(6, uint32_t(n.aux)); movi(2, uint32_t(n.value) | (uint32_t(n.argc) << 8) | (uint32_t(d) << 16));
                 helper_call(h.icgfx); bail_check();
+                if(graphics_query(unsigned(n.value)))st64(0,S(rd));
+            } else if (op == OP_IC + IC_READLEAF_ARGS || op == OP_IC + IC_VECTOR_READ) {
+                const auto helper = op == OP_IC + IC_VECTOR_READ ? h.icvector_read : h.icreadleaf_args;
+                if (!helper) return {};
+                movi(7, uint32_t(n.argc) | (uint32_t(d) << 8)); movi(6, uint32_t(n.aux)); movi(2, uint32_t(n.index));
+                helper_call(helper); bail_check(); st(0, S(rd)); st(2, S(rd) + 4);
             } else {
                 ld(7, S(rd) + 4); movi(6, uint32_t(n.aux)); movi(2, uint32_t(n.index));
-                helper_call(op == OP_IC + IC_GET ? h.icget : h.icchk); bail_check();
-                if (op == OP_IC + IC_GET) { st(0, S(rd)); st(2, S(rd) + 4); }
+                if (op == OP_IC + IC_READLEAF && !h.icreadleaf) return {};
+                helper_call(op == OP_IC + IC_GET ? h.icget : op == OP_IC + IC_READLEAF ? h.icreadleaf : h.icchk); bail_check();
+                if (op == OP_IC + IC_GET || op == OP_IC + IC_READLEAF) { st(0, S(rd)); st(2, S(rd) + 4); }
                 else if (op == OP_IC + IC_CONST) { movi(0, uint32_t(n.value)); st(0, S(rd)); movi(2, 0); st(2, S(rd) + 4); }
             }
         }
         else if (cond1(op)) { ld(0, S(d - 1) + (op >= 198 ? 4 : 0)); o.b(0x85); o.b(0xc0);
             uint8_t cc = op == 153 || op == 198 ? 0x84 : op == 154 || op == 199 ? 0x85 : op == 155 ? 0x8c : op == 156 ? 0x8d : op == 157 ? 0x8f : 0x8e;
             o.b(0x41); o.b(0xbe); o.u32(uint32_t(n.pc));   // r14d = last pc (mov does not touch flags)
-            jcc_lab(cc, n.target); jmp_lab(n.next); continue; }
+            jcc_lab(cc, n.target); transfer(n.next); continue; }
         else if (cond2(op)) { const unsigned w = op >= 165 ? 4 : 0; ld(0, S(d - 2) + w); ld(1, S(d - 1) + w); o.b(0x39); o.b(0xc8);
             const int k = op >= 165 ? op - 165 : op - 159; const uint8_t cc[] = {0x84, 0x85, 0x8c, 0x8d, 0x8f, 0x8e};
-            o.b(0x41); o.b(0xbe); o.u32(uint32_t(n.pc)); jcc_lab(cc[k], n.target); jmp_lab(n.next); continue; }
-        else if (op == 167) { o.b(0x41); o.b(0xbe); o.u32(uint32_t(n.pc)); jmp_lab(n.target); continue; }
+            o.b(0x41); o.b(0xbe); o.u32(uint32_t(n.pc)); jcc_lab(cc[k], n.target); transfer(n.next); continue; }
+        else if (op == 167) { o.b(0x41); o.b(0xbe); o.u32(uint32_t(n.pc)); transfer(n.target); continue; }
         else if (op == 170 || op == 171) { ld(0, S(d - 1)); o.b(0x41); o.b(0xbe); o.u32(uint32_t(n.pc));
             for (const auto& c : n.sw) { o.b(0x3d); o.u32(uint32_t(c.first)); jcc_lab(0x84, c.second); }   // cmp eax,key ; je case
-            jmp_lab(n.target); continue; }
+            transfer(n.target); continue; }
         o.b(0x41); o.b(0xbe); o.u32(uint32_t(n.pc));        // r14d = last executed pc
-        jmp_lab(n.next);
+        transfer(n.next);
     }
     // exit stubs: eax = pc ; common epilogue
     std::vector<int> stubs; for (const auto& f : fix) if (f.to_stub) stubs.push_back(f.pc);
@@ -286,12 +345,16 @@ inline std::vector<uint8_t> emit_x64(const Region& r, const Helpers& h, uint32_t
 
 // ---------------- AArch64 AAPCS64 ----------------
 // x19 = slots, w20 = ops executed, w21 = budget, w22 = last pc. Scratch w9..w11, x16 for helper address.
-inline std::vector<uint8_t> emit_a64(const Region& r, const Helpers& h, uint32_t id = 0) {
+inline std::vector<uint8_t> emit_a64(const Region& r, const Helpers& h, uint32_t id = 0,
+                                     bool elide_adjacent = A64Fallthrough) {
     Bytes o; std::vector<size_t> label(r.depth.size(), SIZE_MAX), stub(r.depth.size(), SIZE_MAX);
     struct Fix { size_t at; int pc; bool to_stub; uint32_t base; bool cond; }; std::vector<Fix> fix;
     auto ins = [&](uint32_t v) { o.u32(v); };
     auto ldr = [&](unsigned t, unsigned off) { ins(0xb9400000u | ((off / 4) << 10) | (19u << 5) | t); };
     auto str = [&](unsigned t, unsigned off) { ins(0xb9000000u | ((off / 4) << 10) | (19u << 5) | t); };
+    auto ldr64 = [&](unsigned t, unsigned off) { ins(0xf9400000u | ((off / 8) << 10) | (19u << 5) | t); };
+    auto str64 = [&](unsigned t, unsigned off) { ins(0xf9000000u | ((off / 8) << 10) | (19u << 5) | t); };
+    auto copy_slot = [&](unsigned from, unsigned to) { ldr64(9,from); str64(9,to); };
     auto movw = [&](unsigned d, uint32_t v) { ins(0x52800000u | ((v & 0xffffu) << 5) | d); if (v >> 16) ins(0x72a00000u | ((v >> 16) << 5) | d); };
     auto bcond_stub = [&](unsigned cc, int pc) { fix.push_back({o.v.size(), pc, true, 0x54000000u | cc, true}); ins(0); };
     auto b_stub = [&](int pc) { fix.push_back({o.v.size(), pc, true, 0x14000000u, false}); ins(0); };
@@ -313,9 +376,24 @@ inline std::vector<uint8_t> emit_a64(const Region& r, const Helpers& h, uint32_t
     auto helper_call = [&](Helper fn) { uint64_t a = uint64_t(reinterpret_cast<uintptr_t>(fn));
         ins(0xd2800010u | (uint32_t(a & 0xffff) << 5)); for (unsigned hw = 1; hw < 4; ++hw) ins(0xf2800010u | (hw << 21) | (uint32_t((a >> (16 * hw)) & 0xffff) << 5));
         ins(0xd63f0200u); };    // blr x16
-    for (const auto& n : r.ins) {
+    for (size_t i = 0; i < r.ins.size(); ++i) {
+        const auto& n = r.ins[i];
+        auto transfer = [&](int pc) {
+            if (elide_adjacent && i + 1 < r.ins.size() && r.ins[i + 1].pc == pc) return;
+            b_lab(pc);
+        };
         label[size_t(n.pc)] = o.v.size();
         if (n.kind == K_EXIT) { b_stub(n.pc); continue; }
+        if(n.op==OP_IC+IC_STATIC_ABS){
+            const auto slot=off_stack(r,unsigned(n.depth)-1);
+            ldr(10,slot+4);ins(0x7100015fu);bcond_stub(1,n.pc);      // cmp w10,#0; b.ne exit
+            ldr(9,slot);movw(10,n.cost);movw(11,uint32_t(n.value));
+            ins(0x7100013fu);ins(0x1a8a416au);                     // cmp w9,#0; csel w10,w11,w10,mi
+            ins(0x5a895529u);                                      // cneg w9,w9,mi (works for INT_MIN)
+            ins(0x4b1402abu);ins(0x6b0b015fu);bcond_stub(8,n.pc);   // sub w11,w21,w20; cmp w10,w11; b.hi exit
+            ins(0x0b0a0294u);str64(9,slot);setlast(n.pc);            // add w20,w20,w10
+            transfer(n.next);continue;
+        }
         if (n.cost == 1) { ins(0x6b15029fu); bcond_stub(2, n.pc);   // cmp w20,w21 ; b.hs stub
             ins(0x11000694u); }                                     // add w20,w20,#1
         else { ins(0x11000000u | (n.cost << 10) | (20u << 5) | 9u);  // add w9,w20,#cost
@@ -330,14 +408,14 @@ inline std::vector<uint8_t> emit_a64(const Region& r, const Helpers& h, uint32_t
             ins(0x51000000u | (n.cost << 10) | (20u << 5) | 20u);   // sub w20,w20,#cost
             b_stub(n.pc);
         };
-        if (load_op(op)) { ldr(9, L(unsigned(n.index))); ldr(10, L(unsigned(n.index)) + 4); str(9, S(d)); str(10, S(d) + 4); }
-        else if (store_op(op)) { ldr(9, S(d - 1)); ldr(10, S(d - 1) + 4); str(9, L(unsigned(n.index))); str(10, L(unsigned(n.index)) + 4); }
+        if (load_op(op)) copy_slot(L(unsigned(n.index)),S(d));
+        else if (store_op(op)) copy_slot(S(d-1),L(unsigned(n.index)));
         else if ((op >= 2 && op <= 8) || op == 16 || op == 17 || op == 18 || op == 19) { movw(9, uint32_t(n.value)); str(9, S(d)); str(31, S(d) + 4); }
         else if (op == 1) { str(31, S(d)); str(31, S(d) + 4); }
         else if (op == 132) { ldr(9, L(unsigned(n.index))); movw(10, uint32_t(n.value)); ins(0x0b0a0129u); str(9, L(unsigned(n.index))); }
         else if (op == 87) { }
-        else if (op == 89) { ldr(9, S(d - 1)); ldr(10, S(d - 1) + 4); str(9, S(d)); str(10, S(d) + 4); }
-        else if (op == 95) { ldr(9, S(d - 1)); ldr(10, S(d - 1) + 4); ldr(11, S(d - 2)); ldr(12, S(d - 2) + 4); str(9, S(d - 2)); str(10, S(d - 2) + 4); str(11, S(d - 1)); str(12, S(d - 1) + 4); }
+        else if (op == 89) copy_slot(S(d-1),S(d));
+        else if (op == 95) { ldr64(9,S(d-1)); ldr64(10,S(d-2)); str64(9,S(d-2)); str64(10,S(d-1)); }
         else if (op == 108 || op == 112) {
             ldr(9, S(d - 2)); ldr(10, S(d - 1));
             ins(0x7100015fu); ins(0x54000061u); ins(0x51000694u); b_stub(n.pc); // cmp w10,0; b.ne +3; sub count,1; bail
@@ -353,9 +431,10 @@ inline std::vector<uint8_t> emit_a64(const Region& r, const Helpers& h, uint32_t
             ins(op == 116 ? 0x4b0903e9u : op == 145 ? 0x13001d29u : op == 146 ? 0x53003d29u : 0x13003d29u); str(9, S(d - 1)); str(31, S(d - 1) + 4); }
         else if (op == 46 || op == 48 || op == 50 || op == 51 || op == 52 || op == 53) {
             ldr(0, S(d - 2) + 4); ldr(1, S(d - 1)); movw(2, uint32_t(op)); helper_call(h.aload); bail_check(); str(0, S(d - 2)); str(1, S(d - 2) + 4); }
-        else if (op == 79) {
-            if(!h.iastore)return {};
-            ldr(0, S(d - 3) + 4); ldr(1, S(d - 2)); ldr(2, S(d - 1)); helper_call(h.iastore); bail_check(); }
+        else if (op == 79 || op == 84 || op == 85 || op == 86) {
+            const Helper store=op==79?h.iastore:op==84?h.bastore:op==85?h.castore:h.sastore;
+            if(!store)return {};
+            ldr(0, S(d - 3) + 4); ldr(1, S(d - 2)); ldr(2, S(d - 1)); helper_call(store); bail_check(); }
         else if (op == 190) { ldr(0, S(d - 1) + 4); movw(1, 0); movw(2, 0); helper_call(h.alen); bail_check(); str(0, S(d - 1)); str(1, S(d - 1) + 4); }
         else if (op == 178) {
             if (!h.getstatic) return {};
@@ -366,26 +445,33 @@ inline std::vector<uint8_t> emit_a64(const Region& r, const Helpers& h, uint32_t
         else if (op > OP_IC) {
             const unsigned rd = d - 1 - n.argc;
             if (op == OP_IC + IC_GFX) {
-                if(n.value==1||n.value==2||n.value==9){movw(9,uint32_t(n.pc));str(9,0);} // Image compatibility/diagnostic call BCI; exit keeps original last-pc register.
+                if(n.value==1||n.value==2||n.value==9||graphics_query(unsigned(n.value))){movw(9,uint32_t(n.pc));str(9,0);} // Image compatibility/diagnostic call BCI; exit keeps original last-pc register.
                 ldr(0, S(rd) + 4); movw(1, uint32_t(n.aux)); movw(2, uint32_t(n.value) | (uint32_t(n.argc) << 8) | (uint32_t(d) << 16));
                 helper_call(h.icgfx); bail_check();
+                if(graphics_query(unsigned(n.value)))str64(0,S(rd));
+            } else if (op == OP_IC + IC_READLEAF_ARGS || op == OP_IC + IC_VECTOR_READ) {
+                const auto helper = op == OP_IC + IC_VECTOR_READ ? h.icvector_read : h.icreadleaf_args;
+                if (!helper) return {};
+                movw(0, uint32_t(n.argc) | (uint32_t(d) << 8)); movw(1, uint32_t(n.aux)); movw(2, uint32_t(n.index));
+                helper_call(helper); bail_check(); str(0, S(rd)); str(1, S(rd) + 4);
             } else {
                 ldr(0, S(rd) + 4); movw(1, uint32_t(n.aux)); movw(2, uint32_t(n.index));
-                helper_call(op == OP_IC + IC_GET ? h.icget : h.icchk); bail_check();
-                if (op == OP_IC + IC_GET) { str(0, S(rd)); str(1, S(rd) + 4); }
+                if (op == OP_IC + IC_READLEAF && !h.icreadleaf) return {};
+                helper_call(op == OP_IC + IC_GET ? h.icget : op == OP_IC + IC_READLEAF ? h.icreadleaf : h.icchk); bail_check();
+                if (op == OP_IC + IC_GET || op == OP_IC + IC_READLEAF) { str(0, S(rd)); str(1, S(rd) + 4); }
                 else if (op == OP_IC + IC_CONST) { movw(9, uint32_t(n.value)); str(9, S(rd)); str(31, S(rd) + 4); }
             }
         }
         else if (cond1(op)) { ldr(9, S(d - 1) + (op >= 198 ? 4 : 0)); setlast(n.pc); ins(0x7100013fu);   // cmp w9,#0
             unsigned cc = op == 153 || op == 198 ? 0 : op == 154 || op == 199 ? 1 : op == 155 ? 11 : op == 156 ? 10 : op == 157 ? 12 : 13;
-            bcond_lab(cc, n.target); b_lab(n.next); continue; }
+            bcond_lab(cc, n.target); transfer(n.next); continue; }
         else if (cond2(op)) { const unsigned w = op >= 165 ? 4 : 0; ldr(9, S(d - 2) + w); ldr(10, S(d - 1) + w); setlast(n.pc); ins(0x6b0a013fu);
-            const int k = op >= 165 ? op - 165 : op - 159; const unsigned cc[] = {0, 1, 11, 10, 12, 13}; bcond_lab(cc[k], n.target); b_lab(n.next); continue; }
-        else if (op == 167) { setlast(n.pc); b_lab(n.target); continue; }
+            const int k = op >= 165 ? op - 165 : op - 159; const unsigned cc[] = {0, 1, 11, 10, 12, 13}; bcond_lab(cc[k], n.target); transfer(n.next); continue; }
+        else if (op == 167) { setlast(n.pc); transfer(n.target); continue; }
         else if (op == 170 || op == 171) { ldr(9, S(d - 1)); setlast(n.pc);
             for (const auto& c : n.sw) { movw(10, uint32_t(c.first)); ins(0x6b0a013fu); bcond_lab(0, c.second); }   // cmp w9,w10 ; b.eq case
-            b_lab(n.target); continue; }
-        setlast(n.pc); b_lab(n.next);
+            transfer(n.target); continue; }
+        setlast(n.pc); transfer(n.next);
     }
     std::vector<int> stubs; for (const auto& f : fix) if (f.to_stub) stubs.push_back(f.pc);
     std::sort(stubs.begin(), stubs.end()); stubs.erase(std::unique(stubs.begin(), stubs.end()), stubs.end());

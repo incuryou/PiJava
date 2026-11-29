@@ -39,6 +39,7 @@ struct ClassLoaderStorage {
 namespace j2me_vmstate {
 // c3 — Heap/RootScope module (13 mutable items); initial values copied 1:1.
 struct HeapStorage {
+    InterpreterGcState g_interpreter_gc;
     int g_alloc_since = 0;                                   // was src/j2mevm.cpp:105
     int g_gc_logs = 0;                                       // was src/j2mevm.cpp:105
     std::vector<char> g_gc_mark_scratch;                     // was src/j2mevm.cpp:115
@@ -50,6 +51,7 @@ struct HeapStorage {
     uint64_t g_gc_cycles = 0;                                // was src/j2mevm.cpp:153
     std::deque<Obj> g_heap = std::deque<Obj>(1);             // was src/j2mevm.cpp:180 (slot 0 = null)
     std::vector<int> g_free;                                 // was src/j2mevm.cpp:181
+    bool g_gc_free_slots_vacant = true;
     std::vector<std::pair<std::vector<Frame>*, JavaThreadContext*>> g_root_stacks;  // was src/j2mevm.cpp:220
     FrameBufferPool<Value> g_frame_buffer_pool;              // was src/runtime/object_model.inc:59
     PrimitiveBufferPool g_primitive_buffers; // bounded dead primitive bytes; never roots or snapshot state
@@ -166,6 +168,7 @@ struct PlatformStorage {
 #endif
     int64_t g_cpu_window_start_ns = -1;  // was src/j2mevm.cpp
     PresentStats g_present_stats;  // was src/j2mevm.cpp
+    RmsRestoreGuard g_rms_restore_guard;
     std::string g_rms_suite;  // was src/j2mevm.cpp
     bool g_rms_import_legacy = false;  // was src/j2mevm.cpp
 #ifdef __SWITCH__

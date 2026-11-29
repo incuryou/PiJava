@@ -198,10 +198,9 @@ public:
         if (skipRenderIfQueuedAtLeast >= 0 && queued >= (size_t)skipRenderIfQueuedAtLeast) return 0;
         return fillAndStart(&engine, maxNew);
     }
-    // Refill the bounded queue when at most two blocks remain. A late frame
-    // can consume more than one 21 ms block; replenishing only one leaves
-    // the next late frame underfed. Three queued blocks still skip mixing.
-    Result pumpFrame(Engine& engine) { return pump(engine, -1, 3); }
+    // The head block may already be partly played. Refill each returned
+    // descriptor so a subsequent late frame has the full available reserve.
+    Result pumpFrame(Engine& engine) { return pump(engine); }
     // With at least two known queued descriptors, cache ownership for at
     // most 1 ms; one descriptor may already be partly played. Avoid spinning
     // on IPC thousands of times between block releases.

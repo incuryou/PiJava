@@ -75,7 +75,7 @@ def sanitized(text):
 
 def command(arguments, logfile):
     result = subprocess.run(list(map(str, arguments)), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    text = sanitized(result.stdout.decode(errors='replace'))
+    text = sanitized(result.stdout.decode(errors='replace').replace('\r\n', '\n').replace('\r', '\n'))
     logfile.write_text(text)
     if result.returncode:
         raise ValueError('Tool failed: ' + Path(arguments[0]).name + '; see ' + str(logfile))

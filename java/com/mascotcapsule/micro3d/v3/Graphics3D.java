@@ -95,7 +95,7 @@ public class Graphics3D {
 	private int bindClipX, bindClipY, bindClipW, bindClipH;
 	private static native int _targetWidth(Graphics graphics);
 	private static native int _targetHeight(Graphics graphics);
-	private static native boolean _readTarget(Graphics graphics, int[] pixels);
+	private static native boolean _readTarget(Graphics graphics, int[] pixels, int x, int y, int w, int h);
 	private static native boolean _writeTarget(Graphics graphics, int[] pixels, int x, int y, int w, int h);
 	
 	
@@ -419,7 +419,8 @@ public class Graphics3D {
         if (sortPrimCount != 0) {
             if (_targetWidth(boundGraphics) != fbWidth || _targetHeight(boundGraphics) != fbHeight)
                 throw new IllegalStateException("Render target resized while bound");
-            if (!_readTarget(boundGraphics, frameBuffer)) throw new IllegalStateException("Unreadable render target");
+            if (!_readTarget(boundGraphics, frameBuffer, bindClipX, bindClipY, bindClipW, bindClipH))
+                throw new IllegalStateException("Unreadable render target");
             if (sortPrimCount > 1) quickSort(0, sortPrimCount - 1);
             flushPrimitives();
             if (!_writeTarget(boundGraphics, frameBuffer, bindClipX, bindClipY, bindClipW, bindClipH))

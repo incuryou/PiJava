@@ -26,15 +26,15 @@ struct Allocations {
         ++overflow_calls;overflow_bytes+=payload;
     }
 };
-enum class Route:uint8_t {Unpaced,Frame,Checked,Cached,Residual,LongUnpaced,Join,Virtual,EventFrame};
+enum class Route:uint8_t {Unpaced,Frame,Checked,Cached,Residual,LongUnpaced,Join,Virtual,EventFrame,CounterPeriod,LongFrame,LocalSleepGate};
 inline const char* route_name(Route route){
     switch(route){case Route::Frame:return "frame_owned";case Route::Checked:return "checked_deadline";case Route::Cached:return "cached_elapsed";
-    case Route::EventFrame:return "event_frame";
+    case Route::EventFrame:return "event_frame";case Route::CounterPeriod:return "counter_period";case Route::LongFrame:return "long_frame_completed";case Route::LocalSleepGate:return "local_sleep_gate";
     case Route::Residual:return "residual";case Route::LongUnpaced:return "outside_frame_range";case Route::Join:return "join";case Route::Virtual:return "virtual_test";default:return "unchanged_unowned";}
 }
 enum class Status:uint8_t {Completed,Canceled,StaleGeneration,Superseded};
-enum class CancelReason:uint8_t {None,Manual,Reset,Terminated,Interrupted,Generation,Superseded};
-inline const char* cancel_name(CancelReason r){switch(r){case CancelReason::Reset:return "lifecycle_reset";case CancelReason::Terminated:return "thread_terminated";case CancelReason::Interrupted:return "thread_interrupted";case CancelReason::Generation:return "handle_generation_changed";case CancelReason::Superseded:return "new_request_replaced_pending";case CancelReason::Manual:return "canceled";default:return "none";}}
+enum class CancelReason:uint8_t {None,Manual,Reset,Terminated,Interrupted,Generation,Superseded,HostClose};
+inline const char* cancel_name(CancelReason r){switch(r){case CancelReason::Reset:return "lifecycle_reset";case CancelReason::Terminated:return "thread_terminated";case CancelReason::Interrupted:return "thread_interrupted";case CancelReason::HostClose:return "host_close";case CancelReason::Generation:return "handle_generation_changed";case CancelReason::Superseded:return "new_request_replaced_pending";case CancelReason::Manual:return "canceled";default:return "none";}}
 inline const char* status_name(Status s){switch(s){case Status::Completed:return "resumed";case Status::StaleGeneration:return "stale_generation";case Status::Superseded:return "superseded";default:return "canceled";}}
 struct SleepRequest {
     uint64_t session=0,launch=0;
@@ -70,6 +70,13 @@ public:
         for(auto& p:pending_)if(p.used&&p.request.thread==request.thread)finish(p,request.started_us,Status::Superseded,CancelReason::Superseded);
         for(auto& p:pending_)if(!p.used){p={request,next_id_++,0,true};return p.id;}
         ++overflow;return 0;
+    }
+    // Submission-window totals remain submission observations. A completed span
+    // records the later paint-authorized deadline, measured from its real start.
+    bool retime(int thread,uint32_t generation,int64_t now,int64_t deadline_ms,int64_t deadline_us,Route route){
+        auto* p=find(thread,generation,now);if(!p||p->ready_us||now<p->request.started_us||deadline_us<=0)return false;
+        auto& r=p->request;r.deadline_ms=deadline_ms;r.deadline_us=deadline_us;r.route=route;r.paced_after=true;
+        r.effective_ms=std::max<int64_t>(0,(deadline_us-r.started_us+999)/1000);return true;
     }
     bool ready(int thread,uint32_t generation,int64_t now){auto* p=find(thread,generation,now);if(!p)return false;if(!p->ready_us)p->ready_us=now;return true;}
     bool dispatch(int thread,uint32_t generation,int64_t now){auto* p=find(thread,generation,now);if(!p)return false;if(!p->ready_us)p->ready_us=now;finish(*p,now,Status::Completed);return true;}

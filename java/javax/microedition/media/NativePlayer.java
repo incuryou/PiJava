@@ -1,6 +1,6 @@
 package javax.microedition.media;
 
-/** Decoded MIDI/PCM player. End events are delivered by the VM's main-thread pump. */
+/** Decoded MIDI/PCM player whose listener events share the VM's serial queue. */
 public final class NativePlayer implements Player {
     private static final NativePlayer[] players = new NativePlayer[64];
     private byte[] source;
@@ -14,9 +14,10 @@ public final class NativePlayer implements Player {
     static native boolean nExtendedAudio();
     static native boolean nCodecSupported(String mime);
     static native int nLoad(byte[] data, String type);
-    static native boolean nStart(int handle);
-    static native boolean nStop(int handle);
+    private static native boolean nStart(int handle, NativePlayer player);
+    private static native boolean nStop(int handle, NativePlayer player);
     static native void nClose(int handle);
+    private static native void nClose(int handle, NativePlayer player);
     static native long nSeek(int handle, long time);
     static native long nTime(int handle);
     static native long nDuration(int handle);
@@ -35,75 +36,80 @@ public final class NativePlayer implements Player {
         if (state == UNREALIZED) throw new IllegalStateException("player unrealized");
     }
     int rateHandle() { checkRealized(); return handle; }
-    public void realize() throws MediaException {
+    private static boolean register(NativePlayer player) {
+        synchronized (players) {
+            for (int i = 0; i < players.length; i++) {
+                if (players[i] == null) { players[i] = player; return true; }
+            }
+            return false;
+        }
+    }
+    public synchronized void realize() throws MediaException {
         checkOpen();
         if (state != UNREALIZED) return;
-        int slot = 0;
-        while (slot < players.length && players[slot] != null) slot++;
-        if (slot == players.length) throw new MediaException("too many open players");
-        int loaded = nLoad(source, contentType);
-        if (loaded <= 0) throw new MediaException("unsupported or malformed media");
-        handle = loaded;
-        players[slot] = this;
-        source = null;
-        nLoop(handle, loopCount);
-        nVolume(handle, volume.muted ? 0 : volume.level);
-        state = REALIZED;
-        notifyListeners(PlayerListener.DURATION_UPDATED, new Long(nDuration(handle)));
+        PlayerEvent ticket = PlayerEvent.begin(this, listeners, PlayerListener.DURATION_UPDATED);
+        int loaded = 0;
+        try {
+            loaded = nLoad(source, contentType);
+            if (loaded <= 0) throw new MediaException("unsupported or malformed media");
+            Long duration = ticket == null ? null : new Long(nDuration(loaded));
+            nLoop(loaded, loopCount);
+            nVolume(loaded, volume.muted ? 0 : volume.level);
+            if (!register(this)) throw new MediaException("too many open players");
+            handle = loaded;
+            loaded = 0;
+            source = null;
+            state = REALIZED;
+            PlayerEvent.commit(ticket, duration);
+        } finally {
+            if (loaded > 0) nClose(loaded);
+            PlayerEvent.cancelPending(ticket);
+        }
     }
-    public void prefetch() throws MediaException {
+    public synchronized void prefetch() throws MediaException {
         realize();
         checkOpen();
         if (state == REALIZED) state = PREFETCHED;
     }
-    public void start() throws MediaException {
+    public synchronized void start() throws MediaException {
+        if (state == UNREALIZED) PlayerEvent.nPrepare(listeners.length == 0 ? 1 : 2);
         prefetch();
         if (getState() == STARTED) return;
-        if (!nStart(handle)) throw new MediaException("cannot start media");
-        state = STARTED;
-        notifyListeners(PlayerListener.STARTED, new Long(nTime(handle)));
+        if (!nStart(handle, this)) throw new MediaException("cannot start media");
     }
-    public void stop() throws MediaException {
+    public synchronized void stop() throws MediaException {
         checkOpen();
         if (state != STARTED) return;
-        if (!nStop(handle)) throw new MediaException("cannot stop media");
-        state = PREFETCHED;
-        notifyListeners(PlayerListener.STOPPED, new Long(nTime(handle)));
+        if (!nStop(handle, this)) throw new MediaException("cannot stop media");
     }
-    public void deallocate() {
+    public synchronized void deallocate() {
         checkOpen();
-        if (state == STARTED) {
-            nStop(handle);
-            state = PREFETCHED;
-            notifyListeners(PlayerListener.STOPPED, new Long(nTime(handle)));
-        }
+        if (state == STARTED) nStop(handle, this);
         checkOpen();
         if (state == PREFETCHED) state = REALIZED;
     }
-    public void close() {
+    public synchronized void close() {
         if (state == CLOSED) return;
-        state = CLOSED;
+        nClose(handle, this);
         RateControlImpl.release(this);
         source = null;
-        if (handle != 0) nClose(handle);
         int i = 0;
         while (i < players.length) { if (players[i] == this) players[i] = null; i++; }
         handle = 0;
-        notifyListeners(PlayerListener.CLOSED, null);
         listeners = new PlayerListener[0];
     }
     public int getState() {
         if (state == STARTED && nState(handle) == PREFETCHED) return PREFETCHED;
         return state;
     }
-    public void setLoopCount(int count) {
+    public synchronized void setLoopCount(int count) {
         checkOpen();
         if (getState() == STARTED) throw new IllegalStateException("player started");
         if (count == 0 || count < -1) throw new IllegalArgumentException("loop count");
         loopCount = count;
         if (handle != 0) nLoop(handle, count);
     }
-    public long setMediaTime(long time) throws MediaException {
+    public synchronized long setMediaTime(long time) throws MediaException {
         checkRealized();
         long result = nSeek(handle, time < 0 ? 0 : time);
         if (result < 0) throw new MediaException("cannot seek media");
@@ -120,50 +126,31 @@ public final class NativePlayer implements Player {
         return null;
     }
     public Control[] getControls() { checkRealized(); return new Control[] { volume, RateControlImpl.forPlayer(this) }; }
-    public void addPlayerListener(PlayerListener listener) {
+    public synchronized void addPlayerListener(PlayerListener listener) {
         checkOpen();
         if (listener == null) return;
         int i = 0;
         while (i < listeners.length) { if (listeners[i] == listener) return; i++; }
+        PlayerEvent.nPrepare(0);
         PlayerListener[] next = new PlayerListener[listeners.length + 1];
         i = 0;
         while (i < listeners.length) { next[i] = listeners[i]; i++; }
         next[i] = listener;
         listeners = next;
     }
-    public void removePlayerListener(PlayerListener listener) {
+    public synchronized void removePlayerListener(PlayerListener listener) {
         checkOpen();
         int i = 0;
         while (i < listeners.length && listeners[i] != listener) i++;
         if (i == listeners.length) return;
+        PlayerEvent.nPrepare(0);
         PlayerListener[] next = new PlayerListener[listeners.length - 1];
         int j = 0;
         while (j < next.length) { next[j] = listeners[j < i ? j : j + 1]; j++; }
         listeners = next;
     }
-    private void notifyListeners(String event, Object data) {
-        PlayerListener[] snapshot = listeners;
-        int i = 0;
-        while (i < snapshot.length) {
-            try { snapshot[i].playerUpdate(this, event, data); }
-            catch (RuntimeException ignored) { }
-            i++;
-        }
-    }
-    /** Called only by the VM main-thread completion pump, never the audio callback. */
-    public static void dispatchEnd(int endedHandle) {
-        int i = 0;
-        while (i < players.length) {
-            NativePlayer player = players[i];
-            if (player != null && player.handle == endedHandle && player.state == STARTED
-                    && nState(endedHandle) == PREFETCHED) {
-                player.state = PREFETCHED;
-                player.notifyListeners(PlayerListener.END_OF_MEDIA, new Long(nTime(endedHandle)));
-                return;
-            }
-            i++;
-        }
-    }
+    /** Keep the historical entry point; the VM collects original mixer completions. */
+    public static void dispatchEnd(int endedHandle) { PlayerEvent.nPrepare(0); }
     /** VM teardown: release handles and roots without running application callbacks. */
     public static void resetAll() {
         int i = 0;
@@ -185,22 +172,32 @@ public final class NativePlayer implements Player {
         private int level = 100;
         private boolean muted;
         public int setLevel(int value) {
-            checkOpen();
-            int next = value < 0 ? 0 : value > 100 ? 100 : value;
-            if (next != level) {
-                level = next;
-                if (handle != 0) nVolume(handle, muted ? 0 : level);
-                notifyListeners(PlayerListener.VOLUME_CHANGED, this);
+            synchronized (NativePlayer.this) {
+                checkOpen();
+                int next = value < 0 ? 0 : value > 100 ? 100 : value;
+                if (level != next) {
+                    PlayerEvent ticket = PlayerEvent.begin(NativePlayer.this, listeners, PlayerListener.VOLUME_CHANGED);
+                    try {
+                        level = next;
+                        if (handle != 0) nVolume(handle, muted ? 0 : level);
+                        PlayerEvent.commit(ticket, this);
+                    } finally { PlayerEvent.cancelPending(ticket); }
+                }
+                return level;
             }
-            return level;
         }
         public int getLevel() { checkOpen(); return level; }
         public void setMute(boolean value) {
-            checkOpen();
-            if (muted != value) {
-                muted = value;
-                if (handle != 0) nVolume(handle, muted ? 0 : level);
-                notifyListeners(PlayerListener.VOLUME_CHANGED, this);
+            synchronized (NativePlayer.this) {
+                checkOpen();
+                if (muted != value) {
+                    PlayerEvent ticket = PlayerEvent.begin(NativePlayer.this, listeners, PlayerListener.VOLUME_CHANGED);
+                    try {
+                        muted = value;
+                        if (handle != 0) nVolume(handle, muted ? 0 : level);
+                        PlayerEvent.commit(ticket, this);
+                    } finally { PlayerEvent.cancelPending(ticket); }
+                }
             }
         }
         public boolean isMuted() { checkOpen(); return muted; }

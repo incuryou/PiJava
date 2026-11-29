@@ -8,6 +8,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include "array_descriptor.h"
 #include "resource_version.h"
 #include "primitive_buffer_pool.h"
 
@@ -19,7 +20,7 @@ public:
     bool reset(const std::string& descriptor, std::size_t length, PrimitiveBufferPool* pool=nullptr) {
         char kind = 0;
         std::size_t width = 0;
-        if (!parse_descriptor(descriptor, kind, width) ||
+        if (!array_descriptor::parse(descriptor, kind, width) ||
             length > static_cast<std::size_t>(std::numeric_limits<int32_t>::max()) ||
             length > std::numeric_limits<std::size_t>::max() / width ||
             length > bytes_.max_size() / width) {
@@ -131,12 +132,15 @@ public:
     // Raw payload for verification hashing only (read-only).
     const uint8_t* raw_payload() const { return bytes_.data(); }
     const int32_t* int_data() const {
-        return kind_ == 'I' ? reinterpret_cast<const int32_t*>(bytes_.data()) : nullptr;
+        return reinterpret_cast<const int32_t*>(int_bytes_for_read());
     }
     // Short-lived typed read for an owned native copy; never retain across
     // Java allocation/re-entry or hand the borrowed address to a worker.
     const uint8_t* short_bytes_for_read() const {
         return kind_ == 'S' ? bytes_.data() : nullptr;
+    }
+    const uint8_t* int_bytes_for_read() const {
+        return kind_ == 'I' ? bytes_.data() : nullptr;
     }
     // Synchronous primitive bulk write. The caller validates the complete range
     // before borrowing; no pointer may survive Java allocation or re-entry.
@@ -165,53 +169,6 @@ private:
     template <typename T>
     static void store(uint8_t* destination, T value) {
         std::memcpy(destination, &value, sizeof(value));
-    }
-
-    static bool parse_descriptor(const std::string& descriptor, char& kind,
-                                 std::size_t& width) {
-        if (descriptor.size() < 2 || descriptor[0] != '[') return false;
-        std::size_t dimensions = 0;
-        while (dimensions < descriptor.size() && descriptor[dimensions] == '[') {
-            ++dimensions;
-        }
-        if (dimensions > 255 || dimensions == descriptor.size()) return false;
-        const char leaf = descriptor[dimensions];
-        if (leaf == 'L') {
-            if (descriptor.size() < dimensions + 3 || descriptor.back() != ';') {
-                return false;
-            }
-            // A nonempty internal class name consists of nonempty slash-separated
-            // names, with no descriptor punctuation, dots, or embedded NULs.
-            bool segment_empty = true;
-            for (std::size_t i = dimensions + 1; i + 1 < descriptor.size(); ++i) {
-                const char c = descriptor[i];
-                if (c == '.' || c == ';' || c == '[' || c == '\0') return false;
-                if (c == '/') {
-                    if (segment_empty) return false;
-                    segment_empty = true;
-                } else {
-                    segment_empty = false;
-                }
-            }
-            if (segment_empty) return false;
-        } else {
-            if (dimensions + 1 != descriptor.size()) return false;
-            switch (leaf) {
-            case 'Z': case 'B': case 'C': case 'S':
-            case 'I': case 'F': case 'J': case 'D': break;
-            default: return false;
-            }
-        }
-
-        kind = dimensions > 1 || leaf == 'L' ? 'R' : leaf;
-        switch (kind) {
-        case 'Z': case 'B': width = 1; break;
-        case 'C': case 'S': width = 2; break;
-        case 'I': case 'F': case 'R': width = 4; break;
-        case 'J': case 'D': width = 8; break;
-        default: return false;
-        }
-        return true;
     }
 
     std::vector<uint8_t> bytes_;

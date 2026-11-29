@@ -1,0 +1,10 @@
+{
+  "source": "https://github.com/notofonts/noto-cjk",
+  "local_source_sha256": "b76b0433203017ca80401b2ee0dd69350349871c4b19d504c34dbdd80541690a",
+  "face": 0,
+  "subset_sha256": "42e385fb552311e7b206284cd3f65efac5c214636f8e924cfd1e4e206932a4b9",
+  "glyphs": "ASCII printable + \u5c1a\u672a\u6e38\u73a9\u65e5\u671f\u4e0d\u53ef\u7528\u8bb0\u5f55 + U+2014",
+  "renamed_family": "PiJava History",
+  "license": "SIL Open Font License 1.1",
+  "tool": "fontTools 4.61.1"
+}

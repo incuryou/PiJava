@@ -9,6 +9,12 @@
 namespace j2me_present {
 constexpr int output_w=1280,output_h=720,game_w=480,game_h=640,game_x=400,game_y=40,scale=1;
 constexpr size_t canvas_pixels=size_t(output_w)*output_h;
+// Leading, contiguous rows of chrome with the current FPS label painted over
+// its true background. Immutable once handed to the render owner.
+struct FpsBand {
+    uint64_t revision=0;
+    std::vector<uint32_t> pixels;
+};
 inline bool game_rgba(const std::vector<uint8_t>& rgb,int w,int h,std::vector<uint32_t>& out,display_filter::Filter filter=display_filter::Filter::Original){
     if(!logical_screen::valid(w,h)||rgb.size()!=size_t(w)*h*3)return false;
     out.resize(size_t(game_w)*game_h);

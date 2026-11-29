@@ -5,7 +5,8 @@ import argparse,json,zipfile
 p=argparse.ArgumentParser();p.add_argument('fixture_directory',type=Path);a=p.parse_args()
 source=Path(__file__).resolve().parents[1]
 text=(source/'src/platform/switch_host.inc').read_text()
-helpers=text[text.index('static std::string instant_state_path('):text.index('#include "../instant_state.inc"')]
+start=text.index('static std::string instant_state_path(')
+helpers=text[start:text.index('\n}',start)+2]+'\n'
 (source/'build').mkdir(exist_ok=True)
 (source/'build/menu_stat.inc').write_text(helpers)
 root=a.fixture_directory/'sdmc:/switch/j2me';(root/'games').mkdir(parents=True,exist_ok=False);(root/'state').mkdir()

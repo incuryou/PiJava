@@ -92,6 +92,7 @@ static inline std::vector<std::string>& classes_g_classpath() noexcept { return 
 static inline std::unordered_map<std::string, int>& classes_g_class_objects() noexcept { return J2ME_VMS_ROUTE(classes, g_class_objects); }
 static inline LiteralCache& classes_g_literal_cache() noexcept { return J2ME_VMS_ROUTE(classes, g_literal_cache); }
 static inline int& heap_g_alloc_since() noexcept { return J2ME_VMS_ROUTE(heap, g_alloc_since); }
+static inline InterpreterGcState& heap_g_interpreter_gc() noexcept { return J2ME_VMS_ROUTE(heap, g_interpreter_gc); }
 static inline int& heap_g_gc_logs() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_logs); }
 static inline std::vector<char>& heap_g_gc_mark_scratch() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_mark_scratch); }
 static inline std::vector<int>& heap_g_gc_work_scratch() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_work_scratch); }
@@ -102,6 +103,7 @@ static inline uint64_t& heap_g_gc_array_refs_scanned() noexcept { return J2ME_VM
 static inline uint64_t& heap_g_gc_cycles() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_cycles); }
 static inline std::deque<Obj>& heap_g_heap() noexcept { return J2ME_VMS_ROUTE(heap, g_heap); }
 static inline std::vector<int>& heap_g_free() noexcept { return J2ME_VMS_ROUTE(heap, g_free); }
+static inline bool& heap_g_gc_free_slots_vacant() noexcept { return J2ME_VMS_ROUTE(heap, g_gc_free_slots_vacant); }
 static inline std::vector<std::pair<std::vector<Frame>*, JavaThreadContext*>>& heap_g_root_stacks() noexcept { return J2ME_VMS_ROUTE(heap, g_root_stacks); }
 static inline FrameBufferPool<Value>& heap_g_frame_buffer_pool() noexcept { return J2ME_VMS_ROUTE(heap, g_frame_buffer_pool); }
 static inline PrimitiveBufferPool& heap_g_primitive_buffers() noexcept { return J2ME_VMS_ROUTE(heap, g_primitive_buffers); }
@@ -122,6 +124,7 @@ static inline j2me_audio::SwitchAudioSink& platform_g_audio_sink() noexcept { p7
 #endif
 static inline int64_t& platform_g_cpu_window_start_ns() noexcept { return J2ME_VMS_ROUTE(platform, g_cpu_window_start_ns); }
 static inline PresentStats& platform_g_present_stats() noexcept { return J2ME_VMS_ROUTE(platform, g_present_stats); }
+static inline RmsRestoreGuard& platform_g_rms_restore_guard() noexcept { return J2ME_VMS_ROUTE(platform, g_rms_restore_guard); }
 static inline std::string& platform_g_rms_suite() noexcept { return J2ME_VMS_ROUTE(platform, g_rms_suite); }
 static inline bool& platform_g_rms_import_legacy() noexcept { return J2ME_VMS_ROUTE(platform, g_rms_import_legacy); }
 #ifdef __SWITCH__

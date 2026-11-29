@@ -35,7 +35,7 @@ static void cont_configure(){
     log_line("CONT config serial_continuation=1 reference=0 mode=run_to_completion");
 }
 // suite switch / lifecycle reset / restore: all continuations of the old epoch are invalid.
-static void cont_new_epoch(){ ++g_cont.epoch; ++g_cont.epoch_resets; g_cont.pending_seq.clear(); g_cont.last_dispatched_seq=0; g_cont.running.clear(); } // also drops pointers left by a longjmp (die)
+static void cont_new_epoch(){ serial_worker_cancel(); ++g_cont.epoch; ++g_cont.epoch_resets; g_cont.pending_seq.clear(); g_cont.last_dispatched_seq=0; g_cont.running.clear(); } // also drops pointers left by a longjmp (die)
 static void cont_serial_enqueued(size_t queue_size_after){
     if(g_cont.pending_seq.size()+1!=queue_size_after){ g_cont.pending_seq.clear(); ++g_cont.untracked; return; }
     g_cont.pending_seq.push_back({g_cont.next_enqueue++,paint_clock_us()});
@@ -55,10 +55,15 @@ static void cont_run_serial(int ref, size_t queue_size_before_pop){
     if(!m){ c.phase=ContPhase::Completed; ++g_cont.completed; return; }
     c.phase=ContPhase::Running; g_cont.running.push_back(&c);
     const int unhandled_before=current_context().unhandled;
-    c.result=run_event_callback(m,{Value::of_ref(ref)});
+    bool callback_faulted=false;
+    c.result=run_event_callback(m,{Value::of_ref(ref)},CallbackKind::Serial,&callback_faulted);
     g_cont.running.pop_back();
-    if(current_context().unhandled && current_context().unhandled!=unhandled_before){ c.pendingException=current_context().unhandled; c.phase=ContPhase::Faulted; ++g_cont.faulted; }
+    if(callback_faulted){ c.phase=ContPhase::Faulted; ++g_cont.faulted; } // P1: stopped at the serial boundary
+    else if(current_context().unhandled && current_context().unhandled!=unhandled_before){ c.pendingException=current_context().unhandled; c.phase=ContPhase::Faulted; ++g_cont.faulted; }
     else { c.phase=ContPhase::Completed; ++g_cont.completed; }
+    serial_worker_callback_done(c.suiteEpoch,c.enqueueSeq,c.phase==ContPhase::Completed);
+    speed_serial_canvas_done(c.suiteEpoch,c.taskId,c.phase==ContPhase::Completed);
+    forwarded_canvas_done(c.suiteEpoch,c.taskId,c.phase==ContPhase::Completed);
 }
 static void cont_report(){
     log_line("CONT summary serial_created="+std::to_string(g_cont.created)+" completed="+std::to_string(g_cont.completed)+

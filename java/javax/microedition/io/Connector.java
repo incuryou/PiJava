@@ -23,7 +23,7 @@ public class Connector {
             throw new IllegalArgumentException("Invalid connection mode");
         if (name.indexOf(':') <= 0)
             throw new IllegalArgumentException("Connection name requires a protocol");
-        if (name.startsWith("sms://")) return javax.wireless.messaging.OfflineSmsConnection.open(name, mode);
+        if (isSmsUrl(name)) return javax.wireless.messaging.OfflineSmsConnection.open(name, mode);
         // No transport handler exists for other protocols.
         throw new ConnectionNotFoundException(name);
     }
@@ -48,6 +48,10 @@ public class Connector {
     }
     private static void checkName(String name) {
         if (name == null || name.length() == 0) throw new IllegalArgumentException("Invalid connection name");
+    }
+    /** True when the URI starts with sms:// ignoring ASCII case (M1). */
+    public static boolean isSmsUrl(String name) {
+        return name != null && name.length() >= 6 && name.substring(0, 6).equalsIgnoreCase("sms://");
     }
     private static native InputStream openStream(String name);
     /** VM-internal (0.2.107): logs one SMSSKIP line; the SMS/payment is treated as sent. */

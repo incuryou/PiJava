@@ -47,7 +47,9 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
     const std::string record(buffer, size);
     const bool legacy = record.compare(0, 12, "J2ME_MENU 1\n") == 0;
     const bool version3 = record.compare(0, 12, "J2ME_MENU 3\n") == 0;
-    const std::string prefix = legacy ? "J2ME_MENU 1\nbezel=" : version3 ? "J2ME_MENU 3\nbezel=" : "J2ME_MENU 2\nbezel=";
+    const bool version4 = record.compare(0, 12, "J2ME_MENU 4\n") == 0;
+    const std::string prefix = legacy ? "J2ME_MENU 1\nbezel=" : version3 ? "J2ME_MENU 3\nbezel=" :
+        version4 ? "J2ME_MENU 4\nbezel=" : "J2ME_MENU 2\nbezel=";
     const int record_count = legacy ? 7 : bezel_count;
     if (record.compare(0, prefix.size(), prefix) != 0) return false;
     const std::size_t bezel_end = record.find('\n', prefix.size());
@@ -65,6 +67,17 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
     const std::string fps=suffix.substr(0,11);
     if (fps != "show_fps=0\n" && fps != "show_fps=1\n") return false;
     std::string extra=suffix.substr(11);
+    int speed = out.default_speed;
+    if (version4) {
+        const auto start = extra.rfind("\nspeed=");
+        if (start == std::string::npos) return false;
+        const auto value = extra.substr(start + 7);
+        if (value == "0\n") speed = 0;
+        else if (value == "30\n") speed = 30;
+        else if (value == "60\n") speed = 60;
+        else return false;
+        extra.resize(start + 1);
+    }
     if(version3){
         // Accept the retired V3 field, but discard it; the feature no longer exists.
         constexpr size_t length=10;
@@ -101,6 +114,7 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
     loaded.show_fps = fps == "show_fps=1\n";
     loaded.filter = filter;
     loaded.rotation = rotation;
+    loaded.default_speed = speed;
     out = loaded;
     return true;
 }
@@ -109,12 +123,13 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
 
 // Only a missing main file can recover the previous complete snapshot.
 // Malformed, future-version, or unreadable main files preserve the caller.
-inline bool load_settings(const std::string& path, Settings& out) {
+inline bool load_settings(const std::string& path, Settings& out, bool allow_missing = false) {
     if (path.empty() || path.find('\0') != std::string::npos) return false;
     bool missing = false;
     if (settings_detail::read_settings_file(path, out, missing)) return true;
     if (!missing) return false;
-    return settings_detail::read_settings_file(path + ".previous", out, missing);
+    if (settings_detail::read_settings_file(path + ".previous", out, missing)) return true;
+    return allow_missing && missing;
 }
 
 // POSIX replacement is atomic. FAT/libnx can report EEXIST instead: journal
@@ -172,14 +187,22 @@ inline bool save_record(const std::string& path, const std::string& record) {
     return true;
 }
 
-inline bool save_settings(const std::string& path, const Settings& settings) {
+inline bool save_settings(const std::string& path, const Settings& settings, bool global_defaults = false) {
     if (settings.bezel < 0 || settings.bezel >= bezel_count || !display_filter::valid(settings.filter) || settings.rotation < 0 || settings.rotation >= 4) return false;
-    std::string record = "J2ME_MENU 2\nbezel=" +
+    if (global_defaults && settings.default_speed != 0 && settings.default_speed != 30 && settings.default_speed != 60) return false;
+    std::string record = std::string(global_defaults ? "J2ME_MENU 4\nbezel=" : "J2ME_MENU 2\nbezel=") +
         std::to_string(settings.bezel==0?j2me_present::adaptive_bezel:settings.bezel) + "\nshow_fps=" +
         (settings.show_fps ? "1\n" : "0\n");
-    if(settings.filter!=display_filter::Filter::Original || settings.rotation != 0)record+="filter="+std::to_string(int(settings.filter))+"\n";
+    if(global_defaults || settings.filter!=display_filter::Filter::Original || settings.rotation != 0)record+="filter="+std::to_string(int(settings.filter))+"\n";
     if (settings.rotation != 0) record += "rotation=" + std::to_string(settings.rotation) + "\n";
+    if (global_defaults) record += "speed=" + std::to_string(settings.default_speed) + "\n";
     return save_record(path, record);
 }
+
+inline bool record_missing(const std::string& path) {
+    using namespace settings_detail;
+    return file_status(path)==FileStatus::missing && file_status(path+".previous")==FileStatus::missing;
+}
+
 
 } // namespace host_menu

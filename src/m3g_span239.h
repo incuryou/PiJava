@@ -56,13 +56,31 @@ struct TextureBatch {
 };
 static bool level(int ref, ArrayStorage* target, Level& out, int& reason) {
     if(!exact_class(ref,"javax/microedition/m3g/Image2D")) {reason=Callback;return false;}
-    int pot;
-    if(!m3g_int(ref,"width","I",out.w)||!m3g_int(ref,"height","I",out.h)||
-       !m3g_int(ref,"widthShift","I",out.shift)||!m3g_int(ref,"isPOT","Z",pot))return false;
+    const auto& image=VMS_HEAP(g_heap)[ref];
+    auto& slots=VMS_CL(g_classes)[image.cls].m3g_image_slots;
+    if(slots.last==-2){
+        auto instance_slot=[&](const char* name,const char* desc){
+            auto* field=find_field(image.cls,name,desc);
+            return field&&!field->is_static?field->slot:-1;
+        };
+        slots.width=instance_slot("width","I");
+        slots.height=instance_slot("height","I");
+        slots.shift=instance_slot("widthShift","I");
+        slots.pot=instance_slot("isPOT","Z");
+        slots.pixels=instance_slot("image","[I");
+        const auto bounds=std::minmax({slots.width,slots.height,slots.shift,slots.pot,slots.pixels});
+        slots.last=bounds.first<0?-1:bounds.second;
+    }
+    const auto& fields=image.fields;
+    if(slots.last<0||size_t(slots.last)>=fields.size())return false;
+    out.w=fields[slots.width].i;
+    out.h=fields[slots.height].i;
+    out.shift=fields[slots.shift].i;
+    const int pot=fields[slots.pot].i;
     // Same conservative domain as the s1 texture island; larger images fall back.
     if(out.w<1||out.h<1||out.w>1024||out.h>1024)return false;
     if(pot&&(out.shift<0||out.shift>10||(1<<out.shift)!=out.w))return false;
-    out.pixels=m3g_array(m3g_ref(ref,"image","[I"),"[I",size_t(out.w)*out.h);
+    out.pixels=m3g_array(fields[slots.pixels].ref,"[I",size_t(out.w)*out.h);
     if(!out.pixels)return false;
     if(out.pixels==target){reason=Alias;return false;}
     return true;

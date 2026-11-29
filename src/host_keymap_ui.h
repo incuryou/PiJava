@@ -1,6 +1,7 @@
 #pragma once
 #include "host_keymap.h"
 #include "host_pro_controller.h"
+#include "host_speed.h"
 #include <cmath>
 
 namespace host_keymap {
@@ -61,14 +62,54 @@ inline void footer(uint32_t* f,size_t pitch,
 inline void render_tabs(uint32_t* f,size_t pitch,Page page,
                         const host_menu::CenteredText& center) {
     using host_menu::color;using host_menu::rect;
-    const int starts[]={49,267,525};
-    const char* names[]={"存档与退出","修改按键映射","内存修改"};
+    const int starts[]={49,267,485,743};
+    const char* names[]={"存档与退出","本游戏设置","修改按键映射","内存修改"};
     rect(f,pitch,0,0,1280,82,color(0xffffff));
     rect(f,pitch,starts[int(page)]-17,27,5,30,color(0xc81e41));
-    if(center)for(int i=0;i<3;++i){int w=host_menu::text_advance(names[i],29);
+    if(center)for(int i=0;i<int(Page::Count);++i){int w=host_menu::text_advance(names[i],29);
         center(starts[i]+w/2,42,names[i],int(page)==i?color(0x26313e):color(0x718094),29,w);}
     prompt(f,pitch,1080,42,"L",30,center);prompt(f,pitch,1122,42,"R",30,center);
     if(center)center(1191,42,"切换页面",color(0x718094),18,92);
+}
+inline void render_page_background(uint32_t* f,size_t pitch,Page page,const host_menu::CenteredText& center) {
+    host_menu::rect(f,pitch,0,0,1280,720,host_menu::color(0xf2f4f7));
+    render_tabs(f,pitch,page,center);
+    host_menu::rect(f,pitch,32,625,1216,1,host_menu::color(0xdfe4eb));
+}
+inline void render_action_card(uint32_t* f,size_t pitch,int y,int height,bool selected,
+                               const char* title,const char* value,const host_menu::Text& text) {
+    using host_menu::color;
+    const auto red=color(0xc81e41);
+    rounded(f,pitch,260,y+4,760,height,12,color(0xe4e9ee));
+    rounded(f,pitch,260,y,760,height,12,selected?red:color(0xcbd4df));
+    rounded(f,pitch,262,y+2,756,height-4,10,selected?color(0xfff6f8):color(0xffffff));
+    if(selected)rounded(f,pitch,275,y+(height-42)/2,4,40,2,red);
+    if(text) {
+        text(297,y+13,title,selected?red:color(0x26313e),26,686);
+        text(297,y+49,value,color(0x718094),17,686);
+    }
+}
+inline void render_game_settings(uint32_t* f,size_t pitch,const Editor& editor,
+                                 const host_menu::Settings& effective,int speed,
+                                 const host_menu::Text& text,const host_menu::CenteredText& center,
+                                 const TextRight& right={},bool display_readable=true) {
+    if(!f||pitch<1280)return;
+    using host_menu::color;
+    render_page_background(f,pitch,Page::GameSettings,center);
+    if(text) {
+        const bool has_note=!editor.game_settings_note.empty();
+        const auto note=has_note?editor.game_settings_note:
+            (display_readable?"更改后对当前游戏生效":"游戏显示配置无法读取");
+        const bool error=has_note?editor.game_settings_error:!display_readable;
+        text(260,108,note,color(error?0xc81e41:has_note?0x208351:0x718094),17,845);
+        text(260,151,"当前游戏设置",color(0x718094),18,845);
+    }
+    const char* names[]={"遮罩","滤镜","画面旋转","运行速度","显示帧率"};
+    const char* values[]={host_menu::bezel_name(effective.bezel),display_filter::name(effective.filter),
+        host_menu::rotation_name(effective.rotation),host_speed::label(speed),effective.show_fps?"开启":"关闭"};
+    for(int i=0;i<int(GameSetting::Count);++i)
+        render_action_card(f,pitch,191+i*85,76,i==int(editor.game_setting),names[i],values[i],text);
+    footer(f,pitch,{{"A","更改并保存"},{"B","返回游戏"}},text,center,right);
 }
 inline void render(uint32_t* f,size_t pitch,const Editor& e,
                    const host_menu::Text& text,const host_menu::CenteredText& center,const TextRight& right={},host_pro::Preview* preview=nullptr,host_controller::InkMeasure ink_measure=nullptr) {
@@ -76,31 +117,33 @@ inline void render(uint32_t* f,size_t pitch,const Editor& e,
     if(!f||pitch<1280)return;
     using host_menu::rect;using host_menu::color;
     const auto ink=color(0x26313e),muted=color(0x718094),red=color(0xc81e41),line=color(0xcbd4df),white=color(0xffffff);
-    rect(f,pitch,0,0,1280,720,color(0xf2f4f7));
-    render_tabs(f,pitch,e.page,center);
-    rect(f,pitch,32,625,1216,1,color(0xdfe4eb));
+    render_page_background(f,pitch,e.page,center);
     if(saves) {
         if(text) {
             const bool neutral=e.save_note.empty() || e.save_note_neutral;
-            text(260,108,e.save_note.empty()?"删除存档、退出游戏前会再次确认":e.save_note,
+            text(260,108,e.save_note.empty()?"读取、删除存档、退出游戏前会再次确认":e.save_note,
                  neutral?muted:e.save_note_error?red:color(0x208351),17,845);
             text(260,151,"当前游戏操作",muted,18,845);
         }
-        const char* titles[]={"保存即时存档","删除即时存档","退出游戏"};
-        const char* subtitles[]={"保存当前游戏进度","删除当前游戏的即时存档","退出到游戏列表"};
-        for(int i=0;i<3;++i) {
-            int y=191+i*106;bool selected=i==e.save_selection;
-            rounded(f,pitch,260,y+4,760,84,12,color(0xe4e9ee));
-            rounded(f,pitch,260,y,760,84,12,selected?red:color(0xcbd4df));
-            rounded(f,pitch,262,y+2,756,80,10,selected?color(0xfff6f8):white);
-            if(selected)rounded(f,pitch,275,y+21,4,40,2,red);
-            if(text){text(297,y+13,titles[i],selected?red:ink,26,686);text(297,y+49,subtitles[i],muted,17,686);}
-        }
+        const char* titles[]={"保存即时存档","读取即时存档","删除即时存档","退出游戏"};
+        const char* subtitles[]={"保存当前游戏进度","退出当前游戏后恢复已保存进度","删除当前游戏的即时存档","退出到游戏列表"};
+        for(int i=0;i<4;++i)
+            render_action_card(f,pitch,191+i*106,84,i==e.save_selection,titles[i],subtitles[i],text);
         if(e.pending!=Pending::None) {
             for(int y=82;y<625;++y)for(int x=0;x<1280;++x)blend(f[size_t(y)*pitch+x],color(0x15202b),104);
-            rounded(f,pitch,380,274,520,156,16,white);
-            if(text){text(416,303,e.pending==Pending::Delete?"删除当前游戏的即时存档？":"退出当前游戏？",ink,26,448);
-                text(416,359,e.pending==Pending::Delete?"删除后将无法继续此即时存档。":"尚未保存的游戏进度将丢失。",muted,17,448);}
+            const bool loading=e.pending==Pending::Load;
+            rounded(f,pitch,loading?300:380,loading?244:274,loading?680:520,loading?216:156,16,white);
+            if(text){
+                if(loading){
+                    text(336,273,"读取当前游戏的即时存档？",ink,26,608);
+                    text(336,320,"将先退出当前游戏，再读取即时存档。",muted,17,608);
+                    text(336,353,"未保存进度将丢失；读取失败会停留在游戏列表。",muted,17,608);
+                    text(336,394,"正常退出可能更新磁盘存档，即时存档不会回退。",muted,17,608);
+                }else{
+                    text(416,303,e.pending==Pending::Delete?"删除当前游戏的即时存档？":"退出当前游戏？",ink,26,448);
+                    text(416,359,e.pending==Pending::Delete?"删除后将无法继续此即时存档。":"尚未保存的游戏进度将丢失。",muted,17,448);
+                }
+            }
         }
         footer(f,pitch,{{"A","确认"},{"B",e.pending==Pending::None?"返回":"取消"}},text,center,right);
         return;

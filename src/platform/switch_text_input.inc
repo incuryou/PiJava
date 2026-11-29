@@ -26,19 +26,21 @@ static bool try_game_text_input(u64 down,u64 held,bool& focus_paused) {
     if(!(down&~g_keymap_blocked&HidNpadButton_A)||(down&HidNpadButton_B)||VMS_PLAT(g_host_paused)||VMS_PLAT(g_exit_sheet)||g_keymap_editor.open)return false;
     game_text::Target before,target;
     if(!game_text::capture(before))return false;
-    host_freeze236(true);
+    history_suspend();
+    const bool handed_off=freeze_game_keys(0);
     // Releasing held game keys can invoke Java and change the visible screen.
     if(!VMS_PLAT(g_host_frozen236)||!game_text::capture(target)||
        !(before.screen==target.screen)||!(before.field==target.field)||
        before.canvas_slot!=target.canvas_slot||!(before.canvas_buffer==target.canvas_buffer)||
        !(before.canvas_bytes==target.canvas_bytes)) {
         if(VMS_PLAT(g_host_frozen236)&&!focus_paused)host_freeze236(false);
-        g_keymap_tracker.clear();g_keymap_blocked|=held;return true;
+        if(handed_off)block_game_keys(held);
+        return true;
     }
     SwkbdConfig keyboard{};
     const Result created=swkbdCreate(&keyboard,0);
     if(R_FAILED(created)) {
-        if(appletGetFocusState()!=AppletFocusState_InFocus){focus_paused=true;return true;}
+        if(appletGetFocusState()!=AppletFocusState_InFocus){focus_paused=true;block_game_keys(~u64(0));return true;}
         if(!focus_paused)host_freeze236(false);
         log_line("TEXTINPUT unavailable=1 fallback=keypad");return false;
     }
@@ -59,15 +61,13 @@ static bool try_game_text_input(u64 down,u64 held,bool& focus_paused) {
     g_text_input_single_bmp_name=config.single_bmp_name;
     swkbdConfigSetStringLenMin(&keyboard,0);swkbdConfigSetStringLenMax(&keyboard,g_text_input_max);
     swkbdConfigSetTextCheckCallback(&keyboard,check_game_text);
-    g_keymap_tracker.clear();
     log_line("TEXTINPUT open schema=1 kind="+std::string(target.canvas_slot>=0?"canvas_name":"midp")+
              " keyboard="+std::to_string(int((mode==2||mode==5)?SwkbdType_NumPad:SwkbdType_All))+" max="+std::to_string(g_text_input_max));
     char answer[4096]{};
     const Result result=swkbdShow(&keyboard,answer,sizeof answer);
     swkbdClose(&keyboard);g_text_input_max=g_text_input_constraints=0;
     g_text_input_single_bmp_name=false;
-    g_keymap_tracker.clear();
-    g_keymap_blocked=~u64(0); // Applet dismissal keys must be released first.
+    block_game_keys(~u64(0)); // Applet dismissal keys must be released first.
     if(R_SUCCEEDED(result)) {
         g_pending_game_text.accepted=true;g_pending_game_text.target=std::move(target);
         g_pending_game_text.value=answer;

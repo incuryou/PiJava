@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include "menu_io.h"
 namespace j2melog {
 static std::string g_path;
 static std::atomic<uint64_t> g_bytes{0},g_failures{0};
@@ -18,7 +19,7 @@ static uint64_t g_shed=0,g_shed_reported=0,g_fault_at=0;
 static constexpr uint64_t kSoftBudget=24ull<<20;
 static bool key(const std::string& m){
     static const char* const k[]={"BOOT","==== BOOT","LAUNCH","JAR ","SPEED ","P1END","P1STAT","P1FRAME","P1LASTEND","P7COUNT","P7GC_STATS","P7PRESENT",
-        "P7AUDIO_STATS","P7WORKER","P8CAUGHT","P8ENABLE","P8FRAME","P86GFX","P86WAKE","LIFECYCLE","SHEET","EX ","JAVA ","exit","LOG","RENDER","SAVE","LOAD","J2S","CITYEND","P1EVENT schema=1","LOGCOST","LOGRECOVER","LOGASYNC","LOGDROP","DIAG","P1CAUGHT","THREAD "};
+        "P7AUDIO_STATS","P7WORKER","P8CAUGHT","P8ENABLE","P8FRAME","P86GFX","P86WAKE","LIFECYCLE","SHEET","EX ","JAVA ","exit","LOG","RENDER","SAVE","LOAD","J2S","CITYEND","P1EVENT schema=1","LOGCOST","LOGRECOVER","LOGASYNC","LOGDROP","DIAG","P1CAUGHT","THREAD ","GCWARN","INPUTDROP","FIELDRESOLVE","CALLBACK_FAULT"};
     for(const char* p:k)if(m.rfind(p,0)==0){
         if(p[0]=='P'&&p[1]=='1'&&p[2]=='E'&&p[3]=='V')return m.find(" launch begin ")!=std::string::npos||m.find(" worker finish ")!=std::string::npos||m.find(" first_live_to_zero")!=std::string::npos;
         return true;}
@@ -42,6 +43,7 @@ static std::deque<Item> g_q;
 static std::atomic<uint64_t> g_drops{0};
 static uint64_t g_drops_reported=0;
 static bool g_stop=false,g_started=false,g_sync=false;
+static std::atomic<bool> g_hold_disk{false};
 // Protected by g_mu. "Processed" does not assert successful writes. Failed
 // flushes still complete requests (so shutdown cannot spin), but drain fails.
 static uint64_t g_enqueued=0,g_processed=0,g_flush_request=0,g_flush_target=0,g_flush_ack=0;
@@ -55,7 +57,7 @@ static std::thread g_thr;
 static bool write_raw(const std::string& line,bool flush){
     auto& o=VMS_PLAT(g_log);
     if(!o.is_open()&&g_path.empty())return false;
-    if(o){ o<<line<<"\n"; if(flush)o.flush(); }
+    if(o){ o<<line<<"\n"; if(flush)o.flush(); menu_io::note(menu_io::Source::Log,'w',line.size()+1); }
     if(g_fault_at&&g_bytes>=g_fault_at){g_fault_at=0;o.setstate(std::ios::badbit);}
     if(o){ g_bytes+=line.size()+1; return true; }
     const int e=errno; ++g_failures;g_io_uncertain.store(true,std::memory_order_relaxed);
@@ -70,7 +72,7 @@ static bool write_raw(const std::string& line,bool flush){
 
 static bool flush_raw(){
     auto& stream=VMS_PLAT(g_log);
-    if(stream.is_open()){stream.flush();if(stream)return true;}
+    if(stream.is_open()){stream.flush();if(stream){menu_io::note(menu_io::Source::Log,'w',0);return true;}}
     ++g_failures;g_io_uncertain.store(true,std::memory_order_relaxed);return false;
 }
 static bool enabled(){return !g_path.empty()||((!g_started||g_sync)&&VMS_PLAT(g_log).is_open());}
@@ -88,8 +90,10 @@ static void writer_body(){
         bool stopping=false;
         {
             std::unique_lock<std::mutex> lk(g_mu);
-            g_cv.wait_for(lk,std::chrono::milliseconds(200),[]{return g_stop||!g_q.empty()||g_flush_request>g_flush_ack;});
+            g_cv.wait_for(lk,std::chrono::milliseconds(200),[]{return g_stop||(!g_hold_disk.load(std::memory_order_relaxed)&&(!g_q.empty()||g_flush_request>g_flush_ack));});
             stopping=g_stop;
+            // Browse hold: keep lines in memory (queue), flush when idle or stopping.
+            if(!stopping&&g_hold_disk.load(std::memory_order_relaxed))continue;
             while(!g_q.empty()&&batch.size()<64){ batch.push_back(std::move(g_q.front())); g_q.pop_front(); }
         }
         bool has_key=false;
@@ -138,6 +142,13 @@ static void start_writer(){
 #endif
 }
 
+static void hold_disk(bool hold){
+    g_hold_disk.store(hold,std::memory_order_relaxed);
+    if(!hold)g_cv.notify_one();
+}
+static bool disk_held(){return g_hold_disk.load(std::memory_order_relaxed);}
+static size_t queued(){std::lock_guard<std::mutex> lk(g_mu);return g_q.size();}
+
 static void enqueue(std::string line,bool is_key){
     if(g_sync||!g_started){ write_raw(line,is_key); return; }
     const bool is_fault=fault_line(line);
@@ -147,11 +158,12 @@ static void enqueue(std::string line,bool is_key){
         for(auto it=g_q.begin();it!=g_q.end();++it)if(!it->key&&!it->fault){count_drop(*it);g_q.erase(it);return true;}
         return false;
     };
-    while(g_q.size()>=kQueueCap){
+    const size_t cap=g_hold_disk.load(std::memory_order_relaxed)?size_t(16384):kQueueCap;
+    while(g_q.size()>=cap){
         if(is_key){ if(!drop_one_hf()) break; }
         else { if(!drop_one_hf()){count_drop(Item{line,false,0,false});return;} }
     }
-    if(g_q.size()>=kQueueCap){ // queue is all keys
+    if(g_q.size()>=cap){ // queue is all keys
         if(!is_key){count_drop(Item{line,false,0,false});return;}
         auto victim=std::find_if(g_q.begin(),g_q.end(),[](const Item& item){return !item.fault;});
         if(victim==g_q.end()){
@@ -177,6 +189,7 @@ static void shutdown(){
     if(g_sync){flush_raw();g_started=false;g_stop=false;return;}
     {
         std::unique_lock<std::mutex> lk(g_mu);
+        g_hold_disk.store(false,std::memory_order_relaxed);
         g_stop=true; g_cv.notify_one();
     }
 #ifdef __SWITCH__

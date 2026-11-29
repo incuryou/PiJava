@@ -6,7 +6,7 @@
  VMS_NATIVE_ACCESSOR(g_index_key_epoch, uint64_t) VMS_NATIVE_ACCESSOR(g_library_leaf_calls, uint64_t)
 enum LibraryClass : uint8_t { LibUnknown,LibHashtable,LibCharacter,LibInteger,LibLong,LibByte,LibShort,LibBoolean,LibByteArrayStream,LibDataStream,LibString,LibVector };
 static_assert(LibString==j2me_runtime::ScalarKey::string_kind,"reviewed String key kind");
-enum LibraryIntrinsic : uint8_t { LibNone,LibFind,LibEquals,LibScalarValue,LibVectorSize,LibVectorGet,LibVectorSet };
+enum LibraryIntrinsic : uint8_t { LibNone,LibFind,LibEquals,LibScalarValue,LibVectorSize,LibVectorGet,LibVectorSet,LibStringDefaultBytes };
 static void bind_library_layout(int cid,const std::vector<uint8_t>& bytes){
 #if J2ME_OPT_LIBRARY_INDEX
     auto& c=VMS_CL(g_classes)[cid];
@@ -33,8 +33,15 @@ static void bind_library_layout(int cid,const std::vector<uint8_t>& bytes){
 }
 static int library_intrinsic_kind(const Method* method){
 #if J2ME_OPT_LIBRARY_INDEX
-    if(!method||method->native||(method->flags&0x0008))return LibNone;
+    if(!method||(method->flags&0x0008))return LibNone;
     const int kind=VMS_CL(g_classes)[method->class_id].trusted_library;
+    if(method->native){
+#if J2ME_OPT_ASCII_SCAN
+        if(kind==LibString && !(method->flags&0x0020) && method->name=="getBytes" && method->desc=="()[B")
+            return LibStringDefaultBytes;
+#endif
+        return LibNone;
+    }
     if(kind==LibVector){
         if(!(method->flags&0x0020))return LibNone;
         if(method->name=="size"&&method->desc=="()I")return LibVectorSize;
@@ -76,46 +83,70 @@ static bool library_scalar_key(int ref,j2me_runtime::ScalarKey& key){
     key.kind=c.trusted_library;key.value=c.trusted_library==LibLong?uint64_t(value.l):uint32_t(value.i);key.text={};
     o.indexed_key=true;return true;
 }
-static bool library_intrinsic_dispatch(int kind,const Method* method,Value* args,Value& result){
+static bool library_intrinsic_dispatch(int kind,const Method* method,Value* args,Value& result,bool existing_monitor_only=false){
 #if J2ME_OPT_LIBRARY_INDEX
     const int self=args[0].ref;
     if(self<=0||size_t(self)>=VMS_HEAP(g_heap).size()||VMS_HEAP(g_heap)[self].cls!=method->class_id)return false;
     const auto& cls=VMS_CL(g_classes)[method->class_id];
+#if J2ME_OPT_ASCII_SCAN
+    if(kind==LibStringDefaultBytes){
+        if(existing_monitor_only || cls.trusted_library!=LibString || cls.init_state!=2 ||
+           VMS_HEAP(g_heap)[self].is_array || args[0].i || args[0].l || args[0].is_long)return false;
+        const int ref=copy_ascii_string_bytes(self);
+        if(!ref)return false;
+        result=Value::of_ref(ref);
+        ++VMS_NATIVE(g_library_leaf_calls);
+        return true;
+    }
+#endif
     if(kind==LibVectorSize||kind==LibVectorGet||kind==LibVectorSet){
         if(cls.trusted_library!=LibVector||cls.init_state!=2||VMS_HEAP(g_heap)[self].is_array||args[0].i||args[0].l||args[0].is_long)return false;
-        // A contended call must create the ordinary Java callee frame. Its
-        // existing initialization/monitor entry preserves blocking and retry
-        // PCs, including exception paths, without a second native protocol.
-        auto locked=VMS_EXEC(g_monitors).find(self);
-        if(locked!=VMS_EXEC(g_monitors).end()&&locked->second.owner&&locked->second.owner!=&current_context())return false;
         const auto& fields=VMS_HEAP(g_heap)[self].fields;
-        if(cls.library_keys_slot<0||cls.library_count_slot<0||
-           size_t(cls.library_keys_slot)>=fields.size()||size_t(cls.library_count_slot)>=fields.size())return false;
-        const auto& data_value=fields[cls.library_keys_slot];const auto& count_value=fields[cls.library_count_slot];
-        if(data_value.i||data_value.l||data_value.is_long||count_value.ref||count_value.l||count_value.is_long)return false;
-        const int data=data_value.ref,count=count_value.i;
-        if(data<=0||size_t(data)>=VMS_HEAP(g_heap).size()||count<0)return false;
-        auto& array=VMS_HEAP(g_heap)[data];
-        if(!array.is_array||array.array_desc!="[Ljava/lang/Object;"||!array.elems.references()||size_t(count)>array.elems.size())return false;
-        const int index=kind==LibVectorGet?args[1].i:kind==LibVectorSet?args[2].i:0;
-        if(kind!=LibVectorSize&&(index<0||index>=count))return false;
-        if(kind!=LibVectorSize){const auto& value=args[kind==LibVectorGet?1:2];if(value.ref||value.l||value.is_long)return false;}
+        if(cls.library_count_slot<0||size_t(cls.library_count_slot)>=fields.size())return false;
+        const auto& count=fields[cls.library_count_slot];
+        if(count.ref||count.l||count.is_long||count.i<0)return false;
         auto valid_ref=[](int ref){
             if(!ref)return true;
             if(ref<0||size_t(ref)>=VMS_HEAP(g_heap).size())return false;
             const auto& obj=VMS_HEAP(g_heap)[ref];
             return obj.is_array||(obj.cls>=0&&size_t(obj.cls)<VMS_CL(g_classes).size());
         };
-        if(kind==LibVectorGet&&!valid_ref(array.elems.get(index).ref))return false;
-        if(kind==LibVectorSet&&(args[1].i||args[1].l||args[1].is_long||!valid_ref(args[1].ref)))return false;
-        // One host executor and no callback, Java allocation or safepoint between
-        // this free/owned observation and exit. Reentrant depth is balanced by
-        // the same monitor functions used by ordinary Java invocations.
-        if(!monitor_enter(self))return false;
-        if(kind==LibVectorSize)result=Value::of_i(count);
-        else if(kind==LibVectorGet)result=array.elems.get(index);
-        else array.elems.set(index,args[1]);
-        monitor_exit(self);++VMS_NATIVE(g_library_leaf_calls);return true;
+        // The pinned size() bytecode only reads elementCount.
+        ArrayStorage* elements=nullptr;
+        int index=0;
+        if(kind!=LibVectorSize){
+            if(cls.library_keys_slot<0||size_t(cls.library_keys_slot)>=fields.size())return false;
+            const auto& data=fields[cls.library_keys_slot];
+            if(data.i||data.l||data.is_long||data.ref<=0||size_t(data.ref)>=VMS_HEAP(g_heap).size())return false;
+            auto& array=VMS_HEAP(g_heap)[data.ref];
+            if(!array.is_array||array.array_desc!="[Ljava/lang/Object;"||!array.elems.references()||size_t(count.i)>array.elems.size())return false;
+            const auto& pos=args[kind==LibVectorGet?1:2];index=pos.i;
+            if(pos.ref||pos.l||pos.is_long||index<0||index>=count.i)return false;
+            if(kind==LibVectorSet&&(args[1].i||args[1].l||args[1].is_long||!valid_ref(args[1].ref)))return false;
+            elements=&array.elems;
+        }
+        // A compiled region may reuse, but never create, a monitor. Contention
+        // returns to Java at the invoke PC without blocking the caller here.
+        auto& monitors=VMS_EXEC(g_monitors);
+        auto locked=monitors.find(self);
+        const bool created=locked==monitors.end();
+        if(created){
+            if(existing_monitor_only)return false;
+            locked=monitors.try_emplace(self).first;
+        }
+        auto& monitor=locked->second;
+        if(!monitor.try_enter(current_context()))return false;
+        if(kind==LibVectorSize)result=Value::of_i(count.i);
+        else if(kind==LibVectorGet){
+            const auto element=elements->get(index);
+            if(!valid_ref(element.ref)){
+                monitor.release_owned();
+                if(created)monitors.erase(locked);
+                return false;
+            }
+            result=element;
+        }else elements->set(index,args[1]);
+        monitor.release_owned();++VMS_NATIVE(g_library_leaf_calls);return true;
     }
     if(kind==LibFind){
         // Null/custom keys follow the original Java method and exception order.
@@ -144,7 +175,7 @@ static bool library_intrinsic_dispatch(int kind,const Method* method,Value* args
         result=cls.trusted_library==LibLong?Value::of_l(v.l):Value::of_i(v.i);++VMS_NATIVE(g_library_leaf_calls);return true;
     }
 #else
-    (void)kind;(void)method;(void)args;(void)result;
+    (void)kind;(void)method;(void)args;(void)result;(void)existing_monitor_only;
 #endif
     return false;
 }

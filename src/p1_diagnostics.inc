@@ -20,6 +20,7 @@ struct P1Diagnostics {
     uint64_t serial_enqueues=0,serial_dispatches=0;
     uint64_t pending_first_id=0,started_first_id=0,completed_first_id=0,presented_first_id=0,coalesced_requests=0;
     uint64_t draw_id=0,present_draw_id=0;
+    ResourceKey draw_canvas{}; // Canvas belonging to draw_id; a ticket only after this draw was presented.
     uint64_t request_id=0,start_id=0,completed_id=0,present_id=0,present_count=0,duplicate_present=0,paint_requests=0;
     uint64_t paint_count=0,paint_sum=0,paint_max=0,hist[13]{};
 } ; VMS_DIAG_ACCESSOR(g_p1, P1Diagnostics)
@@ -147,8 +148,9 @@ static void gc_safepoint_report();
 static void sched_core_report();
 static void snapshot_check_report();
 static void p23_report();
+static void callback_boundary_report();
 static void p1_report(){
-    s0_report();cont_report();native_roots_report();gc_safepoint_report();sched_core_report();snapshot_check_report();p23_report();
+    s0_report();cont_report();callback_boundary_report();native_roots_report();gc_safepoint_report();sched_core_report();snapshot_check_report();p23_report();
     city_diag_report();
     if(!VMS_DIAG(g_p1).enabled)return;
     p1_flush("window");

@@ -1,0 +1,225 @@
+#pragma once
+#include "pinyin_data.h"
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <numeric>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace menu_sort {
+enum class Order {Default=0,Recent=1,Playtime=2,Name=3};
+inline Order next(Order value){return Order((int(value)+1)%4);}
+inline bool needs_history(Order value){return value==Order::Recent||value==Order::Playtime;}
+inline const char* name(Order value){
+    switch(value){case Order::Recent:return "最近游玩";case Order::Playtime:return "游玩时间";case Order::Name:return "游戏名称";default:return "默认";}
+}
+struct Key {bool available=false,played=false;int64_t last_utc=0;uint64_t elapsed_ms=0;bool retry=false;};
+inline bool equal(const Key&a,const Key&b){return a.available==b.available&&a.played==b.played&&a.last_utc==b.last_utc&&a.elapsed_ms==b.elapsed_ms;}
+inline unsigned char fold(unsigned char c){return c>='A'&&c<='Z'?c+('a'-'A'):c;}
+inline bool digit(unsigned char c){return c>='0'&&c<='9';}
+
+// Decode one Unicode code point from UTF-8. Invalid sequences contribute a
+// single byte so comparison stays total and locale-independent.
+inline uint32_t next_cp(const std::string& s,size_t& i){
+    if(i>=s.size())return 0;
+    const unsigned char c=static_cast<unsigned char>(s[i]);
+    if(c<0x80){++i;return c;}
+    const int need=c<0xE0?1:c<0xF0?2:c<0xF8?3:0;
+    if(!need||i+1+size_t(need)>s.size()){++i;return c;}
+    uint32_t cp=c&(need==1?0x1Fu:need==2?0x0Fu:0x07u);
+    for(int k=1;k<=need;++k){
+        const unsigned char d=static_cast<unsigned char>(s[i+size_t(k)]);
+        if((d&0xC0)!=0x80){++i;return c;}
+        cp=(cp<<6)|(d&0x3Fu);
+    }
+    i+=1+size_t(need);
+    return cp;
+}
+
+// One comparable token of a displayed name. Kind is an implementation detail
+// of the three-pass key (first letter / full pinyin / code point); numeric
+// runs stay a single token so "游戏2" still precedes "游戏10".
+struct NameUnit {
+    enum Kind:uint8_t {Digit,Letter,Other};
+    Kind kind=Other;
+    unsigned char primary=0;   // first letter, first digit, or ASCII punct
+    const char* pinyin="";     // full syllable; empty for digits and unmapped
+    uint32_t cp=0;             // folded ASCII letter, raw code point otherwise
+    const char* digits=nullptr;
+    size_t digit_len=0;        // significant digits (leading zeros skipped)
+};
+
+inline const char* ascii_syllable(unsigned char folded){
+    static const char k[26][2]={
+        {'a',0},{'b',0},{'c',0},{'d',0},{'e',0},{'f',0},{'g',0},{'h',0},{'i',0},
+        {'j',0},{'k',0},{'l',0},{'m',0},{'n',0},{'o',0},{'p',0},{'q',0},{'r',0},
+        {'s',0},{'t',0},{'u',0},{'v',0},{'w',0},{'x',0},{'y',0},{'z',0}
+    };
+    return (folded>='a'&&folded<='z')?k[folded-'a']:"";
+}
+
+inline NameUnit next_unit(const std::string& s,size_t& i){
+    const unsigned char lead=fold(static_cast<unsigned char>(s[i]));
+    if(digit(lead)){
+        const size_t begin=i;
+        while(i<s.size()&&digit(static_cast<unsigned char>(s[i])))++i;
+        size_t sig=begin;while(sig<i&&s[sig]=='0')++sig;
+        NameUnit u;u.kind=NameUnit::Digit;u.primary=lead;
+        u.digits=s.data()+sig;u.digit_len=i-sig;u.cp=lead;
+        return u;
+    }
+    const uint32_t cp=next_cp(s,i);
+    NameUnit u;u.cp=cp;
+    if(cp<128u){
+        const unsigned char f=fold(static_cast<unsigned char>(cp));
+        if(f>='a'&&f<='z'){u.kind=NameUnit::Letter;u.primary=f;u.pinyin=ascii_syllable(f);u.cp=f;}
+        else{u.kind=NameUnit::Other;u.primary=f;u.cp=f;}
+    }else if(const char* syl=pinyin_data::syllable(cp)){
+        u.kind=NameUnit::Letter;u.primary=static_cast<unsigned char>(syl[0]);u.pinyin=syl;u.cp=cp;
+    }else{
+        // Unmapped Han and other non-ASCII: after a–z, later by code point.
+        u.kind=NameUnit::Other;u.primary=0;u.cp=cp;
+    }
+    return u;
+}
+
+inline int rank_primary(const NameUnit& u){
+    if(u.kind==NameUnit::Digit)return int(u.primary);          // '0'–'9'
+    if(u.kind==NameUnit::Letter)return int(u.primary);          // 'a'–'z'
+    if(u.cp<128u)return int(u.primary);                        // space, punctuation
+    return 0x100;                                              // after known letters
+}
+
+inline int compare_units_primary(const NameUnit& a,const NameUnit& b){
+    if(a.kind==NameUnit::Digit&&b.kind==NameUnit::Digit){
+        if(a.digit_len!=b.digit_len)return a.digit_len<b.digit_len?-1:1;
+        const int c=a.digit_len?std::memcmp(a.digits,b.digits,a.digit_len):0;
+        return c<0?-1:c>0?1:0;
+    }
+    const int ra=rank_primary(a),rb=rank_primary(b);
+    return ra<rb?-1:ra>rb?1:0;
+}
+
+// Actual displayed UTF-8 text; ASCII case-insensitive, numeric runs by value.
+// CJK (U+4E00–U+9FFF) uses built-in kMandarin pinyin. Three-pass strict weak
+// order: first-letter sequence, then full syllables, then code points.
+// Independent of the host's locale.
+inline int compare_name(const std::string& a,const std::string& b){
+    size_t i=0,j=0;
+    int syllables=0,codepoints=0;
+    while(i<a.size()&&j<b.size()){
+        const auto x=next_unit(a,i),y=next_unit(b,j);
+        const int primary=compare_units_primary(x,y);
+        if(primary)return primary;
+        if(!syllables)syllables=std::strcmp(x.pinyin,y.pinyin);
+        if(!codepoints&&x.kind!=NameUnit::Digit&&x.cp!=y.cp)
+            codepoints=x.cp<y.cp?-1:1;
+    }
+    if(i<a.size()||j<b.size())return i<a.size()?1:-1;
+    return syllables? (syllables<0?-1:1) : codepoints;
+}
+class Index {
+    std::vector<std::string> labels_,paths_;
+    std::vector<Key> keys_;
+    std::vector<uint64_t> versions_;
+    std::vector<uint8_t> seen_;
+    std::vector<size_t> order_,positions_;
+    size_t received_=0;
+    Order applied_=Order::Default;
+    bool changed_=false;
+    bool retained_=false;
+    bool pending_names_=false;
+    bool less(size_t a,size_t b)const{
+        if(applied_==Order::Name){const int cmp=compare_name(labels_[a],labels_[b]);if(cmp)return cmp<0;}
+        else if(needs_history(applied_)){
+            const auto& x=keys_[a];const auto& y=keys_[b];
+            const int gx=!x.available?2:!x.played?1:0,gy=!y.available?2:!y.played?1:0;
+            if(gx!=gy)return gx<gy;
+            if(!gx){
+                if(applied_==Order::Recent&&x.last_utc!=y.last_utc)return x.last_utc>y.last_utc;
+                if(applied_==Order::Playtime&&x.elapsed_ms!=y.elapsed_ms)return x.elapsed_ms>y.elapsed_ms;
+            }
+        }
+        return a<b; // Original full-catalog position is the stable tie-breaker.
+    }
+    void reposition(size_t index){
+        const size_t before=positions_[index];order_.erase(order_.begin()+before);
+        const auto at=std::lower_bound(order_.begin(),order_.end(),index,[&](size_t a,size_t b){return less(a,b);});
+        const size_t after=size_t(at-order_.begin());order_.insert(at,index);
+        if(before!=after){for(size_t n=std::min(before,after);n<=std::max(before,after);++n)positions_[order_[n]]=n;changed_=true;}
+    }
+public:
+    template<class Entries>void reset(const Entries& items,bool preserve_order=false){
+        std::vector<std::string> previous;
+        if(preserve_order){previous.reserve(order_.size());for(size_t i:order_)previous.push_back(paths_[i]);}
+        pending_names_=false;labels_.clear();labels_.reserve(items.size());for(const auto& item:items)labels_.push_back(item.label);
+        paths_.clear();paths_.reserve(items.size());for(const auto& item:items)paths_.push_back(item.path);
+        keys_.assign(items.size(),{});versions_.assign(items.size(),0);seen_.assign(items.size(),0);received_=0;applied_=Order::Default;
+        order_.clear();order_.reserve(items.size());retained_=!previous.empty();
+        if(retained_){
+            std::unordered_map<std::string,size_t> current;current.reserve(items.size());
+            for(size_t i=0;i<items.size();++i)current.emplace(paths_[i],i);
+            std::vector<uint8_t> used(items.size(),0);
+            for(const auto& path:previous){const auto at=current.find(path);if(at!=current.end()&&!used[at->second]){order_.push_back(at->second);used[at->second]=1;}}
+            for(size_t i=0;i<items.size();++i)if(!used[i])order_.push_back(i);
+        }else {order_.resize(items.size());std::iota(order_.begin(),order_.end(),size_t(0));}
+        positions_.resize(items.size());for(size_t i=0;i<order_.size();++i)positions_[order_[i]]=i;changed_=true;
+    }
+    bool history_ready()const{return received_==labels_.size();}
+    bool needs_history_read(Order requested)const{
+        if(!needs_history(requested))return false;
+        if(!history_ready())return true;
+        if(requested==applied_)return false;
+        if(!needs_history(applied_))return true;
+        // Recent and playtime use the same records. Retry failed reads on an
+        // explicit sort change, including missing .time files that may recover.
+        return std::any_of(keys_.begin(),keys_.end(),[](const Key& key){return !key.available||key.retry;});
+    }
+    // Remove one catalog row without reloading history or re-sorting survivors.
+    void erase(size_t index){
+        if(index>=labels_.size())return;
+        if(seen_[index])--received_;
+        labels_.erase(labels_.begin()+index);paths_.erase(paths_.begin()+index);
+        keys_.erase(keys_.begin()+index);versions_.erase(versions_.begin()+index);
+        seen_.erase(seen_.begin()+index);
+        order_.erase(std::remove(order_.begin(),order_.end(),index),order_.end());
+        for(auto& i:order_)if(i>index)--i;
+        positions_.resize(order_.size());
+        for(size_t i=0;i<order_.size();++i)positions_[order_[i]]=i;
+        changed_=true;
+    }
+    Order applied()const{return applied_;}
+    const std::vector<size_t>& indices()const{return order_;}
+    const Key* history(size_t index)const{return index<keys_.size()&&seen_[index]?&keys_[index]:nullptr;}
+    void update_label(size_t index,const std::string& label){
+        if(index>=labels_.size()||labels_[index]==label)return;labels_[index]=label;
+        if(applied_==Order::Name)reposition(index);
+    }
+    // Async title completion changes text in place. Only an explicit view
+    // change publishes a newly sorted index, so the current page stays put.
+    void stage_label(size_t index,const std::string& label){
+        if(index>=labels_.size()||labels_[index]==label)return;
+        labels_[index]=label;
+        if(applied_==Order::Name)pending_names_=true;
+    }
+    bool set_history(size_t index,Key key,uint64_t version=0){
+        if(index>=keys_.size()||(version&&version<versions_[index]))return false;
+        const bool was_ready=history_ready();const bool different=!equal(keys_[index],key);
+        versions_[index]=version;
+        if(!seen_[index]){seen_[index]=1;++received_;}keys_[index]=key;
+        if(different&&was_ready&&needs_history(applied_))reposition(index);return true;
+    }
+    bool apply(Order requested){
+        if(needs_history(requested)&&!history_ready())return false;
+        if(applied_==requested&&!retained_&&!(pending_names_&&requested==Order::Name))return false;
+        applied_=requested;retained_=false;pending_names_=false;
+        if(requested==Order::Default)std::iota(order_.begin(),order_.end(),size_t(0));
+        else std::sort(order_.begin(),order_.end(),[&](size_t a,size_t b){return less(a,b);});
+        for(size_t i=0;i<order_.size();++i)positions_[order_[i]]=i;changed_=true;return true;
+    }
+    bool take_changed(){const bool value=changed_;changed_=false;return value;}
+};
+}

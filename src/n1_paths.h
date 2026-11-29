@@ -2,6 +2,9 @@
 // Games: <root>/games/*.jar only (0.2.107 removed the legacy <root>/*.jar scan).
 // Log: <root>/logs/j2me-vm.log; previous rotated to logs/j2me-vm.prev.log. Old sdmc:/switch/j2me-vm.log untouched.
 #pragma once
+#include "menu_diagnostics.h"
+#include "menu_directory.h"
+#include "menu_scan_policy.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -10,23 +13,66 @@
 #include <dirent.h>
 #include <sys/stat.h>
 namespace n1paths {
-struct GameEntry { std::string label, path; bool duplicate=false; };
-inline bool is_jar_file(const std::string& dir,const std::string& n,std::string& path){
+struct GameEntry { std::string label, path; bool duplicate=false; uint64_t size=0; int64_t mtime=0; };
+inline bool is_jar_file(const std::string& dir,const std::string& n,std::string& path,uint64_t& size,int64_t& mtime){
     if(n.size()<=4)return false; std::string ext=n.substr(n.size()-4);
     for(char& c:ext)c=char(std::tolower(static_cast<unsigned char>(c)));
     if(ext!=".jar")return false; path=dir+"/"+n; struct stat st{};
-    return stat(path.c_str(),&st)==0&&S_ISREG(st.st_mode);
+    MENU_DIAG_SCOPE(discovery_stat,DiscoveryStat);
+    if(stat(path.c_str(),&st)!=0||!S_ISREG(st.st_mode))return false;
+    size=uint64_t(st.st_size);mtime=int64_t(st.st_mtime);return true;
 }
 inline void scan_dir(const std::string& dir,std::vector<GameEntry>& out){
     DIR* d=opendir(dir.c_str()); if(!d)return;
-    while(dirent* e=readdir(d)){std::string n=e->d_name,p; if(is_jar_file(dir,n,p))out.push_back({n,p,false});}
+    while(dirent* e=readdir(d)){std::string n=e->d_name,p;uint64_t sz=0;int64_t mt=0; if(is_jar_file(dir,n,p,sz,mt))out.push_back({n,p,false,sz,mt});}
     closedir(d);
 }
 // 0.2.107: only <root>/games/*.jar is scanned; JARs left in <root> are no longer listed.
 inline std::vector<GameEntry> scan_games(const std::string& root){
+    MENU_DIAG_SCOPE(discovery_scan,Scan);
     std::vector<GameEntry> items; scan_dir(root+"/games",items);
     std::sort(items.begin(),items.end(),[](const GameEntry& a,const GameEntry& b){return a.label<b.label;});
     return items;
+}
+// Keep eager icon-pack work below 128 * 6400 bytes of thumbnail payload.
+constexpr size_t eager_pack_limit = 128;
+struct MenuListing {
+    std::vector<GameEntry> games;
+    menu_scan_policy::Stamp stamp;
+    bool page_assets = false;
+    bool complete = false;
+};
+inline MenuListing list_for_menu(const std::string& root) {
+    MenuListing result;
+    const auto directory = root + "/games";
+    const auto before = menu_scan_policy::directory_stamp(directory);
+    size_t named = 0;
+    const bool complete = menu_directory::entries(directory, [&](const char* name, bool regular) {
+        if (!menu_scan_policy::is_jar_name(name)) return;
+        ++named;
+        if (regular) result.games.push_back({name, directory + "/" + name});
+    });
+    if (!complete) { result.games.clear(); return result; }
+    result.complete = true;
+    const auto after = menu_scan_policy::directory_stamp(directory);
+    if (before.ok && after.ok && before.mtime == after.mtime)
+        result.stamp = {true, after.mtime, named};
+    result.page_assets = result.games.size() > eager_pack_limit;
+    if (!result.page_assets) {
+        // The small legacy pack is trusted only with a fresh size and mtime.
+        for (auto& game : result.games) {
+            struct stat st{};
+            if (stat(game.path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                game.size = uint64_t(st.st_size); game.mtime = int64_t(st.st_mtime);
+            } else {
+                result.page_assets = true;
+                break;
+            }
+        }
+    }
+    std::sort(result.games.begin(), result.games.end(),
+              [](const GameEntry& a, const GameEntry& b) { return a.label < b.label; });
+    return result;
 }
 // Creates <root>/logs, rotates the previous log. Returns the new log path.
 inline std::string prepare_log(const std::string& root,bool* rotated=nullptr){

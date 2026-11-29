@@ -22,7 +22,9 @@ struct Editor {
     void clamp(size_t count){selection=count?std::min(selection,count-1):0;}
     void move(int delta,size_t count) {
         clamp(count);
-        if(delta<0)selection-=std::min(selection,size_t(-delta));
+        if(delta==-1&&count)selection=selection?selection-1:count-1;
+        else if(delta==1&&count)selection=selection+1<count?selection+1:0;
+        else if(delta<0)selection-=std::min(selection,size_t(-delta));
         else if(count)selection+=std::min(count-1-selection,size_t(delta));
     }
     size_t first()const{return selection/visible_rows*visible_rows;}

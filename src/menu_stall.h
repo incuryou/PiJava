@@ -1,4 +1,5 @@
 #pragma once
+#include "menu_diagnostics.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -57,10 +58,10 @@ public:
  void resume_at(int64_t when){if(pause_depth_&&!--pause_depth_){if(enabled())main.publish(when,Stage::ModalReturn,epoch(),selected_,count_);paused_.store(false,std::memory_order_release);}}
 };
 inline Progress progress;
-inline void menu(bool on){progress.menu_at(on,now_us());}
+inline void menu(bool on){if(!on)MENU_DIAG_PAUSE();progress.menu_at(on,now_us());}
 inline void main(Stage s){if(progress.enabled()&&!progress.paused())progress.main_at(s,now_us());}
 inline void gpu(Stage s){if(progress.enabled()&&!progress.paused())progress.gpu_at(s,now_us());}
-class Pause{public:Pause(){progress.pause_at(now_us());}~Pause(){progress.resume_at(now_us());}Pause(const Pause&)=delete;Pause& operator=(const Pause&)=delete;};
+class Pause{public:Pause(){MENU_DIAG_PAUSE();progress.pause_at(now_us());}~Pause(){progress.resume_at(now_us());}Pause(const Pause&)=delete;Pause& operator=(const Pause&)=delete;};
 class Watchdog {
  struct Lane{uint64_t sequence=0,epoch=0;int64_t last_report=0;};Lane lanes_[2];
 public:

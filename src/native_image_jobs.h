@@ -40,6 +40,9 @@ inline std::string summary(){
         " input_bytes="+std::to_string(totals::input_bytes.load())+" wait_us="+std::to_string(totals::wait_us.load())+
         " worker_cpu_us="+std::to_string(totals::worker_cpu_us.load())+" worker_wall_us="+std::to_string(totals::worker_wall_us.load());
 }
+// 0.2.123 P4 limits: per side 16384, total pixels unchanged at 4096*4096 (16M).
+constexpr int kMaxPngSide=16384;
+constexpr uint64_t kMaxPngPixels=uint64_t(4096)*4096;
 inline uint32_t read_be32(const uint8_t* p){return (uint32_t(p[0])<<24)|(uint32_t(p[1])<<16)|(uint32_t(p[2])<<8)|p[3];}
 inline bool decode_png(const std::vector<uint8_t>& png, std::vector<uint8_t>& rgb, std::vector<uint8_t>& alpha, int& w, int& h, std::string& err, Diagnostics& diagnostics) {
     static const uint8_t signature[8]={137,80,78,71,13,10,26,10};
@@ -63,12 +66,19 @@ inline bool decode_png(const std::vector<uint8_t>& png, std::vector<uint8_t>& rg
         i += 12 + n;
     }
     int channels = color == 2 ? 3 : color == 4 ? 2 : color == 6 ? 4 : 1;
-    if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || (color != 0 && color != 2 && color != 3 && color != 4 && color != 6)) {
+    // 0.2.123 P4: each side may reach 16384 (was 4096), but the total pixel
+    // budget stays at the old 4096x4096 maximum, so no image can need more
+    // memory than one the previous limit accepted.
+    if (w <= 0 || h <= 0 || w > kMaxPngSide || h > kMaxPngSide || uint64_t(w) * uint64_t(h) > kMaxPngPixels ||
+        (color != 0 && color != 2 && color != 3 && color != 4 && color != 6)) {
         err = "png format c" + std::to_string(color) + " d" + std::to_string(bit_depth) + " i" + std::to_string(interlace);
         return false;
     }
-    if ((color == 2 || color == 4 || color == 6) && bit_depth != 8) { err = "png depth"; return false; }
-    if (bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8) { err = "png depth"; return false; }
+    // 0.2.123 P4: 16-bit samples (all colour types except palette) keep their
+    // most significant byte. 1/2/4/8-bit grey and palette were already decoded.
+    const bool depth16 = bit_depth == 16 && color != 3;
+    if ((color == 2 || color == 4 || color == 6) && bit_depth != 8 && !depth16) { err = "png depth"; return false; }
+    if (bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 && !depth16) { err = "png depth"; return false; }
     // PNG permits all zlib window sizes up to 32 KiB, not only CMF 0x78.
     if (idat.size() < 8 || (idat[0] & 15) != 8 || (idat[0] >> 4) > 7 ||
         (((unsigned)idat[0] << 8) | idat[1]) % 31 != 0 || (idat[1] & 32)) {
@@ -148,7 +158,25 @@ inline bool decode_png(const std::vector<uint8_t>& png, std::vector<uint8_t>& rg
                 return (byte >> shift) & ((1 << bit_depth) - 1);
             };
             for (int rx = 0; rx < cols; ++rx) {
-                int r = 0, g = 0, b = 0, a = 255, s = sample(rx);
+                int r = 0, g = 0, b = 0, a = 255;
+                if (depth16) {
+                    // Big-endian 16-bit samples; tRNS compares the full 16-bit value.
+                    auto s16 = [&](int index) { return (int(cur[index * 2]) << 8) | cur[index * 2 + 1]; };
+                    auto t16 = [&](int index) { return (int(trns[index * 2]) << 8) | trns[index * 2 + 1]; };
+                    if (color == 0) {
+                        const int v = s16(rx); r = g = b = v >> 8;
+                        if (trns.size() >= 2 && v == t16(0)) a = 0;
+                    } else if (color == 2) {
+                        const int rv = s16(rx * 3), gv = s16(rx * 3 + 1), bv = s16(rx * 3 + 2);
+                        r = rv >> 8; g = gv >> 8; b = bv >> 8;
+                        if (trns.size() >= 6 && rv == t16(0) && gv == t16(1) && bv == t16(2)) a = 0;
+                    } else if (color == 4) {
+                        r = g = b = s16(rx * 2) >> 8; a = s16(rx * 2 + 1) >> 8;
+                    } else {
+                        r = s16(rx * 4) >> 8; g = s16(rx * 4 + 1) >> 8; b = s16(rx * 4 + 2) >> 8; a = s16(rx * 4 + 3) >> 8;
+                    }
+                } else {
+                int s = sample(rx);
                 if (color == 0) {
                     r = g = b = bit_depth == 8 ? s : s * 255 / ((1 << bit_depth) - 1);
                     if (trns.size() >= 2 && s == (int)((trns[0] << 8) | trns[1])) a = 0;
@@ -162,6 +190,7 @@ inline bool decode_png(const std::vector<uint8_t>& png, std::vector<uint8_t>& rg
                     r = g = b = cur[rx * 2]; a = cur[rx * 2 + 1];
                 } else {
                     r = cur[rx * 4]; g = cur[rx * 4 + 1]; b = cur[rx * 4 + 2]; a = cur[rx * 4 + 3];
+                }
                 }
                 int x = interlace ? a7c[pass] + rx * a7ci[pass] : rx;
                 int y = interlace ? a7r[pass] + ry * a7ri[pass] : ry;
@@ -220,8 +249,10 @@ inline bool gif_read_frame(const std::vector<uint8_t>& gif,size_t& p,int screen_
     frame.canvas_height=std::max(screen_height,frame.top+frame.height);
     p+=9;return true;
 }
-inline bool decode_gif(const std::vector<uint8_t>& gif, std::vector<uint8_t>& rgb, std::vector<uint8_t>& alpha, int& w, int& h, std::string& err) {
+inline bool decode_gif(const std::vector<uint8_t>& gif, std::vector<uint8_t>& rgb, std::vector<uint8_t>& alpha,
+                       int& w, int& h, std::string& err, bool require_complete=false) {
     if (gif.size() < 13 || gif[0] != 'G' || gif[1] != 'I' || gif[2] != 'F') { err = "not gif"; return false; }
+    if (require_complete && gif.back() != 0x3b) { err = "gif trailer"; return false; }
     int sw = gif[6] | (gif[7] << 8), sh = gif[8] | (gif[9] << 8);
     if(sw>1024||sh>1024){err="gif size";return false;}
     int packed = gif[10];
@@ -295,6 +326,7 @@ inline bool decode_gif(const std::vector<uint8_t>& gif, std::vector<uint8_t>& rg
                 }
                 prev = code;
             }
+            if (require_complete && indices.size() != size_t(iw) * ih) { err = "gif frame incomplete"; return false; }
             got = true;
         } else { err = "gif block"; return false; }
     }
@@ -342,7 +374,8 @@ inline void decode_sync(const std::vector<uint8_t>& bytes,Result& result){
 }
 // Admission scans only container headers, never entropy or Java objects. Unknown, excessive,
 // ambiguous and tiny inputs stay on the original synchronous path, with its original limits.
-inline size_t reservation_bytes(const std::vector<uint8_t>& b,size_t minimum_pixels=4096){
+inline size_t reservation_bytes(const std::vector<uint8_t>& b,size_t minimum_pixels=4096,
+                                size_t maximum_dimension=4096){
     uint64_t width=0,height=0;
     if(b.size()>=24&&b[0]==137&&std::memcmp(b.data()+1,"PNG\r\n\x1a\n",7)==0){
         bool header=false;size_t p=8;
@@ -389,7 +422,8 @@ inline size_t reservation_bytes(const std::vector<uint8_t>& b,size_t minimum_pix
         }
         if(width>1024||height>1024)return 0;
     }else return 0;
-    const uint64_t pixels=width*height;if(!width||!height||pixels<minimum_pixels)return 0;
+    const uint64_t pixels=width*height;
+    if(!width||!height||width>maximum_dimension||height>maximum_dimension||pixels<minimum_pixels)return 0;
     // Conservative peak covers the input copy/capacity, parsed chunks, RGB/alpha, PNG rows/raw,
     // JPEG progressive coefficient planes, GIF dictionary/indices, allocation and stack metadata.
     const uint64_t bytes=uint64_t(b.size())*8+pixels*32+1024*1024;

@@ -6,8 +6,7 @@ package javax.microedition.media;
  * indicate audio rendering. Media time is a stored caller-supplied marker and
  * never advances; duration remains unknown and END_OF_MEDIA is never emitted.
  * VolumeControl stores level and mute state without decoding or rendering audio.
- * Listener callbacks run synchronously on the caller
- * (a deliberate limitation of this cooperative VM, not full MMAPI conformance).
+ * Listener callbacks run at the VM's serial event boundary.
  * No source stream is retained, read, or closed by this implementation.
  */
 public final class SilentPlayer implements Player {
@@ -22,20 +21,30 @@ public final class SilentPlayer implements Player {
         private int level = 100;
         private boolean muted;
         public int setLevel(int value) {
-            checkOpen();
-            int next = value < 0 ? 0 : value > 100 ? 100 : value;
-            if (level != next) {
-                level = next;
-                notifyListeners(PlayerListener.VOLUME_CHANGED, this);
+            synchronized (SilentPlayer.this) {
+                checkOpen();
+                int next = value < 0 ? 0 : value > 100 ? 100 : value;
+                if (level != next) {
+                    PlayerEvent ticket = PlayerEvent.begin(SilentPlayer.this, listeners, PlayerListener.VOLUME_CHANGED);
+                    try {
+                        level = next;
+                        PlayerEvent.commit(ticket, this);
+                    } finally { PlayerEvent.cancelPending(ticket); }
+                }
+                return level;
             }
-            return level;
         }
         public int getLevel() { checkOpen(); return level; }
         public void setMute(boolean value) {
-            checkOpen();
-            if (muted != value) {
-                muted = value;
-                notifyListeners(PlayerListener.VOLUME_CHANGED, this);
+            synchronized (SilentPlayer.this) {
+                checkOpen();
+                if (muted != value) {
+                    PlayerEvent ticket = PlayerEvent.begin(SilentPlayer.this, listeners, PlayerListener.VOLUME_CHANGED);
+                    try {
+                        muted = value;
+                        PlayerEvent.commit(ticket, this);
+                    } finally { PlayerEvent.cancelPending(ticket); }
+                }
             }
         }
         public boolean isMuted() { checkOpen(); return muted; }
@@ -49,48 +58,59 @@ public final class SilentPlayer implements Player {
         checkOpen();
         if (state == UNREALIZED) throw new IllegalStateException("player unrealized");
     }
-    public void realize() {
+    public synchronized void realize() {
         checkOpen();
         if (state == UNREALIZED) state = REALIZED;
     }
-    public void prefetch() {
+    public synchronized void prefetch() {
         realize();
         if (state == REALIZED) state = PREFETCHED;
     }
-    public void start() {
-        prefetch();
-        if (state != STARTED) {
-            state = STARTED;
-            notifyListeners(PlayerListener.STARTED, new Long(mediaTime));
-        }
-    }
-    public void stop() {
+    public synchronized void start() {
         checkOpen();
-        if (state == STARTED) {
-            state = PREFETCHED;
-            notifyListeners(PlayerListener.STOPPED, new Long(mediaTime));
-        }
+        if (state == STARTED) return;
+        if (listeners.length == 0) PlayerEvent.nPrepare(1);
+        Long time = new Long(mediaTime);
+        PlayerEvent ticket = PlayerEvent.begin(this, listeners, PlayerListener.STARTED);
+        try {
+            state = STARTED;
+            PlayerEvent.commit(ticket, time);
+        } finally { PlayerEvent.cancelPending(ticket); }
     }
-    public void deallocate() {
+    public synchronized void stop() {
+        checkOpen();
+        if (state != STARTED) return;
+        Long time = new Long(mediaTime);
+        PlayerEvent ticket = PlayerEvent.begin(this, listeners, PlayerListener.STOPPED);
+        try {
+            state = PREFETCHED;
+            PlayerEvent.commit(ticket, time);
+        } finally { PlayerEvent.cancelPending(ticket); }
+    }
+    public synchronized void deallocate() {
         checkOpen();
         stop();
         if (state == PREFETCHED) state = REALIZED;
     }
-    public void close() {
+    public synchronized void close() {
         if (state == CLOSED) return;
-        state = CLOSED;
-        notifyListeners(PlayerListener.CLOSED, null);
-        listeners = new PlayerListener[0];
+        PlayerListener[] empty = new PlayerListener[0];
+        PlayerEvent ticket = PlayerEvent.begin(this, listeners, PlayerListener.CLOSED);
+        try {
+            state = CLOSED;
+            listeners = empty;
+            PlayerEvent.commit(ticket, null);
+        } finally { PlayerEvent.cancelPending(ticket); }
     }
     public int getState() { return state; }
-    public void setLoopCount(int count) {
+    public synchronized void setLoopCount(int count) {
         checkOpen();
         if (state == STARTED) throw new IllegalStateException("player started");
         if (count == 0 || count < -1) throw new IllegalArgumentException("loop count");
         // Store for compatibility; no decoder means no actual looping or completion.
         loopCount = count;
     }
-    public long setMediaTime(long now) {
+    public synchronized long setMediaTime(long now) {
         checkRealized();
         mediaTime = now < 0 ? 0 : now;
         return mediaTime;
@@ -106,7 +126,7 @@ public final class SilentPlayer implements Player {
         return null;
     }
     public Control[] getControls() { checkRealized(); return new Control[] { volumeControl }; }
-    public void addPlayerListener(PlayerListener listener) {
+    public synchronized void addPlayerListener(PlayerListener listener) {
         checkOpen();
         if (listener == null) return;
         int i = 0;
@@ -117,7 +137,7 @@ public final class SilentPlayer implements Player {
         next[i] = listener;
         listeners = next;
     }
-    public void removePlayerListener(PlayerListener listener) {
+    public synchronized void removePlayerListener(PlayerListener listener) {
         checkOpen();
         int i = 0;
         while (i < listeners.length && listeners[i] != listener) i = i + 1;
@@ -126,15 +146,5 @@ public final class SilentPlayer implements Player {
         int j = 0;
         while (j < next.length) { next[j] = listeners[j < i ? j : j + 1]; j = j + 1; }
         listeners = next;
-    }
-    private void notifyListeners(String event, Object data) {
-        // Snapshot preserves delivery if a callback changes registration.
-        PlayerListener[] current = listeners;
-        int i = 0;
-        while (i < current.length) {
-            try { current[i].playerUpdate(this, event, data); }
-            catch (RuntimeException ignored) { /* A listener cannot undo the transition. */ }
-            i = i + 1;
-        }
     }
 }

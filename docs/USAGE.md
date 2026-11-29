@@ -1,8 +1,6 @@
-> Fit41-menu7 的新增操作与功能见 [更新说明](FIT41.md)。游戏列表 Y 切换收藏/全部，− 收藏/取消收藏；跨章节存档继承位于“更多设置 → 继承存档”。
-
 # 使用 Pi Java模拟器
 
-在支持自制软件的 Switch 环境使用 Release 的 NRO 或独立 NSP；不附带游戏、密钥、用户存档和 SDK。把有权使用的游戏放入 `SD:/switch/j2me/games/`。
+在支持自制软件的 Switch 环境运行 NRO 或独立 NSP。R51 可按构建说明生成 NRO，Fit41-menu7 安装包见历史发行页。把有权使用的游戏放入 `SD:/switch/j2me/games/`。[R51 构建说明](BUILDING.md) · [Fit41-menu7 发行页](https://github.com/incuryou/PiJava/releases/tag/v0.2.114-keyui7-gpuf5-fit41-menu7)
 
 - 游戏列表：A 正常开始；X 继续本游戏的即时存档；Y 切换收藏/全部列表；− 收藏/取消收藏；+ 打开更多设置。
 - L3：打开菜单或返回游戏。映射编辑页保留当前源码的 L/R 切页操作，A 确认、B 返回、X 恢复草稿默认、Y 切换作用域、+ 保存。编辑草稿会实时更新 Pro 预览，保存后生效。

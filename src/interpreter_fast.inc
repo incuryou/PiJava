@@ -7,6 +7,19 @@
  VMS_EXEC_ACCESSOR(g_fast_float241_enabled, bool)
  VMS_EXEC_ACCESSOR(g_fast_float241_ops, uint64_t)
 #if J2ME_OPT_FAST_DISPATCH
+#if J2ME_OPT_PALETTE_LOOKUP60 && !defined(J2ME_P61_PROF)
+#include "palette_lookup60.inc"
+#endif
+#if J2ME_EXPERIMENTAL_INDEXED_ARRAY_READ
+static inline bool fast_read_array_element(int ref, int index, Value& result) {
+    const auto& heap=VMS_HEAP(g_heap);
+    if(ref<=0 || size_t(ref)>=heap.size() || index<0)return false;
+    const auto& elements=heap[ref].elems;
+    if(size_t(index)>=elements.size())return false;
+    result=elements.get(size_t(index));
+    return true;
+}
+#endif
 template<bool JitReentry = false>
 static int execute_fast_batch(Frame& fr, int budget) {
     auto& stack=fr.stack;
@@ -21,9 +34,33 @@ static int execute_fast_batch(Frame& fr, int budget) {
         int next=pc+1;
         auto have=[&](size_t extra){return size_t(pc)+extra<code.size();};
         auto push=[&](Value v){stack.push_back(v);};
+#if J2ME_EXPERIMENTAL_INDEXED_ARRAY_READ
+        // A one-byte index immediately consumed by xaload needs no temporary stack slot.
+        // On failure the normal instruction pair leaves array and index at the throwing PC.
+        auto indexed_read=[&](int index) {
+            if(!have(1) || unsigned(code[next])-46u>=8u || budget-done<2 || !n)return false;
+            if(!fast_read_array_element(stack.back().ref,index,stack.back()))return false;
+            P61_OP(fr.method,pc,op);
+            P61_OP(fr.method,next,code[next]);
+            fr.op_pc=next;fr.pc=next+1;done+=2;
+            return true;
+        };
+#endif
+#if J2ME_OPT_PALETTE_LOOKUP60 && !defined(J2ME_P61_PROF)
+        if(!JitReentry&&op>=26&&op<=29&&have(42)&&code[pc+1]==0x11&&code[pc+4]==0xa2&&code[pc+7]==0xb2&&
+           code[pc+18]==0xb8&&VMS_RS(g_paint_depth)>0&&VMS_EXEC(g_speed_cap)==60&&
+           !r4::state.active&&!VMS_EXEC(g_execution_profile).enabled&&!VMS_DIAG(g_p1_profile).active&&
+           !VMS_DIAG(g_city_diag).enabled) {
+            const int handled=palette_lookup60_batch(fr,budget-done);
+            if(handled) {done+=handled;continue;}
+        }
+#endif
         if(op>=26 && op<=45) {
             const unsigned slot=(op-26)%4;
             if(slot>=locals.size())break;
+#if J2ME_EXPERIMENTAL_INDEXED_ARRAY_READ
+            if(op<=29 && indexed_read(locals[slot].i))continue;
+#endif
             push(locals[slot]);
         } else if(op>=59 && op<=78) {
             const unsigned slot=(op-59)%4;
@@ -32,7 +69,11 @@ static int execute_fast_batch(Frame& fr, int budget) {
         } else switch(op) {
         case 0:break;
         case 1:push(Value::of_ref(0));break;
-        case 2:case 3:case 4:case 5:case 6:case 7:case 8:push(Value::of_i(int(op)-3));break;
+        case 2:case 3:case 4:case 5:case 6:case 7:case 8:
+#if J2ME_EXPERIMENTAL_INDEXED_ARRAY_READ
+            if(indexed_read(int(op)-3))continue;
+#endif
+            push(Value::of_i(int(op)-3));break;
         case 9:case 10:push(Value::of_l(int(op)-9));break;
         case 11:case 12:case 13:
             if(!VMS_EXEC(g_fast_float241_enabled))return done;
@@ -67,10 +108,15 @@ static int execute_fast_batch(Frame& fr, int budget) {
             locals[code[pc+1]]=stack.back();stack.pop_back();next+=1;break;
         case 46:case 47:case 48:case 49:case 50:case 51:case 52:case 53: {
             if(n<2)return done;
+#if J2ME_EXPERIMENTAL_INDEXED_ARRAY_READ
+            if(!fast_read_array_element(stack[n-2].ref,stack.back().i,stack[n-2]))return done;
+            stack.pop_back();break;
+#else
             const int ref=stack[n-2].ref,idx=stack[n-1].i;
             if(ref<=0 || size_t(ref)>=VMS_HEAP(g_heap).size() || idx<0 || size_t(idx)>=VMS_HEAP(g_heap)[ref].elems.size())return done;
             const Value v=VMS_HEAP(g_heap)[ref].elems.get(size_t(idx));
             stack[n-2]=v;stack.pop_back();break;
+#endif
         }
         case 79:case 80:case 81:case 82:case 84:case 85:case 86: {
             if(n<3)return done;
@@ -78,11 +124,8 @@ static int execute_fast_batch(Frame& fr, int budget) {
             if(ref<=0 || size_t(ref)>=VMS_HEAP(g_heap).size() || idx<0 || size_t(idx)>=VMS_HEAP(g_heap)[ref].elems.size())return done;
             // aastore intentionally remains slow: it can resolve component
             // classes and throw ArrayStoreException before storing a reference.
-            Value v=stack[n-1];
-            if(op==84)v.i=VMS_HEAP(g_heap)[ref].array_desc=="[Z"?(v.i&1):int8_t(v.i);
-            else if(op==85)v.i=uint16_t(v.i);
-            else if(op==86)v.i=int16_t(v.i);
-            VMS_HEAP(g_heap)[ref].elems.set(size_t(idx),v);stack.resize(n-3);break;
+            store_array_element(VMS_HEAP(g_heap)[ref],size_t(idx),op,stack[n-1]);
+            stack.resize(n-3);break;
         }
         case 87:
             if(!n)return done;stack.pop_back();break;
@@ -127,9 +170,32 @@ static int execute_fast_batch(Frame& fr, int budget) {
             stack[n-2]=Value::of_l(long_bits(v));stack.pop_back();break;
         }
         case 148: {
-            if(n<2)return done;
-            const int64_t a=as_long(stack[n-2]),b=as_long(stack[n-1]);
-            stack[n-2]=Value::of_i(a>b?1:a<b?-1:0);stack.pop_back();
+            if(n<2||(pc==359&&current_context().repeated_frame_sleep.flushed()))return done;
+            if(pc==20&&current_context().buffer_frame.poll_call>=0&&current_context().buffer_frame.prepared)return done;
+            const auto& sync_poll=current_context().sync_canvas_poll;
+            if(sync_poll.due_us&&sync_poll.method==fr.method&&pc==fr.method->sync_canvas_poll_pattern.compare_pc)return done;
+            if((pc==490||pc==146)&&current_context().forwarded_canvas_poll.run==fr.method)return done;
+            if(current_context().buffer_frame.inline_compare==pc)return done;
+            if(pc==45&&delegated_repaint_edge(fr))return done;
+            // Leave this comparison and its transient repaint receipt to the
+            // normal interpreter, with its exact opcode position.
+            const auto& deadline=current_context().long_frame_sleep;
+            if(pc==45&&deadline.pattern.static_repaint_deadline()&&deadline.method==fr.method)return done;
+            const auto& left=stack[n-2];const auto& right=stack[n-1];
+#if J2ME_OPT_PUBLISHED_CLOCK60
+            const int64_t a=VMS_EXEC(g_exec_ctx).published_paint_frame?
+                published_paint_compare(fr,pc,left,right):as_long(left);
+#else
+            const int64_t a=as_long(left);
+#endif
+            const int64_t b=as_long(right);
+            const bool due=(pc==17&&a<=b&&speed_repaint_deadline_compare(fr,left,right))||
+                (pc==65&&a<b&&wrapped_repaint_gate_compare(fr,pc,left,right));
+            const bool poll_due=current_context().local_sleep_gate.pattern.published_repaint()&&
+                speed_published_repaint_compare(fr,pc,left,right);
+            const bool ack_due=pc==935&&speed_locked_ack_compare(fr,pc,left,right);
+            const bool array_due=pc==61&&speed_array_ack_compare(fr,pc,left,right);
+            stack[n-2]=Value::of_i(poll_due||ack_due||array_due?0:a>b||due?1:a<b?-1:0);stack.pop_back();
             // lcmp leaves a plain int: preserve the old next-PC JIT observation.
             P61_OP(fr.method,pc,op);fr.op_pc=pc;fr.pc=next;return done+1;
         }
@@ -193,6 +259,9 @@ static int execute_fast_batch(Frame& fr, int budget) {
         case 147:if(!n)return done;stack.back()=Value::of_i(int16_t(stack.back().i));break;
         case 153:case 154:case 155:case 156:case 157:case 158:case 198:case 199: {
             if(!n || !have(2))return done;
+            // Certification can reanchor the clock; retain the slow path's
+            // opcode boundary and keep this batch free of clock changes.
+            if(op==155&&fr.method->counter_gate)return done;
             const int32_t original=op>=198?stack.back().ref:stack.back().i;
             const int32_t v=(op==157||op==158)&&fr.method->has_rechecked_deadline?speed_rechecked_branch(fr,pc,original):original;
             const bool take=op==156&&!fr.method->cached_elapsed_gates.empty()?speed_cached_elapsed_branch(fr,pc,v):op==153||op==198?v==0:op==154||op==199?v!=0:op==155?v<0:op==156?v>=0:op==157?v>0:v<=0;
@@ -223,6 +292,7 @@ static int execute_fast_batch(Frame& fr, int budget) {
                 field=&VMS_HEAP(g_heap)[ref].fields[site.b];
             }
             if(write){
+                if(stat&&counter_gate_watched_static(site.a,site.b))return done;
                 if(!stat && VMS_HEAP(g_heap)[stack[n-2].ref].indexed_key)++VMS_NATIVE(g_index_key_epoch);
                 *field=stack.back();stack.resize(n-(stat?1:2));
             }

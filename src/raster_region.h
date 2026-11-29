@@ -68,7 +68,7 @@ inline void pixels(const std::vector<uint8_t>& src, const std::vector<uint8_t>& 
     }
 }
 
-inline void draw(const std::vector<uint8_t>& src, const std::vector<uint8_t>& alpha,
+inline void draw_scalar(const std::vector<uint8_t>& src, const std::vector<uint8_t>& alpha,
                  int sw, int sh, std::vector<uint8_t>& dst, int dw, int dh,
                  int sx, int sy, int w, int h, int transform, int dx, int dy, const Clip& clip) {
     if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
@@ -148,6 +148,107 @@ inline void draw(const std::vector<uint8_t>& src, const std::vector<uint8_t>& al
         else pixels<0, true>(src, alpha, sw, dst, dw, sx, sy, w, h, dx, dy, xx0, xx1, yy0, yy1);
     }
 #undef J2MEVM_RASTER_CASE
+}
+// The first byte is a known 0 or 255. Only inspect whole words within this
+// visible row. A short or mixed tail keeps the original byte comparisons.
+inline size_t alpha_run(const uint8_t* row, size_t length, uint8_t value) {
+    if (length == 1 || row[1] != value) return 1;
+    size_t matched = 0;
+    const uint64_t expected = value == 0 ? 0 : UINT64_MAX;
+    while (length - matched >= sizeof(expected)) {
+        uint64_t word;
+        std::memcpy(&word, row + matched, sizeof(word));
+        if (word != expected) break;
+        matched += sizeof(word);
+    }
+    if (matched == 0) matched = 2;
+    while (matched < length && row[matched] == value) ++matched;
+    return matched;
+}
+
+// Probe only the middle of a long row. Mixed or short rows keep the ordinary
+// pixel loop, so isolated transparent pixels do not each pay for a span test.
+inline bool has_alpha_span(const uint8_t* row, size_t length) {
+    if (length < 24) return false;
+    const auto* middle = row + (length-sizeof(uint64_t))/2;
+    if (middle[0] != middle[1] || (middle[0] != 0 && middle[0] != 255)) return false;
+    uint64_t word;
+    std::memcpy(&word, middle, sizeof(word));
+    return word == 0 || word == UINT64_MAX;
+}
+
+template<bool FullyVisible, bool Wide>
+inline void alpha_row(const uint8_t* src, const uint8_t* alpha, uint8_t* dst, size_t length) {
+    for (size_t x = 0; x < length;) {
+        const unsigned a = alpha[x];
+        if (a == 0 || a == 255) {
+            size_t run = 1;
+            if constexpr (Wide) {
+                run = alpha_run(alpha+x, length-x, uint8_t(a));
+            } else if (a) {
+                while (run < length-x && alpha[x+run] == 255) ++run;
+            }
+            if (a) std::memcpy(dst, src, run*3);
+            x += run; src += run*3; dst += run*3;
+        } else {
+            for (int c = 0; c < 3; ++c) {
+                const unsigned value = src[c]*a + dst[c]*(255-a);
+                dst[c] = uint8_t(FullyVisible ? (value >> 8) : (value / 255));
+            }
+            ++x; src += 3; dst += 3;
+        }
+    }
+}
+
+
+// Separate the general renderer so small, noisy, aliased and transformed draws
+// reach its original pixel loops without testing for a wide span at every pixel.
+inline bool try_alpha_rows(const std::vector<uint8_t>& src, const std::vector<uint8_t>& alpha,
+    int sw, int sh, std::vector<uint8_t>& dst, int dw, int dh, int sx, int sy,
+    int w, int h, int dx, int dy, const Clip& clip) {
+    if (w < 24 || h <= 0 || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+        &src == &dst || &alpha == &dst) return false;
+    const uint64_t source_count=uint64_t(sw)*sh, dest_count=uint64_t(dw)*dh;
+    if (source_count > alpha.size() || source_count > src.size()/3 || dest_count > dst.size()/3) return false;
+    int64_t l=std::max({int64_t(0),-int64_t(sx),-int64_t(dx)});
+    int64_t r=std::min({int64_t(w),int64_t(sw)-sx,int64_t(dw)-dx});
+    int64_t t=std::max({int64_t(0),-int64_t(sy),-int64_t(dy)});
+    int64_t b=std::min({int64_t(h),int64_t(sh)-sy,int64_t(dh)-dy});
+    if (clip.on) {
+        l=std::max(l,int64_t(clip.x)-dx);r=std::min(r,int64_t(clip.x)+clip.w-dx);
+        t=std::max(t,int64_t(clip.y)-dy);b=std::min(b,int64_t(clip.y)+clip.h-dy);
+    }
+    if (r-l < 24 || t >= b) return false;
+    const size_t width=size_t(r-l);
+    const size_t source_start=size_t(int64_t(sy)+t)*sw+size_t(int64_t(sx)+l);
+    const auto* mask=alpha.data()+source_start;
+    const size_t rows=size_t(b-t);
+    if (!has_alpha_span(mask,width) && !has_alpha_span(mask+(rows/2)*sw,width)) return false;
+    if (rows>2 && !has_alpha_span(mask+(rows-1)*sw,width) && !has_alpha_span(mask+(rows/4)*sw,width)) return false;
+    const auto* rgb=src.data()+source_start*3;
+    auto* output=dst.data()+(size_t(int64_t(dy)+t)*dw+size_t(int64_t(dx)+l))*3;
+    const bool full=l==0 && t==0 && r==w && b==h;
+    for (size_t y=0;y<rows;++y) {
+        const auto* aa=mask+y*sw;
+        const auto* ss=rgb+y*sw*3;
+        auto* dd=output+y*dw*3;
+        if (has_alpha_span(aa,width)) {
+            if (full) alpha_row<true,true>(ss,aa,dd,width);
+            else alpha_row<false,true>(ss,aa,dd,width);
+        } else {
+            if (full) alpha_row<true,false>(ss,aa,dd,width);
+            else alpha_row<false,false>(ss,aa,dd,width);
+        }
+    }
+    return true;
+}
+
+inline void draw(const std::vector<uint8_t>& src, const std::vector<uint8_t>& alpha,
+                 int sw, int sh, std::vector<uint8_t>& dst, int dw, int dh,
+                 int sx, int sy, int w, int h, int transform, int dx, int dy, const Clip& clip) {
+    if (w >= 24 && transform == 0 && !alpha.empty() &&
+        try_alpha_rows(src,alpha,sw,sh,dst,dw,dh,sx,sy,w,h,dx,dy,clip)) return;
+    draw_scalar(src,alpha,sw,sh,dst,dw,dh,sx,sy,w,h,transform,dx,dy,clip);
 }
 } // namespace raster_region
 #endif

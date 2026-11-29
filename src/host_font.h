@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #define STBTT_STATIC
@@ -75,7 +77,7 @@ public:
     Measure measure(const std::string& utf8, int height) {
         Measure m;
         if (!ready() || height <= 0) return m;
-        const Layout layout = make_layout(utf8, height);
+        const Layout& layout = cached_layout(utf8, height);
         const float scale = stbtt_ScaleForMappingEmToPixels(&faces_[0].info, float(height));
         const int baseline = int(std::lround(faces_[0].ascent * double(scale)));
         m.ok = true;
@@ -102,11 +104,46 @@ public:
               int screenw = 1280, int screenh = 720) {
         if (!ready()) return false;
         if (!valid_target(frame, pitch, height, maxwidth, screenw, screenh)) return true;
-        const Layout layout = make_layout(utf8, height);
+        const Layout& layout = cached_layout(utf8, height);
         const float scale = stbtt_ScaleForMappingEmToPixels(&faces_[0].info, float(height));
         const int64_t baseline = int64_t(y) + std::lround(faces_[0].ascent * scale);
         paint(frame, pitch, layout, x, baseline, rgba, x, int64_t(x) + maxwidth,
               screenw, screenh);
+        return true;
+    }
+
+    // Menu-history A2: fixed 12-degree oblique. Shares cached glyph bitmaps;
+    // regular text and game fonts never use this painting path.
+    bool draw_oblique(uint32_t* frame,size_t pitch,int x,int y,
+                      const std::string& utf8,uint32_t rgba,int height,int maxwidth,
+                      int screenw=1280,int screenh=720,int overhang=0){
+        if(!ready())return false;
+        if(!valid_target(frame,pitch,height,maxwidth,screenw,screenh))return true;
+        const auto layout=make_layout(utf8,height);
+        const float scale=stbtt_ScaleForMappingEmToPixels(&faces_[0].info,float(height));
+        const int64_t baseline=int64_t(y)+std::lround(faces_[0].ascent*scale);
+        // Callers with a reserved text gutter may explicitly retain slanted
+        // edge pixels. Default remains the strict caller clip.
+        overhang=std::max(0,std::min(4,overhang));
+        const int64_t clip_left=std::max<int64_t>(0,int64_t(x)-overhang),clip_right=std::min<int64_t>(screenw,int64_t(x)+maxwidth+overhang);
+        const unsigned opacity=rgba>>24;
+        for(const auto& p:layout.glyphs){
+            const auto& g=*p.glyph;const int64_t left=int64_t(x)+p.x+g.x,top=baseline+g.y;
+            for(int gy=0;gy<g.height;++gy){
+                const int64_t yy=top+gy;if(yy<0||yy>=screenh)continue;
+                const double shift=(double(y)+height*11.0/14.0-double(yy))*0.21255656167;
+                const int64_t first=std::max<int64_t>(clip_left,left+int64_t(std::floor(shift))-1);
+                const int64_t end=std::min<int64_t>(clip_right,left+g.width+int64_t(std::ceil(shift))+1);
+                for(int64_t xx=first;xx<end;++xx){
+                    const double sample=double(xx-left)-shift;const int sx=int(std::floor(sample));const double f=sample-sx;
+                    const unsigned a0=sx>=0&&sx<g.width?g.pixels[size_t(gy)*g.width+sx]:0;
+                    const unsigned a1=sx+1>=0&&sx+1<g.width?g.pixels[size_t(gy)*g.width+sx+1]:0;
+                    const unsigned a=unsigned(std::lround((a0*(1-f)+a1*f)*opacity/255.0));if(!a)continue;
+                    auto& dst=frame[size_t(yy)*pitch+size_t(xx)];uint32_t out=0xff000000u;
+                    for(unsigned bit=0;bit<24;bit+=8){const unsigned src=(rgba>>bit)&255,old=(dst>>bit)&255;out|=((src*a+old*(255-a)+127)/255)<<bit;}dst=out;
+                }
+            }
+        }
         return true;
     }
 
@@ -128,6 +165,37 @@ public:
               clip_left + maxwidth, screenw, screenh);
         return true;
     }
+
+    // Menu path only: paint glyphs whose ink intersects [clip_left, clip_right).
+    // Origin is the unclipped pen position (same as draw's x). Does not write
+    // left of clip_left, so callers do not need a keep/restore strip.
+    bool draw_clipped(uint32_t* frame, size_t pitch, int x, int y,
+                      const std::string& utf8, uint32_t rgba, int height,
+                      int clip_left, int clip_right,
+                      int screenw = 1280, int screenh = 720) {
+        if (!ready()) return false;
+        if (!frame || height <= 0 || height > 256 || clip_right <= clip_left ||
+            screenw <= 0 || screenh <= 0 || pitch < size_t(screenw) ||
+            pitch > std::numeric_limits<size_t>::max() / size_t(screenh)) return true;
+        const Layout& layout = cached_layout(utf8, height);
+        const float scale = stbtt_ScaleForMappingEmToPixels(&faces_[0].info, float(height));
+        const int64_t baseline = int64_t(y) + std::lround(faces_[0].ascent * scale);
+        paint(frame, pitch, layout, x, baseline, rgba, clip_left, clip_right,
+              screenw, screenh);
+        return true;
+    }
+
+
+    static constexpr size_t layout_cache_rows = 10;
+    static constexpr size_t layout_cache_per_row = 8;
+    static constexpr size_t layout_cache_pages = 2;
+    static constexpr size_t layout_cache_chrome = 64;
+    static constexpr size_t max_layout_cache =
+        layout_cache_rows * layout_cache_per_row * layout_cache_pages + layout_cache_chrome;
+    size_t layout_cache_size() const { return layouts_.size(); }
+    size_t layout_cache_hits() const { return layout_hits_; }
+    size_t layout_cache_misses() const { return layout_misses_; }
+    void reset_layout_stats() { layout_hits_ = layout_misses_ = 0; }
 
 private:
     struct Face { stbtt_fontinfo info{}; int ascent = 0, descent = 0, linegap = 0; };
@@ -155,6 +223,37 @@ private:
     std::vector<Face> faces_;
     std::map<Key, std::shared_ptr<Glyph>> cache_;
     size_t cache_bytes_ = 0;
+    // Layout entries: see public max_layout_cache. Eviction is LRU.
+    std::map<std::pair<int, std::string>, Layout> layouts_;
+    std::list<std::pair<int, std::string>> layout_lru_;
+    std::map<std::pair<int, std::string>, std::list<std::pair<int, std::string>>::iterator> layout_place_;
+    size_t layout_hits_ = 0, layout_misses_ = 0;
+
+    void evict_layout() {
+        if (layout_lru_.empty()) return;
+        const auto key = layout_lru_.front();
+        layout_lru_.pop_front();
+        layout_place_.erase(key);
+        layouts_.erase(key);
+    }
+
+    const Layout& cached_layout(const std::string& s, int height) {
+        const std::pair<int, std::string> key{height, s};
+        const auto found = layouts_.find(key);
+        if (found != layouts_.end()) {
+            const auto place = layout_place_.find(key);
+            if (place != layout_place_.end())
+                layout_lru_.splice(layout_lru_.end(), layout_lru_, place->second);
+            ++layout_hits_;
+            return found->second;
+        }
+        ++layout_misses_;
+        while (layouts_.size() >= max_layout_cache) evict_layout();
+        const auto inserted = layouts_.emplace(key, make_layout(s, height)).first;
+        layout_lru_.push_back(key);
+        layout_place_[key] = std::prev(layout_lru_.end());
+        return inserted->second;
+    }
 
     static uint32_t be32(const unsigned char* p) {
         return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];

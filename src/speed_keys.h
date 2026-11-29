@@ -1,4 +1,5 @@
 #pragma once
+#include "menu_diagnostics.h"
 // P8.3 (current build 0.2.77-p8.11-r2): speed.cfg keyed by JAR SHA256 ("sha256:<hex>") instead of full path.
 // Old path keys are migrated once (jar hashed if it still exists); unresolvable keys are kept
 // verbatim (preserved, ignored). speed.cfg.bak is written once before the first rewrite.
@@ -12,6 +13,7 @@
 #include <sys/stat.h>
 #include "host_speed.h"
 #include "suite_identity.h"
+#include "menu_io.h"
 
 namespace speed_keys {
 
@@ -69,15 +71,19 @@ inline bool save_cache(State& s) {
 // Returns "" if the jar cannot be read.
 inline std::string jar_sha(State& s, const std::string& path) {
     struct stat st;
-    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return "";
+    { MENU_DIAG_SCOPE(speed_stat,SpeedStat);
+      menu_io::note(menu_io::Source::SpeedKey,'s');
+      if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return ""; }
     auto it = s.cache.find(path);
     if (it != s.cache.end() && it->second.size == (uint64_t)st.st_size && it->second.mtime == (int64_t)st.st_mtime) { s.hits++; return it->second.sha; }
+    MENU_DIAG_SCOPE(speed_hash,SpeedHash);
     FILE* f = std::fopen(path.c_str(), "rb");
+    menu_io::note(menu_io::Source::SpeedKey,'o');
     if (!f) return "";
     rms_suite_identity_detail::Sha256 h;
     static uint8_t buf[65536];
     size_t n;
-    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) h.update(buf, n);
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) { MENU_DIAG_BYTES(speed_hash,n); menu_io::note(menu_io::Source::SpeedKey,'r',n); h.update(buf, n); }
     const bool err = std::ferror(f) != 0;
     std::fclose(f);
     if (err) return "";
@@ -93,6 +99,45 @@ inline std::string key_for(State& s, const std::string& path) {
     if (!k.empty()) s.memo[path] = k;
     return k;
 }
+// RAM-only: fill hash cache and memo from a pack. No stat or JAR read.
+inline void install(State& s, const std::string& path, uint64_t size, int64_t mtime, const std::string& sha) {
+    if (path.empty() || sha.size() != 64) return;
+    CacheEntry e; e.size = size; e.mtime = mtime; e.sha = sha;
+    s.cache[path] = e; s.memo[path] = "sha256:" + sha;
+}
+// Capture metadata before the archive read, then verify it again before
+// associating its exact loaded-byte digest with a reusable path cache entry.
+inline bool file_stamp(const std::string& path, CacheEntry& stamp) {
+    MENU_DIAG_SCOPE(speed_stat,SpeedStat);
+    menu_io::note(menu_io::Source::SpeedKey,'s');
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    stamp.size = uint64_t(st.st_size); stamp.mtime = int64_t(st.st_mtime);
+    return true;
+}
+inline bool remember_loaded(State& s, const std::string& path, size_t size,
+                            const std::string& sha, const CacheEntry* before) {
+    CacheEntry after;
+    const bool stable = before && file_stamp(path, after) &&
+        before->size == size && after.size == size && before->mtime == after.mtime;
+    if (!stable || !is_hash_key("sha256:" + sha)) {
+        s.memo.erase(path);
+        if (s.cache.erase(path)) s.cache_dirty = true;
+        return false;
+    }
+    auto found = s.cache.find(path);
+    if (found == s.cache.end() || found->second.size != after.size ||
+        found->second.mtime != after.mtime || found->second.sha != sha) {
+        after.sha = sha; s.cache[path] = after; s.cache_dirty = true;
+    }
+    s.memo[path] = "sha256:" + sha;
+    return true;
+}
+inline int lookup_sha(const std::map<std::string, int>& speeds, const std::string& sha, int default_speed=60) {
+    const auto found = speeds.find("sha256:" + sha);
+    return host_speed::normalize(found == speeds.end() ? default_speed : found->second);
+}
+inline bool memoized(const State& s, const std::string& path) { return s.memo.count(path)!=0; }
 
 inline bool copy_file(const std::string& from, const std::string& to) {
     std::ifstream in(from.c_str(), std::ios::binary); if (!in) return false;
@@ -126,10 +171,10 @@ inline MigrateResult migrate(State& s, std::map<std::string, int>& speeds) {
 }
 
 inline int lookup(State& s, std::map<std::string, int>& speeds, const std::string& path) {
-    if (speeds.empty()) return 0; // No per-game overrides: no JAR I/O just to display Native.
+    if (speeds.empty()) return 60; // New games default to 60; no JAR I/O for an empty override map.
     const std::string k = key_for(s, path);
     auto it = k.empty() ? speeds.end() : speeds.find(k);
-    return it == speeds.end() ? 0 : host_speed::normalize(it->second);
+    return it == speeds.end() ? 60 : host_speed::normalize(it->second);
 }
 
 } // namespace speed_keys

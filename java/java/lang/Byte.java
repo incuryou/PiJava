@@ -5,6 +5,10 @@ public final class Byte {
     byte value;
     public Byte(byte value) { this.value = value; }
     public byte byteValue() { return value; }
+    public boolean equals(Object other) {
+        return other instanceof Byte && ((Byte)other).value == value;
+    }
+    public int hashCode() { return (int)value; }
     public static byte parseByte(String text) { return parseByte(text,10); }
     public static byte parseByte(String text,int radix) {
         int n=Integer.parseInt(text,radix);

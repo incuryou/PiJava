@@ -13,19 +13,40 @@ static void layout_class(int id) {
     for (const auto& f : c.fields) if (f.is_static && (f.desc == "J" || f.desc == "D")) c.statics[f.slot] = Value::of_l(0);
 }
 static int load_class_bytes(const std::string& name, const std::vector<uint8_t>& data);
+// M4: reject filesystem classpath traversal only. JAR map lookup is unchanged.
+static bool classpath_fs_unsafe(const std::string& name) {
+    if (name.empty()) return true;
+    if (name[0] == '/' || name[0] == '\\') return true;
+    if (name.size() >= 2 && name[1] == ':' &&
+        ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')))
+        return true;
+    size_t i = 0;
+    for (;;) {
+        size_t j = name.find_first_of("/\\", i);
+        if (j == std::string::npos) j = name.size();
+        if (j == i) return true;
+        if (j - i == 2 && name[i] == '.' && name[i + 1] == '.') return true;
+        if (j == name.size()) return false;
+        i = j + 1;
+    }
+}
 static int load_class_file(const std::string& name, bool fatal) {
     if (VMS_CL(g_class_index).count(name)) return VMS_CL(g_class_index)[name];
     // Keep an owned reference while parsing: a failed binding may invalidate the store.
     if(auto sealed=m3g_gpu_bridge::sealed_class_bytes(name))return load_class_bytes(name,*sealed);
-    for (const auto& dir : VMS_CL(g_classpath)) {
-        std::ifstream in(dir + "/" + name + ".class", std::ios::binary);
-        if (!in) continue;
-        std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), {});
-        return load_class_bytes(name, data);
+    if (!classpath_fs_unsafe(name)) {
+        for (const auto& dir : VMS_CL(g_classpath)) {
+            std::ifstream in(dir + "/" + name + ".class", std::ios::binary);
+            if (!in) continue;
+            std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), {});
+            return load_class_bytes(name, data);
+        }
     }
     auto it = VMS_CL(g_jar_files).find(name + ".class");
     if (it != VMS_CL(g_jar_files).end()) return load_class_bytes(name, it->second);
+    const bool damaged = p125_known_bad(name + ".class", "class");
     if (!fatal) return -1;
+    if (damaged) die("class entry damaged: " + name + ".class (ZIP CRC mismatch, entry excluded)");
     std::string have;
     int shown = 0;
     for (auto& kv : VMS_CL(g_jar_files)) {
@@ -77,38 +98,61 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
     int ifc = u2();
     std::vector<int> iface_cp(ifc);
     for (int i = 0; i < ifc; ++i) iface_cp[i] = u2();
-    std::string this_name = cp[cp[this_idx].a].utf;
+    auto cp_ok = [&](int i) { return i > 0 && (size_t)i < cp.size(); };
+    auto cp_ent = [&](int i) -> const CpEntry& {
+        if (!cp_ok(i)) die("truncated " + name);
+        return cp[i];
+    };
+    auto cp_utf_at = [&](int i) -> const std::string& { return cp_ent(i).utf; };
+    auto cp_class_utf = [&](int class_idx) -> const std::string& { return cp_utf_at(cp_ent(class_idx).a); };
+    std::string this_name = cp_class_utf(this_idx);
     int id = (int)VMS_CL(g_classes).size();
     VMS_CL(g_classes).push_back(Class{});
     VMS_CL(g_class_index)[this_name] = id;
     VMS_CL(g_class_index)[name] = id;
     VMS_CL(g_classes)[id].name = this_name; VMS_CL(g_classes)[id].flags = class_flags;
     VMS_CL(g_classes)[id].cp = std::move(cp);
-    if (super_idx) VMS_CL(g_classes)[id].super_id = ensure_class(VMS_CL(g_classes)[id].cp[VMS_CL(g_classes)[id].cp[super_idx].a].utf);
-    for (int ix : iface_cp) VMS_CL(g_classes)[id].interfaces.push_back(ensure_class(VMS_CL(g_classes)[id].cp[VMS_CL(g_classes)[id].cp[ix].a].utf));
+    auto& pool = VMS_CL(g_classes)[id].cp;
+    auto pool_ok = [&](int i) { return i > 0 && (size_t)i < pool.size(); };
+    auto pool_ent = [&](int i) -> const CpEntry& {
+        if (!pool_ok(i)) die("truncated " + name);
+        return pool[i];
+    };
+    auto pool_utf = [&](int i) -> const std::string& { return pool_ent(i).utf; };
+    auto pool_class_utf = [&](int class_idx) -> const std::string& { return pool_utf(pool_ent(class_idx).a); };
+    if (super_idx) VMS_CL(g_classes)[id].super_id = ensure_class(pool_class_utf(super_idx));
+    for (int ix : iface_cp) VMS_CL(g_classes)[id].interfaces.push_back(ensure_class(pool_class_utf(ix)));
     int fc = u2();
     for (int i = 0; i < fc; ++i) {
-        Field f; f.flags = u2(); f.name = VMS_CL(g_classes)[id].cp[u2()].utf; f.desc = VMS_CL(g_classes)[id].cp[u2()].utf;
+        Field f; f.flags = u2(); f.name = pool_utf(u2()); f.desc = pool_utf(u2());
         int ac = u2();
         for (int a = 0; a < ac; ++a) {
             int ni = u2(); uint32_t len = u4();
-            if (VMS_CL(g_classes)[id].cp[ni].utf == "ConstantValue" && len >= 2) f.const_idx = ru16(&data[p]);
-            p += len;
+            size_t attr_end = (len > data.size() - p) ? data.size() : p + len;
+            if (pool_utf(ni) == "ConstantValue" && len >= 2) {
+                if (p + 2 > data.size()) die("truncated " + name);
+                f.const_idx = ru16(&data[p]);
+            }
+            p = attr_end;
         }
         VMS_CL(g_classes)[id].fields.push_back(f);
     }
     int mc = u2();
     for (int i = 0; i < mc; ++i) {
-        Method m; m.flags = u2(); m.name = VMS_CL(g_classes)[id].cp[u2()].utf; m.desc = VMS_CL(g_classes)[id].cp[u2()].utf;
+        Method m; m.flags = u2(); m.name = pool_utf(u2()); m.desc = pool_utf(u2());
         m.native = (m.flags & 0x0100) != 0; m.class_id = id;
         int ac = u2();
         for (int a = 0; a < ac; ++a) {
             int ni = u2(); uint32_t len = u4();
-            if (VMS_CL(g_classes)[id].cp[ni].utf == "Code" && len >= 8) {
+            size_t attr_end = (len > data.size() - p) ? data.size() : p + len;
+            if (pool_utf(ni) == "Code" && len >= 8) {
+                if (p + 8 > data.size()) die("truncated " + name);
                 size_t q = p;
                 m.max_stack = ru16(&data[q]);
                 m.max_locals = ru16(&data[q + 2]);
                 uint32_t clen = ru32(&data[q + 4]);
+                if (q + 8 > data.size() || clen > data.size() - (q + 8) || q + 8 + (size_t)clen > p + (size_t)len)
+                    die("truncated " + name);
                 m.code.assign(data.begin() + q + 8, data.begin() + q + 8 + clen);
                 size_t hq = q + 8 + clen;
                 if (hq + 2 <= p + len) {
@@ -121,14 +165,27 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
                     }
                 }
             }
-            p += len;
+            p = attr_end;
         }
         VMS_CL(g_classes)[id].methods.push_back(std::move(m));
     }
     layout_class(id);
     bind_library_layout(id, data);
+#if J2ME_OPT_DEADLINE_YIELD60
+    bind_deadline_console_api(id,data);
+#endif
     m3g_gpu_bridge::bind_class(id, data, name);
+    // Pins API implementation identity, not a game/JAR whitelist.
+    const char* startup_sha=nullptr;
+    if(name=="javax/microedition/midlet/MIDlet")startup_sha="027f3c7d5971b2aea16f6612c2a2e6c917ec673afe5cd192256328d00215303e";
+    else if(name=="javax/microedition/midlet/MIDlet$StartTask")startup_sha="cbf1e1cbc4080282ad041b60fbd5a5864fc452c0858c095ab671b59b9dc52b4f";
+    else if(name=="java/lang/Thread")startup_sha="b3f27b5146070f650030e25a5e80d0089c8387ee6a7917ec388052b0f5ab217a";
+    VMS_CL(g_classes)[id].trusted_startup_api=startup_sha && VMS_CL(g_classes)[id].name==name && rms_jar_identity(data.data(),data.size())==startup_sha;
     Class& c = VMS_CL(g_classes)[id];
+    if (m3g_gpu_bridge::trusted_class(id,"javax/microedition/media/Manager")) {
+        auto* factory=find_method(id,"createPlayer","(Ljava/io/InputStream;Ljava/lang/String;)Ljavax/microedition/media/Player;",false);
+        if (factory) factory->mmapi_stream_factory=true;
+    }
     for (auto& f : c.fields) if (f.is_static && f.const_idx > 0 && f.const_idx < (int)c.cp.size()) {
         const CpEntry& e = c.cp[f.const_idx];
         if (e.tag == 3 || e.tag == 4) c.statics[f.slot] = Value::of_i(e.a);
@@ -137,4 +194,3 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
     }
     return id;
 }
-

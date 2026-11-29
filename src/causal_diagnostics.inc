@@ -17,7 +17,10 @@ static void diag_sleep_start(JavaThreadContext& t,int64_t requested,int64_t effe
     if(requested>120||effective>=50){char line[640];std::snprintf(line,sizeof(line),"id=%llu thread=%d generation=%u method=%s bci=%d requested_ms=%lld effective_ms=%lld route=%s cap=%d owned_before=%d paced_after=%d deadline_ms=%lld deadline_us=%lld scale=%.6f",(unsigned long long)id,r.thread,r.generation,g_device_diag.labels.get(r.method),r.bci,(long long)requested,(long long)effective,runtime_cause::route_name(route),r.cap,int(owned),int(r.paced_after),(long long)r.deadline_ms,(long long)r.deadline_us,r.clock_scale);g_device_diag.flight.note(r.started_us,"sleep_request",line);}
 }
 static void diag_sleep_ready(JavaThreadContext& t){g_device_diag.sleeps.ready(t.ref,diag_thread_generation(t),paint_clock_us());}
-static void diag_sleep_dispatch(JavaThreadContext& t){g_device_diag.sleeps.dispatch(t.ref,diag_thread_generation(t),paint_clock_us());}
+static void diag_sleep_dispatch(JavaThreadContext& t){
+    g_device_diag.sleeps.dispatch(t.ref,diag_thread_generation(t),paint_clock_us());
+    if(wait_trace_on)wait_trace_end(t,"dispatch","admitted");
+}
 static void diag_sleep_cancel(JavaThreadContext& t,runtime_cause::CancelReason reason){g_device_diag.sleeps.cancel(t.ref,diag_thread_generation(t),paint_clock_us(),reason);}
 static void diag_causal_reset(){
     auto& d=g_device_diag;d.sleeps.cancel_all(paint_clock_us());d.sleeps.clear_window();d.allocations.clear();

@@ -19,6 +19,8 @@ if not a.skip_compile:
     print('build_rc',r.returncode,flush=True)
     if r.returncode:raise SystemExit(r.returncode)
 cases=[tuple(map(int,x.split('/'))) for x in a.case] if a.case else [(m,c) for m in range(8) for c in [0,60]]+[(m,30) for m in range(4)]+[(m,60) for m in [8,9,10,12,13,14,15,16,17]]
+if not a.case:
+    cases += [(18,cap) for cap in (0,30,60)] + [(mode,60) for mode in range(19,24)]
 results=[]
 for mode,cap in cases:
     command=[str(binary),str(mode),str(cap),str(classes)];start=time.monotonic()

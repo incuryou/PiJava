@@ -11,7 +11,34 @@ struct TimeGatePattern {
     int local = -1;
     int64_t millis = 0;
     int static_field = -1, anchor_clock_pc = -1, site_pc = -1;
+    bool nested_frame_wait = false;
+    int ready_pc = -1;
+    bool guarded_absolute = false;
 };
+
+// An absolute poll with a separate clock check for a backwards timestamp:
+// yield(); if (clock() < anchor) goto ready;
+// if (clock() < anchor + constant) goto yield;
+// ready: anchor = clock();
+template<class LongConstant,class IsClock,class IsYield>
+TimeGatePattern recognize_guarded_absolute_time_gate(const std::vector<uint8_t>& code,int clock,
+                                                    LongConstant constant,IsClock is_clock,IsYield is_yield) {
+    if(clock<11||size_t(clock+15)>=code.size())return {};
+    const auto cp=[&](int p){return (int(code[p+1])<<8)|code[p+2];};
+    const auto jump=[&](int p){return p+int16_t(cp(p));};
+    const int load=code[clock+3];
+    const int ready=clock+12;
+    if(load<0x1f||load>0x21||code[clock-11]!=0xb8||!is_yield(cp(clock-11))||
+       code[clock-8]!=0xb8||cp(clock-8)!=cp(clock)||!is_clock(cp(clock))||
+       code[clock-5]!=load||code[clock-4]!=0x94||code[clock-3]!=0x9b||jump(clock-3)!=ready||
+       code[clock+4]!=0x14||code[clock+7]!=0x61||code[clock+8]!=0x94||
+       code[clock+9]!=0x9b||jump(clock+9)!=clock-11||code[ready]!=0xb8||cp(ready)!=cp(clock)||
+       code[ready+3]!=0x3f+load-0x1e)return {};
+    const auto period=constant(cp(clock+4));
+    if(period<17||period>120)return {};
+    TimeGatePattern gate;gate.local=load-0x1e;gate.millis=period;gate.site_pc=clock;
+    gate.guarded_absolute=true;return gate;
+}
 
 // Entire static (J)V helper: add this invocation's current clock to its long
 // argument, then only compare/yield until that absolute deadline. The caller
@@ -103,9 +130,12 @@ struct FieldGateAnchor {
     void record(const void* m,int pc,int cp,int64_t v,int64_t now,uint64_t drawn) {
         method=m;clock_pc=pc;field=cp;value=v;real_us=now;draws=drawn;
     }
-    bool owns(const void* m,const TimeGatePattern& gate,int64_t current,int64_t now,uint64_t drawn) const {
+    bool matches(const void* m,const TimeGatePattern& gate,int64_t current,int64_t now) const {
         return method==m && clock_pc==gate.anchor_clock_pc && field==gate.static_field &&
-            current==value && drawn>draws && now>=real_us && now-real_us<=120000;
+            current==value && now>=real_us && now-real_us<=120000;
+    }
+    bool owns(const void* m,const TimeGatePattern& gate,int64_t current,int64_t now,uint64_t drawn) const {
+        return drawn>draws && matches(m,gate,current,now);
     }
 };
 inline int field_clock_store(const std::vector<uint8_t>& code,int next_pc) {
@@ -153,6 +183,55 @@ TimeGatePattern recognize_time_gate(const std::vector<uint8_t>& code, int clock_
     return {};
 }
 
+// A yield timeout renewed inside a longer Canvas repaint deadline measures an
+// inner timer tick. The CPU-idle wait still applies. Let the existing drawing
+// learner measure the whole update instead of certifying the tick as a frame.
+template<class Length, class IsClock, class IsCanvas, class LongConstant>
+bool nested_repaint_tick(const std::vector<uint8_t>& code, int poll, const TimeGatePattern& gate,
+                         Length length, IsClock is_clock, IsCanvas is_canvas, LongConstant constant) {
+    if (gate.local < 0 || poll < 0 || code.size() > 512) return false;
+    std::vector<int> at;
+    for (int pc = 0; pc < int(code.size());) {
+        const int len = length(pc);
+        if (len <= 0 || len > int(code.size()) - pc) return false;
+        at.push_back(pc);
+        pc += len;
+    }
+    const auto found = std::lower_bound(at.begin(), at.end(), poll);
+    if (found == at.end() || *found != poll) return false;
+    const int tick = int(found - at.begin());
+    auto op = [&](int i) { return code[at[i]]; };
+    auto cp = [&](int i) { return (int(code[at[i]+1]) << 8) | code[at[i]+2]; };
+    auto branch = [&](int i) { return at[i] + int16_t(cp(i)); };
+    auto clock = [&](int i) { return op(i) == 0xb8 && is_clock(cp(i)); };
+    auto store = [&](int i) { return clock_long_local_store(code, at[i]); };
+    auto load = [&](int i) {
+        if (op(i) == 0x16) return int(code[at[i]+1]);
+        return op(i) >= 0x1e && op(i) <= 0x21 ? int(op(i))-0x1e : -1;
+    };
+    if (tick < 18 || !clock(tick-2) || store(tick-1) != gate.local) return false;
+    for (int i = 0; i + 15 < tick-2; ++i) {
+        if (!clock(i) || op(i+2) != 0x2a || op(i+3) != 0xb6 ||
+            !is_canvas(cp(i+3), "repaint") || op(i+4) != 0x2a || op(i+5) != 0xb6 ||
+            !is_canvas(cp(i+5), "serviceRepaints") || !clock(i+6) || op(i+8) != 0x09 ||
+            op(i+12) != 0x65 || op(i+13) != 0x14 || op(i+14) != 0x94 || op(i+15) != 0x9c) continue;
+        const int start = store(i+1), current = store(i+7), previous = store(i+9);
+        std::array<int,4> locals = {start, current, previous, gate.local};
+        std::sort(locals.begin(), locals.end());
+        if (locals[0] < 0 || locals[0]+1 >= locals[1] || locals[1]+1 >= locals[2] ||
+            locals[2]+1 >= locals[3] || load(i+10) != current || load(i+11) != start) continue;
+        const auto period = constant(cp(i+13));
+        if (period <= gate.millis || period > 120) continue;
+        const int exit = branch(i+15);
+        auto end = std::lower_bound(found, at.end(), exit);
+        if (end == at.end() || *end != exit || end - found < 8) continue;
+        const int back = int(end-at.begin())-1;
+        if (op(back) == 0xa7 && branch(back) == at[i+10] &&
+            store(back-1) == current && clock(back-2)) return true;
+    }
+    return false;
+}
+
 // Two deliberately narrow extensions: a static-long anchor followed by the
 // existing pure wait path, or a cached static-long difference guarded by
 // `difference > 0 && difference < constant`. No arbitrary field expression,
@@ -166,7 +245,7 @@ TimeGatePattern recognize_field_time_gate(const std::vector<uint8_t>& code,int c
     auto op=[&](int p,int value){return p>=0 && p<size && code[p]==value;};
     if(!op(next_pc,0xb2) || !is_long_static(cp(next_pc)) || !op(next_pc+3,0x65))return {};
     const int anchor=cp(next_pc);
-    int p=next_pc+4,site=clock_pc;int64_t period=0;
+    int p=next_pc+4,site=clock_pc,ready_pc=-1;int64_t period=0;
     if(op(p,0x14)) {
         period=constant(cp(p));p+=3;
         if(period<8 || period>120)return {};
@@ -187,6 +266,7 @@ TimeGatePattern recognize_field_time_gate(const std::vector<uint8_t>& code,int c
             return {};
         }
         if(!closed)return {};
+        ready_pc=ready;
     } else if(op(p,0xb3)&&is_long_static(cp(p))) {
         const int difference=cp(p);p+=3;
         if(difference==anchor)return {};
@@ -216,8 +296,43 @@ TimeGatePattern recognize_field_time_gate(const std::vector<uint8_t>& code,int c
     }
     if(anchor_clock<0 || writes!=1)return {};
     TimeGatePattern gate;gate.millis=period;gate.static_field=anchor;
-    gate.anchor_clock_pc=anchor_clock;gate.site_pc=site;return gate;
+    gate.anchor_clock_pc=anchor_clock;gate.site_pc=site;gate.ready_pc=ready_pc;return gate;
 }
+
+// Two different, completed tick deadlines with no intervening drawing are
+// evidence for this activation. Require the previous complete drawing gap
+// and carry its evidence only as far as the next owned drawing.
+struct NestedTickObservation {
+    const void* method = nullptr;
+    int site = -1, canvas = 0;
+    uint64_t owner_draws = 0, all_draws = 0;
+    int64_t last_anchor = -1;
+    bool multiple = false, previous_multiple = false, observed = false;
+
+    void reject() { *this = {}; observed = true; }
+
+    bool subframe(const void* m, int pc, int shown, uint64_t owned, uint64_t total, int64_t anchor) {
+        if (!owned || !total || !shown || anchor < 0) { reject(); return false; }
+        if (m!=method || pc!=site || shown!=canvas || anchor<last_anchor ||
+            owned<owner_draws || total<all_draws || owned-owner_draws!=total-all_draws ||
+            owned-owner_draws>1) {
+            // Only the very first expiry is held for observation. A subsequent
+            // foreign draw, identity change or multi-draw update always takes
+            // the original path, even when it occurs on every update.
+            const bool first=!observed;
+            reject(); method=m; site=pc; canvas=shown;
+            owner_draws=owned; all_draws=total; last_anchor=anchor;
+            return first;
+        }
+        if (owned != owner_draws) {
+            previous_multiple=multiple;
+            multiple=false; last_anchor=-1; owner_draws=owned; all_draws=total;
+        }
+        if (last_anchor>=0 && anchor>last_anchor) multiple=true;
+        last_anchor=anchor;
+        return previous_multiple || multiple;
+    }
+};
 
 struct PollGateState {
     const void* method = nullptr;

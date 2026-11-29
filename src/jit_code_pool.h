@@ -154,7 +154,14 @@ struct CodeBlock {
 };
 inline std::vector<std::weak_ptr<CodeBlock>>& code_blocks(){static std::vector<std::weak_ptr<CodeBlock>> blocks;return blocks;}
 struct QuarantinedPages {std::shared_ptr<CodeBlock> block;unsigned page=0,pages=0;};
-inline std::deque<QuarantinedPages>& code_quarantine(){static std::deque<QuarantinedPages> q;return q;}
+inline std::deque<QuarantinedPages>& code_quarantine(){
+    // Static CodeSlice owners (including the VM region map) can retire after
+    // function-local statics would be destroyed. Keep this FIFO alive until
+    // process termination; normal retirement still enforces the same bounded
+    // quarantine and releases old pages through release_oldest_quarantine().
+    static auto* const q=new std::deque<QuarantinedPages>();
+    return *q;
+}
 inline void release_oldest_quarantine(){
     auto& q=code_quarantine();if(q.empty())return;auto& e=q.front();CodeBlock::mark(e.block->used,e.page,e.pages,false);
     auto& s=code_pool_stats();s.quarantined_pages-=e.pages;++s.quarantine_releases;q.pop_front();

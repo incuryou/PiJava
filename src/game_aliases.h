@@ -31,8 +31,8 @@ struct Store {
     std::map<std::string,std::string> values;
     bool writable=false;
     bool load(const std::string& file){
-        values.clear();writable=false;errno=0;FILE* f=std::fopen(file.c_str(),"rb");
-        if(!f&&errno==ENOENT){errno=0;f=std::fopen((file+".previous").c_str(),"rb");if(!f&&errno==ENOENT){writable=true;return true;}}
+        writable=false;errno=0;FILE* f=std::fopen(file.c_str(),"rb");
+        if(!f&&errno==ENOENT){errno=0;f=std::fopen((file+".previous").c_str(),"rb");if(!f&&errno==ENOENT){values.clear();writable=true;return true;}}
         if(!f)return false;
         std::string record;char buf[4096];size_t n;
         while((n=std::fread(buf,1,sizeof(buf),f))!=0){record.append(buf,n);if(record.size()>max_file)break;}

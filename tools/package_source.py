@@ -12,7 +12,7 @@ import zipfile
 
 SELF_MANIFEST = "SOURCE-MANIFEST.json"
 ROOT_OUTPUT_DIRS = frozenset({"build", "rms"})
-CACHE_DIRS = frozenset({".git", "__pycache__"})
+CACHE_DIRS = frozenset({".git", "__pycache__", ".superpowers"})
 POLICY = {
     "root_output_directories": sorted(ROOT_OUTPUT_DIRS),
     "cache_directories_at_any_depth": sorted(CACHE_DIRS),

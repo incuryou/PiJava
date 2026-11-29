@@ -13,7 +13,7 @@ inline bool parse_decimal(const std::string& text,int64_t& out) {
     out=negative?(value==uint64_t(INT64_MAX)+1?INT64_MIN:-int64_t(value)):int64_t(value);return true;
 }
 inline bool frozen() {
-    return VMS_PLAT(g_host_frozen236)&&VMS_PLAT(g_host_paused)&&
+    return !startup_state_blocked()&&VMS_PLAT(g_host_frozen236)&&VMS_PLAT(g_host_paused)&&
         !VMS_EXEC(g_run_depth)&&!VMS_EXEC(g_pump_depth)&&!jit236::active_code_calls();
 }
 inline bool integer_kind(char k){return k=='B'||k=='S'||k=='C'||k=='I'||k=='J';}

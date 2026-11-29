@@ -4,11 +4,19 @@
 
 **A J2ME / MIDP emulator for Nintendo Switch homebrew environments.**
 
-[Download Fit41-menu7](https://github.com/incuryou/PiJava/releases/tag/v0.2.114-keyui7-gpuf5-fit41-menu7) · [中文](README.md) · [Build](docs/BUILDING.md) · [Usage](docs/USAGE.md) · [Third-party licenses](THIRD_PARTY.md)
+[Download current source](https://github.com/incuryou/PiJava/archive/refs/heads/main.zip) · [中文](README.md) · [Build](docs/BUILDING.md) · [Usage](docs/USAGE.md) · [Third-party licenses](THIRD_PARTY.md)
 
-Current release: **Fit41-menu7 / KeyUI7 / GPUF5**, build `0.2.114-keyui7-gpuf5-fit41-menu7`, NACP `0.2.114-k7-f41n`. Title ID remains `05004A324D450000`.
+The current source is **0.2.130 R51**, with build ID `0.2.130-R51-Fixes`, NACP version `130-R51-Fix`, and title ID `05004A324D450000`.
 
-## Fit41-menu7
+## 0.2.130 R51
+
+- Speeds up row-wise ARGB transfers and avoids repeated lookups in the region JIT.
+- Fixes an extra wait after closing the L3 menu and repeated early wakeups within a single presentation cycle in Native mode.
+- Improves short-array reuse, FPS overlay updates, and Switch audio queue refill.
+
+The handoff includes Linux replay, Cortex-A57 QEMU, and GPU and CPU-only Switch build results. Physical Switch performance and audio still need on-device testing. [R51 notes in Chinese](docs/R51.md)
+
+## Fit41-menu7 (historical)
 
 Ten-row game lists, favorites, search and Chinese aliases; an in-game integer search/editor; Micro3D/M3G compatibility work; native image/presentation workers and conservative busy-wait handling. See the [feature and validation notes](docs/FIT41.md). Host tests and content checks do not establish physical Switch performance or guaranteed 60 FPS.
 
@@ -47,10 +55,10 @@ The Java VM remains cooperatively scheduled. Host workers handle audio, GC traci
 ## Build and downloads
 
 ```sh
-python3 -B tools/build.py --frozen-java
-DEVKITPRO=/opt/devkitpro python3 -B tools/build.py --switch --frozen-java
+bash BUILD-R6-DESKTOP.sh
+DEVKITPRO=/opt/devkitpro bash BUILD-R6-DESKTOP.sh --switch
 ```
 
-The standalone NSP does not require an external NRO. Release attachments include the matching source, NRO, feature notes and checksums. Production files and documentation are maintained in this repository; the complete source archive also contains regression fixtures. Commercial games, saves, private keys, original user logs and SDK installations are not distributed.
+The R51 build scripts use the switches from the handoff. The historical Fit41-menu7 release provides an NRO and a standalone NSP. [Build instructions](docs/BUILDING.md) · [Fit41-menu7 downloads](https://github.com/incuryou/PiJava/releases/tag/v0.2.114-keyui7-gpuf5-fit41-menu7)
 
 Project code is GPL-3.0-or-later. Preserve third-party notices and licenses in [LICENSE](LICENSE), [NOTICE.md](NOTICE.md), [THIRD_PARTY.md](THIRD_PARTY.md) and [dependency sources](docs/DEPENDENCY-SOURCES.md). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md). This project is not affiliated with Nintendo or Nokia.

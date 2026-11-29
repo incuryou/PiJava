@@ -1,12 +1,14 @@
-static bool cached_elapsed_static(const Frame& fr,int cp,int64_t& value) {
+static bool cached_elapsed_static(const Frame& fr,int cp,int64_t& value,bool integer=false) {
     const auto& cls=VMS_CL(g_classes)[fr.method->class_id];
     if(cp<=0||size_t(cp)>=cls.cp.size()||cls.cp[cp].tag!=9)return false;
-    std::string c,n,d;if(!pacing_resolve_member(cls,cp,c,n,d)||d!="J")return false;
+    std::string c,n,d;if(!pacing_resolve_member(cls,cp,c,n,d)||d!=(integer?"I":"J"))return false;
     auto found=VMS_CL(g_class_index).find(c);if(found==VMS_CL(g_class_index).end())return false;
     const auto* f=find_field(found->second,n,d);
     // Volatile time fields can be inter-thread signals, never frame evidence.
     if(!f||!f->is_static||(f->flags&0x0040)||f->slot<0)return false;
-    const auto v=VMS_CL(g_classes)[f->owner].statics[f->slot];value=as_long(v);return v.is_long;
+    const auto v=VMS_CL(g_classes)[f->owner].statics[f->slot];
+    if(integer){value=v.i;return !v.is_long&&!v.ref;}
+    value=as_long(v);return v.is_long;
 }
 static bool cached_elapsed_owns(const Frame& fr,const CachedElapsedState& s) {
     const auto& t=current_context();const auto* stack=VMS_EXEC(g_active_stack);TimerFrameTask task;

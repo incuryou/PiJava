@@ -20,9 +20,11 @@ inline int page(int selected,int direction,int count,int rows) {
     return std::min(next*rows+selected%rows,count-1);
 }
 struct Repeat {
-    int direction=0;int64_t next=0;bool browsing=false;
+    int direction=0;int64_t next=0;bool browsing=false,blocked=false;
     void reset(){*this=Repeat{};}
-    int update(int held,int64_t now) {
+    void block(){reset();blocked=true;}
+    int update(int held,int64_t now,bool any_held=false) {
+        if(blocked){if(!held&&!any_held)reset();return 0;}
         if(!held){reset();return 0;}
         if(held!=direction){direction=held;next=now+300;browsing=false;return held;}
         if(now<next)return 0;

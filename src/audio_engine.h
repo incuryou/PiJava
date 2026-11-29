@@ -1,6 +1,7 @@
 #ifndef J2ME_AUDIO_ENGINE_H
 #define J2ME_AUDIO_ENGINE_H
 #include "p7_worker.h"
+#include "audio_snapshot.h"
 // Original implementation. File semantics follow MIDI Association SMF 1.0 and
 // Microsoft RIFF PCM. No third-party synthesizer, soundfont or source is embedded.
 // 48 kHz stereo, main-thread only. GM programs are approximate harmonic timbres.
@@ -19,7 +20,7 @@ namespace j2me_audio {
 class Engine {
 public:
     static constexpr int SampleRate = 48000;
-    static constexpr int Closed = 0, Prefetched = 300, Started = 400;
+    static constexpr int Closed = 0, Prefetched = SavedPrefetched, Started = 400;
     using Decoder=bool(*)(const std::vector<uint8_t>&,const std::string&,std::vector<int16_t>&,uint32_t&,int&,std::string&);
     static constexpr size_t MaxHandles = 64, MaxVoices = 64;
 private:
@@ -41,6 +42,7 @@ private:
     std::array<Player,MaxHandles> players_{};
     std::array<double,2048> sine_{}; std::array<double,128> frequencies_{};
     std::deque<int> ends_; int nextHandle_ = 1; size_t totalBytes_ = 0; bool paused_ = false;
+    bool lastLoadTolerant_ = false; // 0.2.123 P3 diagnostics only
     static uint16_t be16(const uint8_t* p) { return uint16_t(uint16_t(p[0]) << 8 | p[1]); }
     static uint32_t be32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
     static uint16_t le16(const uint8_t* p) { return uint16_t(p[0] | uint16_t(p[1]) << 8); }
@@ -49,7 +51,7 @@ private:
         v=0; for(int i=0;i<4;++i) { if(p>=end)return false; uint8_t x=b[p++];v=(v<<7)|(x&127);if(!(x&128))return true; } return false;
     }
     static bool fail(std::string& e,const char* s) { e=s; return false; }
-    static bool parseMidi(const std::vector<uint8_t>& b, Player& p, std::string& e) {
+    static bool parseMidiStrict(const std::vector<uint8_t>& b, Player& p, std::string& e) {
         if(b.size()<14)return fail(e,"truncated MIDI header");
         uint32_t h=be32(&b[4]); if(h<6||h>b.size()-8)return fail(e,"invalid MIDI header length");
         unsigned format=be16(&b[8]),tracks=be16(&b[10]),division=be16(&b[12]);
@@ -97,6 +99,93 @@ private:
         p.frames=p.events.empty()?0:p.events.back().at;
         if(!p.frames)return fail(e,"empty MIDI duration");
         p.midi=true;return true;
+    }
+    // 0.2.123 P3: one MTrk chunk's events, under exactly the strict event rules.
+    static bool parseMidiTrack(const std::vector<uint8_t>& b,size_t pos,size_t end,unsigned division,uint32_t& order,
+                               std::vector<Event>& events,uint64_t& lastTick,std::string& e) {
+        uint64_t tick=0;uint8_t running=0;bool ended=false;
+        while(pos<end) {
+            if(events.size()>=MaxEvents||order>=MaxEvents*4)return fail(e,"MIDI event limit exceeded");
+            uint32_t delta=0;if(!vlq(b,pos,end,delta))return fail(e,"invalid MIDI delta");
+            tick+=delta;if(tick>uint64_t(division)*7200*1000)return fail(e,"MIDI tick limit exceeded");
+            if(pos>=end)return fail(e,"truncated MIDI event");
+            uint8_t status=b[pos];if(status&128) {++pos;if(status<0xf0)running=status;else running=0;} else {if(!running)return fail(e,"invalid MIDI running status");status=running;}
+            Event event;event.at=tick;event.order=order++;
+            if(status==0xff) {
+                if(pos>=end)return fail(e,"truncated MIDI meta event");
+                uint8_t kind=b[pos++];uint32_t n;
+                if(!vlq(b,pos,end,n)||n>end-pos)return fail(e,"invalid MIDI meta length");
+                if(kind==0x51) {if(n!=3)return fail(e,"invalid MIDI tempo length");event.tempo=uint32_t(b[pos])<<16|uint32_t(b[pos+1])<<8|b[pos+2];if(!event.tempo)return fail(e,"zero MIDI tempo");events.push_back(event);}
+                if(kind==0x2f) {if(n)return fail(e,"invalid MIDI end-of-track");ended=true;pos+=n;if(pos!=end)return fail(e,"bytes after MIDI end-of-track");break;}
+                pos+=n;
+            } else if(status==0xf0||status==0xf7) {
+                uint32_t n;if(!vlq(b,pos,end,n)||n>end-pos)return fail(e,"invalid MIDI sysex length");pos+=n;
+            } else if(status>=0x80&&status<0xf0) {
+                unsigned kind=status&0xf0;size_t n=(kind==0xc0||kind==0xd0)?1:2;
+                if(n>end-pos)return fail(e,"truncated MIDI channel event");
+                for(size_t i=0;i<n;++i)if(b[pos+i]&128)return fail(e,"invalid MIDI data byte");
+                event.status=status;event.a=b[pos++];if(n==2)event.b=b[pos++];events.push_back(event);
+            } else return fail(e,"unsupported MIDI system event");
+        }
+        if(!ended)return fail(e,"MIDI track has no end-of-track");
+        lastTick=tick;return true;
+    }
+    // Tolerant SMF chunk walk, reached ONLY after parseMidiStrict rejected the
+    // file, so every file the strict parser accepts keeps identical events and
+    // duration. Header rules and per-track event rules are unchanged. Tolerated:
+    //  - non-MTrk (alien) chunks are skipped by their length (SMF 1.0);
+    //  - MTrk chunks beyond the header's track count are merged as extra tracks
+    //    when they parse under the strict event rules, otherwise ignored;
+    //  - an incomplete chunk after all declared tracks is ignored.
+    // Declared tracks must all be present, complete and valid. Truncated
+    // declared tracks are still rejected (see CHANGES-0.2.123-CN.md, P3).
+    static bool parseMidiTolerant(const std::vector<uint8_t>& b, Player& p, std::string& e) {
+        if(b.size()<14)return fail(e,"truncated MIDI header");
+        uint32_t h=be32(&b[4]); if(h<6||h>b.size()-8)return fail(e,"invalid MIDI header length");
+        unsigned format=be16(&b[8]),tracks=be16(&b[10]),division=be16(&b[12]);
+        if(format>1||!tracks||tracks>64||(format==0&&tracks!=1))return fail(e,"unsupported MIDI format or track count");
+        if(division&0x8000)return fail(e,"SMPTE MIDI division is unsupported");
+        if(!division)return fail(e,"zero MIDI division");
+        size_t pos=8+h;uint32_t order=0;uint64_t finalTick=0;unsigned declared=0,merged=0;
+        while(pos<b.size()) {
+            if(b.size()-pos<8) {if(declared<tracks)return fail(e,"missing MIDI track");break;}
+            const bool mtrk=!std::memcmp(&b[pos],"MTrk",4);
+            uint32_t len=be32(&b[pos+4]);pos+=8;
+            if(len>b.size()-pos) {if(declared<tracks)return fail(e,"truncated MIDI track");break;}
+            const size_t end=pos+len;
+            if(!mtrk){pos=end;continue;}
+            if(declared<tracks) {
+                uint64_t last=0;if(!parseMidiTrack(b,pos,end,division,order,p.events,last,e))return false;
+                finalTick=std::max(finalTick,last);++declared;
+            } else if(declared+merged<64) {
+                std::vector<Event> extra;uint32_t extraOrder=order;uint64_t last=0;std::string ignored;
+                if(parseMidiTrack(b,pos,end,division,extraOrder,extra,last,ignored)&&p.events.size()+extra.size()<=MaxEvents) {
+                    p.events.insert(p.events.end(),extra.begin(),extra.end());order=extraOrder;
+                    finalTick=std::max(finalTick,last);++merged;
+                }
+            }
+            pos=end;
+        }
+        if(declared<tracks)return fail(e,"missing MIDI track");
+        Event ending;ending.at=finalTick;ending.order=order++;p.events.push_back(ending);
+        std::stable_sort(p.events.begin(),p.events.end(),[](const Event& a,const Event& b){return a.at<b.at||(a.at==b.at&&a.order<b.order);});
+        uint64_t tick=0;uint32_t tempo=500000;long double elapsed=0;
+        for(auto& ev:p.events) {elapsed+=static_cast<long double>(ev.at-tick)*tempo/division;tick=ev.at;long double frames=elapsed*SampleRate/1000000;
+            if(frames>MaxFrames)return fail(e,"MIDI duration limit exceeded");
+            ev.at=uint64_t(frames+0.5L);if(ev.tempo)tempo=ev.tempo;}
+        p.frames=p.events.empty()?0:p.events.back().at;
+        if(!p.frames)return fail(e,"empty MIDI duration");
+        p.midi=true;return true;
+    }
+    // Strict first; the tolerant walk only runs on files strict rejected. On a
+    // tolerant failure the ORIGINAL strict error is reported.
+    static bool parseMidi(const std::vector<uint8_t>& b, Player& p, std::string& e, bool* tolerant=nullptr) {
+        if(tolerant)*tolerant=false;
+        if(parseMidiStrict(b,p,e))return true;
+        Player relaxed;std::string relaxedError;
+        if(!parseMidiTolerant(b,relaxed,relaxedError))return false;
+        p.events=std::move(relaxed.events);p.frames=relaxed.frames;p.midi=true;
+        e.clear();if(tolerant)*tolerant=true;return true;
     }
     static bool parseWav(const std::vector<uint8_t>& b, Player& p, std::string& e) {
         if(b.size()<12||std::memcmp(&b[8],"WAVE",4))return fail(e,"invalid WAV header");
@@ -201,11 +290,11 @@ public:
     Engine() {constexpr double pi=3.14159265358979323846;for(size_t i=0;i<sine_.size();++i)sine_[i]=std::sin(2*pi*i/sine_.size());for(size_t i=0;i<frequencies_.size();++i)frequencies_[i]=440*std::pow(2.0,(double(i)-69)/12);}
     void setDecoder(Decoder decoder){decoder_=decoder;}
     int load(const std::vector<uint8_t>& bytes,const std::string& type,std::string& error) {
-        error.clear();if(bytes.size()>MaxBytes){error="audio resource exceeds 8 MiB";return 0;}Player* slot=nullptr;for(auto& p:players_)if(!p.handle){slot=&p;break;}
+        error.clear();lastLoadTolerant_=false;if(bytes.size()>MaxBytes){error="audio resource exceeds 8 MiB";return 0;}Player* slot=nullptr;for(auto& p:players_)if(!p.handle){slot=&p;break;}
         if(!slot){error="audio player limit exceeded";return 0;}Player parsed;
         bool ok=false;if(type=="audio/x-nokia-ota"){
-            std::vector<uint8_t> smf;ok=nokia_ott236::convert(bytes,smf,error)&&parseMidi(smf,parsed,error);
-        }else if(bytes.size()>=4&&!std::memcmp(bytes.data(),"MThd",4))ok=parseMidi(bytes,parsed,error);
+            std::vector<uint8_t> smf;ok=nokia_ott236::convert(bytes,smf,error)&&parseMidi(smf,parsed,error,&lastLoadTolerant_);
+        }else if(bytes.size()>=4&&!std::memcmp(bytes.data(),"MThd",4))ok=parseMidi(bytes,parsed,error,&lastLoadTolerant_);
         else if(bytes.size()>=12&&!std::memcmp(bytes.data(),"RIFF",4)&&!std::memcmp(&bytes[8],"WAVE",4))ok=parseWav(bytes,parsed,error);
         else if(decoder_){ok=decoder_(bytes,type,parsed.pcm,parsed.pcmRate,parsed.pcmChannels,error);
             if(ok&&(parsed.pcmChannels==1||parsed.pcmChannels==2)&&parsed.pcmRate>=1000&&parsed.pcmRate<=192000&&parsed.pcm.size()%size_t(parsed.pcmChannels)==0)
@@ -220,7 +309,7 @@ public:
             else ok=false;
             if(!parsed.frames||parsed.frames>MaxFrames)ok=false;
         }
-        if(!ok)return 0;
+        if(!ok){lastLoadTolerant_=false;return 0;}
         parsed.bytes=parsed.pcm.capacity()*sizeof(int16_t)+parsed.events.capacity()*sizeof(Event);
         if(parsed.bytes>MaxTotalBytes-totalBytes_){error="audio memory budget exceeded";return 0;}
         if(nextHandle_==std::numeric_limits<int>::max()){error="audio handle space exhausted";return 0;}
@@ -242,6 +331,9 @@ public:
     size_t loadedPlayers() const {size_t n=0;for(const auto& p:players_)if(p.handle)++n;return n;}
     size_t activePlayers() const {size_t n=0;for(const auto& p:players_)if(p.handle && p.state==Started)++n;return n;}
     bool paused() const {return paused_;}
+    // 0.2.123 P3 diagnostics: whether the last successful load needed the tolerant SMF walk.
+    bool lastLoadTolerant() const {return lastLoadTolerant_;}
+    size_t retainedBytes() const {return totalBytes_;}
     bool pendingEnds() const {return !ends_.empty();}
     // P7.3 (read-only helper): render(n) can append to ends_ only if n >= this value. Conservative: every started
     // non-infinite player counts from its current frame to its end, ignoring extra loops.
@@ -266,12 +358,8 @@ public:
     }
     // Instant save keeps the decoded player, not the Java byte[] (that is cleared
     // after realize). Handles stay the same so NativePlayer.handle still matches.
-    struct SavedEvent { uint64_t at = 0; uint32_t order = 0, tempo = 0; uint8_t status = 0, a = 0, b = 0; };
-    struct SavedPlayer {
-        int handle = 0, state = Prefetched, volume = 100, loops = 1, remaining = 1;
-        uint64_t frame = 0; bool midi = false; uint32_t pcmRate = 0; int pcmChannels = 0;
-        std::vector<int16_t> pcm; std::vector<SavedEvent> events;
-    };
+    using SavedEvent = j2me_audio::SavedEvent;
+    using SavedPlayer = j2me_audio::SavedPlayer;
     std::vector<SavedPlayer> capture() const {
         std::vector<SavedPlayer> out;
         for (const auto& p : players_) {

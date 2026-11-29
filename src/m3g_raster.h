@@ -33,6 +33,8 @@ inline uint32_t m3g_pack(const int c[4]) {
 inline void m3g_unpack(uint32_t p,int c[4]) { for(int i=0;i<4;++i)c[i]=(p>>(24-8*i))&255; }
 inline int m3g_wrap(double n,int size,bool repeat) {
     if(!repeat)return n<0?0:(n>=size?size-1:int(n));
+    // A nonnegative coordinate inside the texture is already its own remainder.
+    if(n>=0 && n<size)return int(n);
     double v=std::fmod(n,double(size));if(v<0)v+=size;return int(v);
 }
 template<class IO> inline uint32_t m3g_sample(IO& io,int unit,const Texture& t,double s,double v) {
@@ -53,6 +55,13 @@ template<class IO> inline uint32_t m3g_sample(IO& io,int unit,const Texture& t,d
     return m3g_pack(out);
 }
 inline uint32_t m3g_texture_blend(uint32_t bg,uint32_t fg,const Texture& t) {
+    if(t.mode==227 && t.format==99) {
+        // RGB MODULATE truncates each product independently and keeps the base alpha.
+        const uint32_t red=((bg>>16)&255u)*((fg>>16)&255u);
+        const uint32_t green=((bg>>8)&255u)*((fg>>8)&255u);
+        const uint32_t blue=(bg&255u)*(fg&255u);
+        return (bg&0xff000000u)|((red>>8)<<16)|((green>>8)<<8)|(blue>>8);
+    }
     int b[4],f[4],c[4],o[4];m3g_unpack(bg,b);m3g_unpack(fg,f);m3g_unpack(t.color,c);
     for(int i=0;i<4;++i)o[i]=b[i];
     bool alpha=t.format==96,rgba=t.format==98||t.format==100;

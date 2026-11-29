@@ -135,24 +135,7 @@ inline void round_rect(Surface& s,int64_t x,int64_t y,int w,int h,int aw,int ah,
     };
     shape(s,x,y,ww,hh,color,inside,outline,dotted);
 }
-// Closed-form Bresenham stepping on the visible major axis preserves phase
-// and endpoint inclusion while avoiding a walk through offscreen coordinates.
-inline void line(Surface& s,int64_t x0,int64_t y0,int64_t x1,int64_t y1,uint32_t color,bool dotted=false) {
-    int64_t dx=std::abs(x1-x0),dy=std::abs(y1-y0);
-    bool swap=dy>dx;
-    if(swap){std::swap(x0,y0);std::swap(x1,y1);std::swap(dx,dy);}
-    int64_t sx=x0<x1?1:-1,sy=y0<y1?1:-1;
-    auto b=s.bounds();
-    int64_t low=swap?b.top:b.left,high=swap?b.bottom:b.right;
-    int64_t begin=std::max(int64_t(0),sx>0?low-x0:x0-high+1);
-    int64_t end=std::min(dx,sx>0?high-1-x0:x0-low);
-    for(int64_t i=begin;i<=end;++i) {
-        // Unsigned arithmetic accommodates full-range Java coordinates.
-        uint64_t minor=dx ? (uint64_t(i)*uint64_t(dy)+uint64_t(dx/2))/uint64_t(dx):0;
-        int64_t xx=x0+sx*i,yy=y0+sy*int64_t(minor);
-        if(!dotted||!(i&1)) {if(swap)s.put(yy,xx,color);else s.put(xx,yy,color);}
-    }
-}
+void line(Surface& s,int64_t x0,int64_t y0,int64_t x1,int64_t y1,uint32_t color,bool dotted=false);
 inline void triangle(Surface& s,int64_t x0,int64_t y0,int64_t x1,int64_t y1,int64_t x2,int64_t y2,uint32_t color) {
     auto edge=[](int64_t ax,int64_t ay,int64_t bx,int64_t by,int64_t xx,int64_t yy) {
         return (long double)(bx-ax)*(yy-ay)-(long double)(by-ay)*(xx-ax);

@@ -10,13 +10,14 @@ struct FramePrepBudget {
     unsigned count = 0, cursor = 0;
     int canvas = 0, period = 0, sleep_pc = -1;
     const void* sleep_method = nullptr;
+    uint64_t sleep_draws = 0;
     int64_t woke_us = 0;
     bool awaiting_wake = false, awaiting_draw = false;
     void reset() { *this = {}; sleep_pc = -1; }
     void arm(int next_canvas, int next_period, const void* method, int pc) {
         if (canvas != next_canvas || period != next_period || sleep_method != method || sleep_pc != pc) reset();
         canvas = next_canvas; period = next_period; sleep_method = method; sleep_pc = pc;
-        woke_us = 0; awaiting_wake = awaiting_draw = true;
+        sleep_draws = 0; woke_us = 0; awaiting_wake = awaiting_draw = true;
     }
     void woke(int64_t now_us) { if (awaiting_wake) { awaiting_wake = false; woke_us = now_us; } }
     void before_draw(int current_canvas, int current_period, int64_t now_us) {

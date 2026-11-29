@@ -57,6 +57,8 @@ def main():
     invoke('compile-puff',['gcc','-O2','-c',root/'src/puff.c','-o',puff],60)
     flags=['-O1','-g1','-fno-pie','-no-pie','-fsanitize=address,undefined,float-cast-overflow',
         '-fno-omit-frame-pointer','-fno-sanitize-recover=all'] if args.sanitize else ['-O2']
+    # The VM's current interpreter uses the release cooperative-worker predicates.
+    flags.append('-DJ2ME_OPT_RESOURCE_WORKER_IDLE60=1')
     binary=build.BUILD/('m3g-stage240-'+('san' if args.sanitize else 'opt'))
     invoke('compile-native',['g++']+flags+['-std=c++17','-fno-exceptions',root/'tests/m3g_row240_checks.cpp',puff,'-ldl','-o',binary],300)
     invoke('differential-and-full-images',[binary,str(args.cases),str(args.frames),str(args.start_seed)],900 if args.sanitize else 300)

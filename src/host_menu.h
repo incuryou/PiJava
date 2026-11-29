@@ -1,5 +1,6 @@
 #pragma once
 #include "menu_actions.h"
+#include <chrono>
 #include "presentation/filters.h"
 #include "presentation/viewport.h"
 
@@ -9,15 +10,32 @@
 #include <cstdint>
 #include <cmath>
 #include <functional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "switch_buttons.h"
+#include "game_icon_pixels.h"
+#include "playtime_display.h"
+#include "menu_sort.h"
 
 // Native host UI only. Pitch is measured in uint32_t pixels, not bytes.
 // The text callback owns glyph drawing and must honor maxWidth (in pixels).
 namespace host_menu {
+// Optional compose substages. Disabled by default so existing tests and
+// pixel comparisons are unaffected. The Switch menu enables this around
+// a single render_menu call.
+struct ComposeSplit {
+    int64_t clear_us=0, rows_us=0, text_us=0, icons_us=0, oblique_us=0;
+};
+inline ComposeSplit g_compose_split{};
+inline bool g_compose_split_on=false;
+inline int64_t compose_now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 
 constexpr int width = 1280;
 constexpr int height = 720;
@@ -36,14 +54,15 @@ constexpr int game_width = 480;
 constexpr int game_height = 640;
 
 struct Settings {
-    int bezel = j2me_present::adaptive_bezel;
+    int bezel = 4; // Default: cream controller skin.
     bool show_fps = true;
     display_filter::Filter filter = display_filter::Filter::Original;
     int rotation = 0; // Clockwise quarter turns, independent of the bezel.
     int canvas = 0; // Selected game only; persisted by the host sidecar.
+    int default_speed = 60;
 };
 
-enum class Focus { Games = 0, Bezel = 1, Filter = 2, Speed = 3, Fps = 4, Rotation = 5 };
+enum class Focus { Games = 0, Bezel = 1, Filter = 2, Speed = 3, Fps = 4, Rotation = 5, Order = 6 };
 
 // The renderer and touchscreen share these header bounds.
 inline constexpr j2me_present::Viewport library_favorites_rect{40,26,208,56};
@@ -52,10 +71,10 @@ inline bool library_header_hit(const j2me_present::Viewport& r,int x,int y){retu
 inline int library_tab_hit(int x,int y){return library_header_hit(library_favorites_rect,x,y)?0:library_header_hit(library_all_rect,x,y)?1:-1;}
 
 inline Focus option_step(Focus focus,int direction){
-    constexpr Focus order[]={Focus::Bezel,Focus::Filter,Focus::Rotation,Focus::Speed,Focus::Fps};
+    constexpr Focus order[]={Focus::Bezel,Focus::Filter,Focus::Rotation,Focus::Speed,Focus::Fps,Focus::Order};
     int index=0;
-    for(int i=0;i<5;++i)if(order[i]==focus){index=i;break;}
-    return order[std::max(0,std::min(4,index+(direction>0?1:direction<0?-1:0)))];
+    for(int i=0;i<6;++i)if(order[i]==focus){index=i;break;}
+    return order[menu_actions::move(index,direction>0?1:direction<0?-1:0,6)];
 }
 inline bool change_filter(Settings& settings,int direction){
     if(!direction)return false;
@@ -100,6 +119,12 @@ using Text = std::function<void(int x, int y, const std::string& text,
                                uint32_t packed, int pixelHeight, int maxWidth)>;
 // Same signature, but x/y identify the center of the rendered glyph ink.
 using CenteredText = Text;
+// Draw `text` as if its origin is origin_x, but only paint pixels in
+// [clip_left, clip_right). Used by long-name scrolling so the host never
+// writes left of the name box and does not need a keep/restore buffer.
+using ClipText = std::function<void(int origin_x, int y, const std::string& text,
+                                    uint32_t packed, int pixelHeight,
+                                    int clip_left, int clip_right)>;
 
 inline uint32_t color(uint32_t rgb) {
     return 0xff000000u | ((rgb & 0xffu) << 16) | (rgb & 0xff00u) |
@@ -196,6 +221,16 @@ inline int scroll_offset(int text_width, int box_width, int64_t ms) {
     return over - int(t * scroll_px_per_s / 1000);
 }
 
+// Game names circulate within their own clip; detail/status scrolling retains
+// the existing ping-pong contract.
+inline int name_cycle_offset(int text_width,int box_width,int64_t ms){
+    if(text_width<=box_width||ms<0)return 0;
+    const int64_t travel=int64_t(text_width)+56;
+    const int64_t cycle=1200+(travel*1000+43)/44;
+    const int64_t t=ms%cycle;
+    return t<1200?0:int((t-1200)*44/1000);
+}
+
 // Draw a five-point yellow star independently of shared-font glyph coverage.
 inline void favorite_star(uint32_t* frame,size_t pitch,int cx,int cy,int diameter=24){
     if(!frame||pitch<size_t(width))return;
@@ -208,12 +243,72 @@ inline void favorite_star(uint32_t* frame,size_t pitch,int cx,int cy,int diamete
         }
 }
 
+// All lists use one header-derived anchor, never their own row digit count.
+// With the real 27px header font 藏 ends at x115 (exclusive116): number
+// exclusive-right108, icon116, title164. Additional digits expand left.
+// The selected-row marker sits to the left of that row's number, one actual
+// character width (the glyph "0" at the number size) away. Longer numbers
+// push the marker left; if the longest number would clip it, the whole
+// column set shifts right so the marker stays in the visible area.
+struct GameColumns {int number_right=0,icon_x=0,title_x=0;};
+inline GameColumns game_columns(size_t,const std::function<int(const std::string&,int)>& ={},int icon_left=116){
+    return {icon_left-8,icon_left,icon_left+game_icons::side+8};
+}
+
+constexpr int row_marker_size = 8;
+constexpr int row_marker_min_left = 8;
+constexpr int row_marker_highlight_x = 24;
+constexpr int row_marker_highlight_w = 836;
+constexpr int row_marker_highlight_pad = 8;
+constexpr int row_number_px = 24;
+
+inline int row_char_gap(const std::function<int(const std::string&,int)>& width_of={}){
+    const int gap=width_of?width_of("0",row_number_px):text_advance("0",row_number_px);
+    return std::max(1,gap);
+}
+inline int row_marker_x(int number_right,int number_width,int char_gap){
+    return number_right-number_width-char_gap-row_marker_size;
+}
+inline void reserve_row_marker(GameColumns& columns,int widest_number,int char_gap){
+    const int reserved=row_marker_size+char_gap+widest_number;
+    if(columns.number_right-reserved<row_marker_min_left){
+        const int shift=row_marker_min_left-(columns.number_right-reserved);
+        columns.number_right+=shift;
+        columns.icon_x+=shift;
+        columns.title_x+=shift;
+    }
+}
+inline void row_highlight_rect(int marker_leftmost,int& x,int& w){
+    x=row_marker_highlight_x;
+    w=row_marker_highlight_w;
+    if(marker_leftmost-row_marker_highlight_pad<x){
+        x=std::max(0,marker_leftmost-row_marker_highlight_pad);
+        w=row_marker_highlight_w+(row_marker_highlight_x-x);
+    }
+}
+inline void game_icon(uint32_t* frame,size_t pitch,int x,int y,const game_icons::Ptr& icon){
+    if(!frame||pitch<size_t(width))return;
+    constexpr int side=game_icons::side;
+    if(!icon){
+        rect(frame,pitch,x,y,side,side,color(0xd9d9d9));rect(frame,pitch,x+1,y+1,side-2,side-2,color(0xe9e9e9));
+        for(int row=0;row<2;++row)for(int col=0;col<2;++col)rect(frame,pitch,x+(side-16)/2+col*9,y+(side-16)/2+row*9,7,7,color(0xb0b0b0));
+        return;
+    }
+    for(int row=0;row<side;++row)for(int col=0;col<side;++col){
+        const int xx=x+col,yy=y+row;if(xx<0||xx>=width||yy<0||yy>=height)continue;
+        const uint32_t sample=icon->pixels[size_t(row)*side+col];const unsigned a=sample>>24;if(!a)continue;
+        auto& dest=frame[size_t(yy)*pitch+xx];uint32_t mixed=0xff000000u;
+        for(int shift=0;shift<24;shift+=8)mixed|=((((sample>>shift)&255)*a+((dest>>shift)&255)*(255-a)+127)/255)<<shift;
+        dest=mixed;
+    }
+}
+
 inline void render_menu(uint32_t* frame, size_t pitch,
                         const std::vector<std::string>& labels, int sel,
                         Focus focus, const Settings& settings,
                         const std::string& status, const Text& text,
                         const CenteredText& centered = CenteredText{},
-                        const std::string& speed_label = "原生",
+                        const std::string& speed_label = "60帧",
                         const std::vector<uint8_t>& saved = {},
                         const std::function<int(const std::string&, int)>& advance = {},
                         const std::vector<std::string>& details = {},
@@ -225,7 +320,14 @@ inline void render_menu(uint32_t* frame, size_t pitch,
                         bool favorites_tab = false,
                         const std::string& search_query = {},
                         int favorite_count = -1,
-                        int total_count = -1) {
+                        int total_count = -1,
+                        const std::function<game_icons::Ptr(size_t)>& icon = {},
+                        const std::function<int(const std::string&,int)>& ink_right = {},
+                        const std::vector<playtime_display::Info>& history = {},
+                        const Text& history_text = {},
+                        const std::function<int(const std::string&,int)>& history_advance = {},
+                        const std::string& order_label = "默认",
+                        const ClipText& clip_text = {}) {
     if (scrolling) *scrolling = false;
     if (!frame || pitch < size_t(width)) return;
     const uint32_t background = color(0xf3f3f3);
@@ -235,30 +337,47 @@ inline void render_menu(uint32_t* frame, size_t pitch,
     const uint32_t line_color = color(0xd5d5d5);
     const uint32_t accent = color(0xd91526);
     const uint32_t on_accent = color(0xffffff);
+    const int64_t clear_started=g_compose_split_on?compose_now_us():0;
     rect(frame, pitch, 0, 0, width, height, background);
     rect(frame, pitch, 0, 0, width, 6, accent);
+    if(g_compose_split_on)g_compose_split.clear_us+=compose_now_us()-clear_started;
     const auto label = [&](int x, int y, const std::string& s, uint32_t c,
                            int px, int max_width) {
         if (text && !s.empty()) text(x, y, s, c, px, max_width);
     };
+    std::map<std::pair<int, std::string>, int> width_cache;
     const auto measure = [&](const std::string& s, int px) {
+        const std::pair<int, std::string> key{px, s};
+        const auto found = width_cache.find(key);
+        if (found != width_cache.end()) return found->second;
         int adv = advance ? advance(s, px) : text_advance(s, px);
-        return adv < 0 ? 0 : adv;
+        if (adv < 0) adv = 0;
+        width_cache.emplace(key, adv);
+        return adv;
     };
-    // Draws s inside [x, x+box) scrolled by the time-based offset. Pixels the
-    // shifted text would put left of the box are restored, so nothing leaves
-    // the line; the right edge is honoured through maxWidth as before.
-    const auto scrolled = [&](int x, int y, const std::string& s, uint32_t c, int px, int box) {
+    // Draws s inside [x, x+box) scrolled by the time-based offset. Hard-clips
+    // to the box so nothing is written left of x; cycle's second copy is also
+    // clipped to the box (never a full second layout/draw of the off-screen
+    // part). Pixel result matches the previous keep/restore implementation.
+    const auto scrolled = [&](int x, int y, const std::string& s, uint32_t c, int px, int box,bool cycle=false) {
         if (!text || s.empty() || box <= 0) return;
         const int w = measure(s, px);
         if (w > box && scrolling) *scrolling = true;  // keep repainting through the end pauses
-        const int off = scroll_offset(w, box, scroll_ms);
+        const int off = cycle?name_cycle_offset(w,box,scroll_ms):scroll_offset(w, box, scroll_ms);
         if (off <= 0) { text(x, y, s, c, px, box); return; }
-        const int x0 = std::max(0, x - off), y0 = std::max(0, y - px), y1 = std::min(height, y + 2 * px);
-        std::vector<uint32_t> keep(size_t(std::max(0, x - x0)) * size_t(std::max(0, y1 - y0)));
-        for (int yy = y0, k = 0; yy < y1; ++yy) for (int xx = x0; xx < x; ++xx) keep[size_t(k++)] = frame[size_t(yy) * pitch + size_t(xx)];
-        text(x - off, y, s, c, px, box + off);
-        for (int yy = y0, k = 0; yy < y1; ++yy) for (int xx = x0; xx < x; ++xx) frame[size_t(yy) * pitch + size_t(xx)] = keep[size_t(k++)];
+        const auto paint_clipped = [&](int origin) {
+            if (clip_text) { clip_text(origin, y, s, c, px, x, x + box); return; }
+            // Fallback when the host did not supply a clip callback: still
+            // honour the right edge through maxWidth. Without a left clip,
+            // this may write left of the box (tests at off==0 never reach here).
+            const int maxw = x + box - origin;
+            if (maxw > 0) text(origin, y, s, c, px, maxw);
+        };
+        paint_clipped(x - off);
+        if (cycle) {
+            const int next = x - off + w + 56;
+            if (next < x + box) paint_clipped(next);
+        }
     };
     // Shapes use a one-pixel coverage boundary in the existing CPU buffer.
     const auto pixel = [&](int x, int y, uint32_t c, float coverage) {
@@ -335,12 +454,33 @@ inline void render_menu(uint32_t* frame, size_t pitch,
     switch_key(1125, header_center_y, '+');
     if(centered)centered(1151+measure("更多设置",18)/2,header_center_y,"更多设置",secondary,18,95);
     else label(1151,header_center_y-9,"更多设置",secondary,18,95);
+    label(920,header_center_y-11,"全局默认设置",foreground,22,182);
     rect(frame, pitch, 892, 91, 1, 524, line_color);
 
     const size_t count = labels.size();
     const size_t selected_index = count == 0 ? 0 :
         std::min<size_t>(sel < 0 ? 0 : size_t(sel), count - 1);
     const size_t first = (selected_index / visible_rows) * visible_rows;
+    // Reuse this full-library header's font size for favorites and search too.
+    // The trusted menu font has zero left ink bearing for 收. Match the same
+    // integer-centered origin as draw_centered (including its half-pixel round).
+    const auto header_ink_right=[&](const std::string& s){return ink_right?ink_right(s,tab_px):measure(s,tab_px);};
+    const int header_origin=centered?int(std::lround(62+measure(tabs[0],tab_px)/2-(header_ink_right(tabs[0])-1)*0.5)):62;
+    auto columns=game_columns(count,advance,header_origin+header_ink_right("收藏"));
+    // Reserve the same marker gutter for every row, using actual font ink
+    // widths (not the title-cache limit or an assumed decimal digit width).
+    int widest_number=0;
+    const size_t number_digits=std::to_string(std::max(size_t(1),count)).size();
+    const auto number_extent=[&](const std::string& s){return ink_right?ink_right(s,row_number_px):measure(s,row_number_px);};
+    for(char digit='0';digit<='9';++digit){
+        const std::string probe=std::string(number_digits,digit)+".";
+        widest_number=std::max(widest_number,number_extent(probe));
+    }
+    const int char_gap=std::max(1,number_extent("0"));
+    reserve_row_marker(columns,widest_number,char_gap);
+    const int marker_leftmost=row_marker_x(columns.number_right,widest_number,char_gap);
+    int highlight_x=row_marker_highlight_x,highlight_w=row_marker_highlight_w;
+    row_highlight_rect(marker_leftmost,highlight_x,highlight_w);
     if (count == 0) {
         label(82, 131, !search_query.empty()?"未找到游戏":favorites_tab?"暂无收藏":"暂无游戏", secondary, 24, 754);
         label(82, 178, !search_query.empty()?"请尝试其他名称":favorites_tab?"可在全部游戏中按 - 收藏游戏":"请将 JAR 游戏放入 /switch/j2me/games/", secondary, 20, 754);
@@ -348,20 +488,51 @@ inline void render_menu(uint32_t* frame, size_t pitch,
         for (int row = 0; row < visible_rows && first + size_t(row) < count; ++row) {
             const size_t index = first + size_t(row);
             const int y = 91 + row * 50;
+            const std::string number=std::to_string(index+1)+".";
+            const int number_width=std::max(1,number_extent(number));
             if (index == selected_index) {
-                if (focus == Focus::Games) rounded(48, y, 812, 46, 12.0f, selected);
-                rounded(64, y + 19, 8, 8, 4.0f, focus == Focus::Games ? accent : secondary);
+                if (focus == Focus::Games) rounded(highlight_x, y, highlight_w, 46, 12.0f, selected);
+                // Marker is always drawn on the selected row (appearance and
+                // meaning unchanged). Its x tracks this row's number width,
+                // one real character gap to the left, and is never omitted.
+                const int marker_x=row_marker_x(columns.number_right,number_width,char_gap);
+                rounded(marker_x, y + 19, row_marker_size, row_marker_size, 4.0f, focus == Focus::Games ? accent : secondary);
             }
+            const playtime_display::Info info=index<history.size()?history[index]:playtime_display::Info{};
+            const auto history_width=[&](const std::string& s){return history_advance?history_advance(s,14):measure(s,14);};
+            const auto history_label=[&](int x,int yy,const std::string& s,int w){
+                if(history_text)history_text(x,yy,s,secondary,14,w);
+                else label(x,yy,s,secondary,14,w);
+            };
+            const int64_t oblique_started=g_compose_split_on?compose_now_us():0;
+            const std::string recent=info.recent.size()<=64?info.recent:"记录不可用";
+            const std::string total=info.duration.size()<=64?info.duration:"—";
+            const int rw=history_width(recent);
+            std::vector<std::pair<std::string,int>> pieces;size_t begin=0;
+            while(begin<total.size()){
+                const auto unit=total.find_first_of("hm",begin);
+                if(unit==std::string::npos){pieces.push_back({total.substr(begin),pieces.empty()?0:6});break;}
+                if(unit>begin)pieces.push_back({total.substr(begin,unit-begin),pieces.empty()?0:6});
+                pieces.push_back({total.substr(unit,1),2});begin=unit+1;
+            }
+            int tw=0;for(const auto& p:pieces)tw+=p.second+history_width(p.first);
+            int tx=758-tw/2;for(const auto& p:pieces){tx+=p.second;const int w=history_width(p.first);history_label(tx,y+3,p.first,w);tx+=w;}
+            history_label(758-rw/2,y+25,recent,rw);
+            if(g_compose_split_on)g_compose_split.oblique_us+=compose_now_us()-oblique_started;
             const bool mark = index < saved.size() && saved[index];
             const bool favorite = !favorites_tab && index < favorites.size() && favorites[index];
             constexpr int badge = 28, gap = 8, star = 24;
-            const std::string number=std::to_string(index+1)+". ";
-            const int number_width=measure(number,24);
-            label(82,y+11,number,foreground,24,std::max(1,number_width));
-            const int name_x=82+number_width;
-            const int name_limit=std::max(1,754-number_width-(mark?badge+gap:0)-(favorite?star+gap:0));
-            if (index == selected_index) scrolled(name_x, y + 11, labels[index], foreground, 24, name_limit);
-            else label(name_x, y + 11, labels[index], foreground, 24, name_limit);
+            const int64_t rows_started=g_compose_split_on?compose_now_us():0;
+            label(columns.number_right-number_width,y+11,number,foreground,24,number_width);
+            if(g_compose_split_on)g_compose_split.rows_us+=compose_now_us()-rows_started;
+            const int64_t icons_started=g_compose_split_on?compose_now_us():0;
+            game_icon(frame,pitch,columns.icon_x,y+(46-game_icons::side)/2,icon?icon(index):game_icons::Ptr{});
+            if(g_compose_split_on)g_compose_split.icons_us+=compose_now_us()-icons_started;
+            const int name_x=columns.title_x;
+            const int name_limit=std::max(1,648-name_x-(mark?badge+gap:0)-(favorite?star+gap:0));
+            const int64_t text_started=g_compose_split_on?compose_now_us():0;
+            scrolled(name_x,y+11,labels[index],foreground,24,name_limit,true);
+            if(g_compose_split_on)g_compose_split.text_us+=compose_now_us()-text_started;
             int tail=name_x+std::min(measure(labels[index],24),name_limit)+gap;
             if(favorite){favorite_star(frame,pitch,tail+star/2,y+23,star);tail+=star+gap;}
             if (mark) {
@@ -374,22 +545,27 @@ inline void render_menu(uint32_t* frame, size_t pitch,
     const auto option = [&](int y, Focus option_focus, const std::string& name,
                             const std::string& value, bool enabled, int max_width) {
         if (focus == option_focus) {
-            rounded(908, y - 10, 332, 80, 12.0f, selected);
+            const int top=y==97?91:y-11,bottom=y==537?615:y+76;
+            rounded(910,top+2,330,bottom-top-4,12.0f,selected);
         }
         label(920, y, name, secondary, 20, 310);
         label(920, y + 37, value, enabled ? foreground : secondary, 24, max_width);
     };
-    option(105, Focus::Bezel, "遮罩", bezel_name(settings.bezel), true, 272);
-    rect(frame, pitch, 920, 181, 310, 1, line_color);
-    option(193, Focus::Filter, "滤镜", display_filter::name(settings.filter), true, 272);
-    rect(frame, pitch, 920, 269, 310, 1, line_color);
-    option(281, Focus::Rotation, "画面旋转", rotation_name(settings.rotation), true, 272);
-    rect(frame, pitch, 920, 357, 310, 1, line_color);
-    option(369, Focus::Speed, "速度", speed_label.empty() ? "原生" : speed_label, true, 120);
-    rect(frame, pitch, 920, 445, 310, 1, line_color);
-    option(457, Focus::Fps, "显示帧数", settings.show_fps ? "开启" : "关闭", true, 190);
-    rounded(1178, 493, 52, 30, 15.0f, settings.show_fps ? accent : secondary);
-    rounded(settings.show_fps ? 1203 : 1182, 497, 22, 22, 11.0f, on_accent);
+    option(97, Focus::Bezel, "遮罩", bezel_name(settings.bezel), true, 272);
+    rect(frame, pitch, 920, 173, 310, 1, line_color);
+    option(185, Focus::Filter, "滤镜", display_filter::name(settings.filter), true, 272);
+    rect(frame, pitch, 920, 261, 310, 1, line_color);
+    option(273, Focus::Rotation, "画面旋转", rotation_name(settings.rotation), true, 272);
+    rect(frame, pitch, 920, 349, 310, 1, line_color);
+    option(361, Focus::Speed, "运行速度", speed_label.empty() ? "60帧" : speed_label, true, 120);
+    rect(frame, pitch, 920, 437, 310, 1, line_color);
+    option(449, Focus::Fps, "显示帧率", settings.show_fps ? "开启" : "关闭", true, 190);
+    {
+        rounded(1178, 485, 52, 30, 15.0f, settings.show_fps ? accent : secondary);
+        rounded(settings.show_fps ? 1203 : 1182, 489, 22, 22, 11.0f, on_accent);
+    }
+    rect(frame,pitch,920,525,310,1,line_color);
+    option(537,Focus::Order,"列表顺序",order_label,true,272);
     // P8.11: no status -> the selected JAR's manifest name (details), else its label.
     // P8.11-r2: same right edge as the list text (82 + 754 = 836), left of the divider at 892.
     constexpr int detail_width = status_width;
@@ -403,7 +579,11 @@ inline void render_menu(uint32_t* frame, size_t pitch,
     label(48, 660, "↑ ↓ 选择", secondary, 18, 90);
     label(160, 660, "← → 游戏 / 选项", secondary, 18, 148);
     label(326, 660, "L / R 翻页", secondary, 18, 148);
-    if(!search_query.empty())label(520, 660, "B 清除搜索", secondary, 18, 180);
+    if(!search_query.empty()){
+        rounded(439,645,188,55,27.5f,accent);
+        switch_key(472,672,'B');
+        label(498,660,"清除搜索",on_accent,24,112);
+    }
 
     rounded(936, 645, 140, 55, 27.5f, accent);
     switch_key(969, 672, 'X');

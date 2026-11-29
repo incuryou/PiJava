@@ -2,6 +2,8 @@
 // Included once by the runtime composition unit; not a standalone TU.
 static void call_native_impl(Method*,Frame&);
 static void call_native(Method* m,Frame& fr){
+    auto& depth=VMS_EXEC(g_exec_ctx).native_call_depth;
+    ++depth;struct NativeContinuation {int& depth;~NativeContinuation(){--depth;}} continuation{depth};
     const auto token=diag_native_enter(m);call_native_impl(m,fr);diag_native_leave(token);
 }
 static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
@@ -22,6 +24,8 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             ret_i(micro3d_target_dimension(arg(0).ref,name=="_targetHeight"));
         else if(name=="_readTarget"&&m->desc=="(Ljavax/microedition/lcdui/Graphics;[I)Z")
             ret_i(micro3d_read_target(arg(0).ref,arg(1).ref));
+        else if(name=="_readTarget"&&m->desc=="(Ljavax/microedition/lcdui/Graphics;[IIIII)Z")
+            ret_i(micro3d_read_target(arg(0).ref,arg(1).ref,arg(2).i,arg(3).i,arg(4).i,arg(5).i));
         else if(name=="_writeTarget"&&m->desc=="(Ljavax/microedition/lcdui/Graphics;[IIIII)Z")
             ret_i(micro3d_write_target(arg(0).ref,arg(1).ref,arg(2).i,arg(3).i,arg(4).i,arg(5).i));
         else die("native Micro3D.Graphics3D."+name);
@@ -87,7 +91,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         else if(name=="_drawTriangle") {bool accepted=m3g_draw_triangle(gfx,arg(1).ref,arg(2).ref,arg(3).i,arg(4).i!=0,arg(5).i!=0,arg(6).i!=0);if(!accepted)cpu_raster_boundary(m3g_raster_scope::Boundary::Fallback);ret_i(accepted);}
         else if(name=="_readTarget")ret_ref(m3g_read_target(gfx));
         else if(name=="_targetWidth"||name=="_targetHeight") {
-            int w=0,h=0;pixels_of(m3g_target(gfx),w,h);ret_i(name=="_targetWidth"?w:h);
+            int w=0,h=0;pixel_dimensions(m3g_target(gfx),w,h);ret_i(name=="_targetWidth"?w:h);
         } else if(name=="_writeTarget") {
             if(!m3g_write_target(gfx,arg(1).ref,arg(2).i,arg(3).i,arg(4).i,arg(5).i))
                 throw_new("java/lang/IllegalArgumentException","M3G target dimensions");
@@ -122,7 +126,21 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         int ref=arg(0).ref,from=arg(1).i,to=arg(2).i;
         if(!ref){throw_new("java/lang/NullPointerException","M3G fill");return;}
         if(from<0||to<from||size_t(to)>VMS_HEAP(g_heap)[ref].elems.size()){throw_new("java/lang/ArrayIndexOutOfBoundsException","M3G fill");return;}
-        for(int i=from;i<to;++i)VMS_HEAP(g_heap)[ref].elems.set(i,arg(3));return;
+        if(from==to)return;
+        auto& elements=VMS_HEAP(g_heap)[ref].elems;
+        // One synchronous write borrow: no Java call, allocation or safepoint.
+        if(name=="_fillShort") {
+            if(uint8_t* bytes=elements.short_bytes_for_write()) {
+                const uint16_t bits=static_cast<uint16_t>(arg(3).i);
+                for(int i=from;i<to;++i)std::memcpy(bytes+size_t(i)*sizeof(bits),&bits,sizeof(bits));
+                return;
+            }
+        } else if(uint8_t* bytes=elements.int_bytes_for_write()) {
+            const int32_t bits=arg(3).i;
+            for(int i=from;i<to;++i)std::memcpy(bytes+size_t(i)*sizeof(bits),&bits,sizeof(bits));
+            return;
+        }
+        for(int i=from;i<to;++i)elements.set(i,arg(3));return;
     }
     if(native_match(NativeClassId::C6,"java/lang/Object")&&name=="clone") {
         int self=arg(0).ref;
@@ -395,6 +413,15 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         } else die("native DirectGraphics." + name);
         return;
     }
+    if (native_match(NativeClassId::MediaEvent,"javax/microedition/media/PlayerEvent")) {
+        media_events::collect();
+        if(name=="nPrepare")media_events::room(size_t(arg(0).i));
+        else if(name=="nCancel")media_events::cancel(arg(0).ref);
+        else if(name=="nReserve" || name=="nPublish") {
+            if(media_events::room(1))media_events::enqueue(arg(0).ref);
+        } else die("native PlayerEvent."+name);
+        return;
+    }
     if (native_match(NativeClassId::C11,"javax/microedition/media/NativePlayer")) {
         int h = arg(0).i;
         if(name=="nExtendedAudio") { ret_i(audio_ffmpeg236::available()); }
@@ -408,19 +435,56 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             for (size_t i=0;i<data.size();++i) data[i]=(uint8_t)bytes.get(i).i;
             VMS_PLAT(g_audio).setDecoder(audio_ffmpeg236::decode);
             std::string error; int id=VMS_PLAT(g_audio).load(data,read_string(arg(1).ref),error);
-            if (!id) log_line("AUDIO decode rejected " + error);
-            else audio_event("load handle="+std::to_string(id)+" bytes="+std::to_string(data.size())+
+            // 0.2.123 P3 diagnostics (no behavior change): count realize-time
+            // rejections and show that a rejected load retains no native player.
+            static uint64_t p123_rejected=0,p123_tolerant=0;
+            if (!id) {
+                ++p123_rejected;
+                if (p123_rejected<=16 || (p123_rejected&(p123_rejected-1))==0)
+                    log_line("AUDIO decode rejected " + error + " n=" + std::to_string(p123_rejected) +
+                             " native_players=" + std::to_string(VMS_PLAT(g_audio).loadedPlayers()) +
+                             " native_bytes=" + std::to_string(VMS_PLAT(g_audio).retainedBytes()) + " retained_by_failure=0");
+            }
+            else if (VMS_PLAT(g_audio).lastLoadTolerant() && ++p123_tolerant<=32)
+                log_line("AUDIO midi_tolerant handle=" + std::to_string(id) + " n=" + std::to_string(p123_tolerant) + " strict=rejected tolerant=extra_or_alien_chunks");
+            if (id) audio_event("load handle="+std::to_string(id)+" bytes="+std::to_string(data.size())+
                  " format="+read_string(arg(1).ref)+" duration_us="+std::to_string(VMS_PLAT(g_audio).duration(id)));
             ret_i(id);
         } else if (name == "nStart") {
-            int old=VMS_PLAT(g_audio).state(h);bool ok=VMS_PLAT(g_audio).start(h);ret_i(ok);
-            if(ok && old!=j2me_audio::Engine::Started)audio_event("start handle="+std::to_string(h)+" media_us="+std::to_string(VMS_PLAT(g_audio).time(h)));
+            const int player=arg(1).ref;
+            if(player)media_events::collect();
+            auto& mixer=VMS_PLAT(g_audio);
+            const bool transition=mixer.state(h)!=j2me_audio::Engine::Started;
+            const int snapshot=player&&transition?media_events::listeners(player):0;
+            if(player&&transition&&!media_events::room(1))return;
+            const bool ok=mixer.start(h);ret_i(ok);
+            if(ok && transition){
+                const auto time=mixer.time(h);
+                if(player){media_events::set_state(player,j2me_audio::Engine::Started);media_events::publish(player,snapshot,"started",time);}
+                audio_event("start handle="+std::to_string(h)+" media_us="+std::to_string(time));
+            }
         } else if (name == "nStop") {
-            int old=VMS_PLAT(g_audio).state(h);bool ok=VMS_PLAT(g_audio).stop(h);ret_i(ok);
-            if(ok && old==j2me_audio::Engine::Started)audio_event("stop handle="+std::to_string(h)+" media_us="+std::to_string(VMS_PLAT(g_audio).time(h)));
+            const int player=arg(1).ref;
+            if(player)media_events::collect();
+            auto& mixer=VMS_PLAT(g_audio);
+            const bool transition=mixer.state(h)==j2me_audio::Engine::Started;
+            const int snapshot=player&&transition?media_events::listeners(player):0;
+            if(media_events::have_listeners(snapshot)&&!media_events::room(1))return;
+            const bool ok=mixer.stop(h);ret_i(ok);
+            if(ok && transition){
+                const auto time=mixer.time(h);
+                if(player){media_events::set_state(player,j2me_audio::Engine::Prefetched);media_events::publish(player,snapshot,"stopped",time);}
+                audio_event("stop handle="+std::to_string(h)+" media_us="+std::to_string(time));
+            }
         } else if (name == "nClose") {
+            const int player=arg(1).ref;
+            if(player)media_events::collect();
+            const int snapshot=player?media_events::listeners(player):0;
+            if(media_events::have_listeners(snapshot)&&!media_events::room(1))return;
             if(VMS_PLAT(g_audio).close(h))audio_event("close handle="+std::to_string(h));
+            if(player){media_events::set_state(player,j2me_audio::Engine::Closed);media_events::publish(player,snapshot,"closed",0,false);}
         } else if (name == "nSeek") {
+            media_events::collect();
             int64_t value=VMS_PLAT(g_audio).seek(h,arg(1).l);ret_l(value);
             audio_event("seek handle="+std::to_string(h)+" media_us="+std::to_string(value));
         }
@@ -459,7 +523,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
     }
     if (native_match(NativeClassId::C12,"javax/microedition/lcdui/Displayable") && name == "isShown") {
         ret_i(VMS_RS(g_shown) == arg(0).ref && VMS_RS(g_shown) != 0 && !VMS_PLAT(g_host_paused) &&
-              (VMS_EXEC(g_midlet_state) == MidletState::Active || VMS_EXEC(g_midlet_state) == MidletState::Empty)); return;
+              (VMS_EXEC(g_midlet_state) == MidletState::Active || VMS_EXEC(g_midlet_state) == MidletState::Empty || startup_ui_allowed(arg(0).ref,false))); return;
     }
     if (native_match(NativeClassId::C13,"javax/microedition/lcdui/Display")) {
         if (name == "getDisplay") {
@@ -468,18 +532,29 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             ret_ref(VMS_RS(g_display));
         } else if (name == "setCurrent0") {
             if(VMS_RS(g_current)!=arg(1).ref) {
+                VMS_EXEC(g_main_thread).serial_midlet_clock={};
+                serial_worker_cancel();
                 // Release a certified gate while its drawing owner still owns
                 // the budget; the new Canvas can immediately paint as host.
+                speed_timer_async_canvas_changed(VMS_EXEC(g_main_thread));
+                for(auto& t:VMS_EXEC(g_threads))speed_timer_async_canvas_changed(t);
+                counter_gate_cancel(VMS_EXEC(g_main_thread));
+                for(auto& t:VMS_EXEC(g_threads))counter_gate_cancel(t);
                 speed_invalidate_group(VMS_EXEC(g_main_thread));
                 for(auto& t:VMS_EXEC(g_threads))speed_invalidate_group(t);
                 VMS_EXEC(g_exec_ctx).frame_wait_request_owner=0;
                 VMS_EXEC(g_main_thread).event_frame_sleep.reset();
                 for(auto& t:VMS_EXEC(g_threads))t.event_frame_sleep.reset();
-                VMS_EXEC(g_main_thread).compensated_sleep.reset();VMS_EXEC(g_main_thread).cached_elapsed.reset();VMS_EXEC(g_main_thread).frame_prep.reset();VMS_EXEC(g_main_thread).wait_frame.reset();VMS_EXEC(g_main_thread).residual_sleep.reset();VMS_EXEC(g_main_thread).rechecked_deadline.reset();VMS_EXEC(g_main_thread).field_gate_anchor.reset();VMS_EXEC(g_main_thread).frame_due_us=0;VMS_EXEC(g_main_thread).sleep_paced=false;
+                VMS_EXEC(g_main_thread).compensated_sleep.reset();VMS_EXEC(g_main_thread).cached_elapsed.reset();VMS_EXEC(g_main_thread).frame_prep.reset();speed_reset_frame_wait(VMS_EXEC(g_main_thread));VMS_EXEC(g_main_thread).long_frame_sleep.reset();VMS_EXEC(g_main_thread).residual_sleep.reset();VMS_EXEC(g_main_thread).rechecked_deadline.reset();VMS_EXEC(g_main_thread).field_gate_anchor.reset();VMS_EXEC(g_main_thread).frame_due_us=0;VMS_EXEC(g_main_thread).sleep_paced=false;
+                speed_local_sleep_cancel(VMS_EXEC(g_main_thread));
+                for(auto& t:VMS_EXEC(g_threads))speed_local_sleep_cancel(t);
                 VMS_EXEC(g_main_thread).frame_sleep_bridge=VMS_EXEC(g_main_thread).mixed_wait=false;
-                for(auto& t:VMS_EXEC(g_threads)) {t.compensated_sleep.reset();t.cached_elapsed.reset();t.frame_prep.reset();t.wait_frame.reset();t.residual_sleep.reset();t.rechecked_deadline.reset();t.field_gate_anchor.reset();t.frame_due_us=0;t.sleep_paced=false;t.frame_sleep_bridge=t.mixed_wait=false;}
+                for(auto& t:VMS_EXEC(g_threads)) {t.compensated_sleep.reset();t.cached_elapsed.reset();t.frame_prep.reset();speed_reset_frame_wait(t);t.long_frame_sleep.reset();t.residual_sleep.reset();t.rechecked_deadline.reset();t.field_gate_anchor.reset();t.frame_due_us=0;t.sleep_paced=false;t.frame_sleep_bridge=t.mixed_wait=false;}
             }
+            if(VMS_RS(g_current)!=arg(1).ref)VMS_DIAG(g_p1).draw_canvas={};
             VMS_RS(g_current)=arg(1).ref; VMS_RS(g_alert_return)=arg(3).ref;
+            if(startup_runtime().state.policy==startup_compat::StartupPolicy::ExplicitCompat){++startup_runtime().screen_ticket;startup_runtime().flush_pending=false;}
+            if(startup_runtime().state.policy==startup_compat::StartupPolicy::ExplicitCompat && (startup_runtime().state.phase==startup_compat::Phase::None||startup_live()))startup_publish_screen(VMS_RS(g_current));
             VMS_RS(g_alert_remaining)=-1;
             VMS_RS(g_alert_deadline)=arg(2).i>0 ? monotonic_ms()+arg(2).i : 0;
             if(VMS_EXEC(g_midlet_state)==MidletState::Paused && arg(2).i>0) {VMS_RS(g_alert_remaining)=arg(2).i;VMS_RS(g_alert_deadline)=0;}
@@ -495,6 +570,12 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         else if (name == "callSerially") {
             if (!arg(1).ref) { throw_new("java/lang/NullPointerException","runnable"); return; }
             p1_serial_enqueue();VMS_EXEC(g_serial_calls).push_back(arg(1).ref);cont_serial_enqueued(VMS_EXEC(g_serial_calls).size());
+            serial_worker_enqueued(arg(0).ref,arg(1).ref);
+            if(VMS_EXEC(g_speed_cap)==60) {
+                speed_serial_midlet_enqueued(arg(1).ref);
+                speed_serial_canvas_enqueued(arg(0).ref,arg(1).ref);
+                forwarded_canvas_enqueued(arg(0).ref,arg(1).ref);
+            }
         } else die("native Display." + name);
         return;
     }
@@ -532,6 +613,9 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
                 VMS_RS(g_image_decode_us)+=uint64_t(std::max<int64_t>(0,paint_clock_us()-started));
                 if(J2ME_OPT_IMAGE_CACHE)VMS_RS(g_decoded_images).put(data,rgb,alpha,w,h);
             }
+#if J2ME_RESOURCE_WORKER_IDLE_ENABLED
+            resource_worker_saw_asset();
+#endif
             log_line("IMG "+path+" "+std::to_string(w)+"x"+std::to_string(h)+" cache="+(hit?"hit":"miss"));
         } else if(m->desc.find("[B")!=std::string::npos) {
             p86_scope.cat=p86::CreateBytes;
@@ -564,10 +648,16 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         if(count>16777216){throw_new("java/lang/OutOfMemoryError","image too large");return;}
         bool process=arg(3).i!=0;
         std::vector<uint8_t> rgb(size_t(count)*3,0),alpha(size_t(count),255);
-        for(size_t i=0;i<size_t(count);++i) {
-            uint32_t argb=uint32_t(e.get(i).i);alpha[i]=process?uint8_t(argb>>24):255;
-            rgb[i*3]=uint8_t(argb>>16);rgb[i*3+1]=uint8_t(argb>>8);rgb[i*3+2]=uint8_t(argb);
-        }
+        auto unpack=[&](auto load) {
+            for(size_t i=0;i<size_t(count);++i) {
+                const uint32_t argb=load(i);
+                if(process)alpha[i]=uint8_t(argb>>24);
+                rgb[i*3]=uint8_t(argb>>16);rgb[i*3+1]=uint8_t(argb>>8);rgb[i*3+2]=uint8_t(argb);
+            }
+        };
+        if(const auto* packed=e.int_bytes_for_read()){
+            unpack([&](size_t i){uint32_t word;std::memcpy(&word,packed+4*i,4);return word;});
+        }else unpack([&](size_t i){return uint32_t(e.get(i).i);});
         install_image(m,std::move(rgb),std::move(alpha),w,h,fr);return;
     }
     if(native_match(NativeClassId::C14,"javax/microedition/lcdui/Image")&&name=="getRGB") {
@@ -605,6 +695,28 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             ret_ref(gid);
         } else if (name == "flushGraphics") {
             const int canvas = arg(0).ref;
+            if(startup_live()){
+                if(canvas!=VMS_RS(g_shown)||!startup_ui_allowed(canvas,false))return;
+                int x=0,y=0,w=VMS_RS(g_screen_w),h=VMS_RS(g_screen_h);
+                if(m->desc=="(IIII)V"){x=arg(1).i;y=arg(2).i;w=arg(3).i;h=arg(4).i;}
+                if(w<=0||h<=0||x>=VMS_RS(g_screen_w)||y>=VMS_RS(g_screen_h)||int64_t(x)+w<=0||int64_t(y)+h<=0)return;
+                const int image=game_buffer(canvas);const auto& src=VMS_HEAP(g_heap)[image];
+                const int64_t right=std::min<int64_t>(std::min(src.width,VMS_RS(g_screen_w)),int64_t(x)+w),bottom=std::min<int64_t>(std::min(src.height,VMS_RS(g_screen_h)),int64_t(y)+h);
+                const int left=std::max(0,x),top=std::max(0,y);
+                if(w<=0||h<=0||right<=left||bottom<=top||src.pixels.empty())return;
+                auto& pending=startup_runtime();const size_t n=size_t(VMS_RS(g_screen_w))*VMS_RS(g_screen_h);
+                if(pending.flush_w!=VMS_RS(g_screen_w)||pending.flush_h!=VMS_RS(g_screen_h)||pending.flush_rgb.size()!=n*3){
+                    pending.flush_rgb.assign(n*3,0);pending.flush_mask.assign(n,0);pending.flush_w=VMS_RS(g_screen_w);pending.flush_h=VMS_RS(g_screen_h);
+                }
+                if(!pending.flush_pending)std::fill(pending.flush_mask.begin(),pending.flush_mask.end(),0);
+                pending.flush_ticket=pending.screen_ticket;
+                for(int row=top;row<bottom;++row){
+                    const size_t to=size_t(row)*pending.flush_w+left,from=size_t(row)*src.width+left;
+                    std::memcpy(pending.flush_rgb.data()+to*3,src.pixels.data()+from*3,size_t(right-left)*3);
+                    std::memset(pending.flush_mask.data()+to,1,size_t(right-left));
+                }
+                pending.flush_pending=true;return;
+            }
             if (canvas != VMS_RS(g_current) || canvas != VMS_RS(g_shown) || VMS_PLAT(g_host_paused) || VMS_EXEC(g_notify_destroyed) ||
                 VMS_EXEC(g_midlet_state) == MidletState::Paused || VMS_EXEC(g_midlet_state) == MidletState::Destroyed) return;
             int x = 0, y = 0, w = VMS_RS(g_screen_w), h = VMS_RS(g_screen_h);
@@ -613,16 +725,31 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
                 int64_t(x) + w <= 0 || int64_t(y) + h <= 0) return;
             const int64_t frame_started_us = speed_begin_frame(&current_context());
             if (!show_buffer(game_buffer(canvas), x, y, w, h)) return;
-            speed_note_paint(frame_started_us, &current_context());
+            auto& owner=current_context();
+            const auto budget_before=VMS_EXEC(g_speed_budget_frames);
+            const bool counter_frame=speed_timer_counter_flush(owner,canvas,m);
+            speed_note_paint(frame_started_us, &owner,nullptr,counter_frame);
+            if(VMS_EXEC(g_speed_budget_frames)!=budget_before) {
+                if(owner.wait_frame.pattern.flush_pc>=0)speed_frame_wait_flushed(owner,canvas);
+                speed_frame_wait_forwarded_flushed(owner,canvas);
+                if(m->desc=="()V") {
+                    speed_frame_wait_guarded_flushed(owner,canvas);
+                    speed_record_buffer_frame(owner,canvas);
+                    speed_record_fixed_tick_batch(owner,canvas);
+                }
+                if(m->desc=="(IIII)V")buffer_poll_submission(owner,canvas);
+                speed_repeat_frame_flush(owner,canvas);
+            }
             if (speed_period_us() && VMS_EXEC(g_can_suspend) && !current_context().auto_fps.grouped_update()) VMS_EXEC(g_yield) = true;
             std::string who = (arg(0).ref > 0 && VMS_HEAP(g_heap)[arg(0).ref].cls >= 0) ? VMS_CL(g_classes)[VMS_HEAP(g_heap)[arg(0).ref].cls].name : "GameCanvas";
-            draw_end(who);
+            draw_end(who,canvas);
+            if(m->desc=="()V"&&VMS_EXEC(g_speed_budget_frames)!=budget_before)dirty_flush_record(owner,canvas);
             if (VMS_DIAG(g_log_draw)) draw_begin();
         } else if (name == "getKeyStates") {
             const int canvas = arg(0).ref;
             int states = 0;
             if (canvas == VMS_RS(g_shown) && canvas == VMS_RS(g_current) && !VMS_PLAT(g_host_paused) &&
-                (VMS_EXEC(g_midlet_state) == MidletState::Active || VMS_EXEC(g_midlet_state) == MidletState::Empty)) {
+                (VMS_EXEC(g_midlet_state) == MidletState::Active || VMS_EXEC(g_midlet_state) == MidletState::Empty || startup_ui_allowed(arg(0).ref,false))) {
                 Value* held = game_canvas_state(canvas, "keyHeld");
                 Value* latched = game_canvas_state(canvas, "keyLatched");
                 if (held && latched) { states = held->i | latched->i; latched->i = 0; }
@@ -640,23 +767,70 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
     if (native_match(NativeClassId::C16,"javax/microedition/lcdui/Canvas") && name == "serviceRepaints") {
         // Complete the pending frame before the game can update/free its resources.
         // Calling from paint must not recursively paint the same pending request.
-        S0_HOOK(s0_service_enter(arg(0).ref == VMS_RS(g_current) && VMS_RS(g_repaint) && VMS_RS(g_paint_depth) == 0));
-        if (arg(0).ref == VMS_RS(g_current) && VMS_RS(g_repaint) && VMS_RS(g_paint_depth) == 0) {
+        if(startup_runtime().state.policy==startup_compat::StartupPolicy::ExplicitCompat&&current_context().startup_service_satisfied){
+            current_context().startup_service_satisfied=false;
+            log_line("STARTUP service_worker_return real_host_paint_completed=1");return;
+        }
+        if(startup_live()&&service_repaints_pending(arg(0).ref)&&VMS_RS(g_paint_depth)==0){
+            // 0.2.125 P6: a synchronous callback waits for one real inline paint.
+            if(p125_sync_service_paint(arg(0).ref))return;
+            // A synchronous event owns a nonserializable C++ continuation.
+            // Never fake service completion or enter compatibility UI on it.
+            log_line("STARTUP unsupported reason=synchronous_callback_serviceRepaints pending=1 screen_pending_displayed=0 force_cancel_supported=0");
+            log_drain();
+            while(service_repaints_pending(arg(0).ref)&&startup_live()){
+                pump_one_thread();std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return;
+        }
+        S0_HOOK(s0_service_enter(service_repaints_pending(arg(0).ref) && VMS_RS(g_paint_depth) == 0));
+        if (service_repaints_pending(arg(0).ref) && VMS_RS(g_paint_depth) == 0 && (!startup_live()||startup_ui_allowed(arg(0).ref))) {
             S0_ENTRY(S0Trace::E_SERVICE);
             VMS_RS(g_repaint) = false;
-            repaint_current();
+            repaint_current(arg(0).ref);
         }
         S0_HOOK(s0_service_exit());
         return;
     }
     if (native_match(NativeClassId::C16,"javax/microedition/lcdui/Canvas") && name == "repaint") {
         // MIDP repaint schedules a paint; it must not suspend the game before sleep().
+        const bool redundant_handoff=redundant_canvas_repaint_handoff(arg(0).ref,m);
+        const bool input_probe_repeat=J2ME_OPT_REPAINT_INPUT_HANDOFF60&&VMS_EXEC(g_speed_cap)==60&&VMS_RS(g_repaint)&&
+            VMS_EXEC(g_repaint_yield_canvas)==arg(0).ref&&VMS_EXEC(g_repaint_owner_ref)==current_context().ref;
+        speed_timer_repaint_request(arg(0).ref,m);
         speed_frame_wait_repaint(arg(0).ref);
+            speed_long_frame_repaint(arg(0).ref);
+        speed_elapsed_repaint_request(arg(0).ref);
+        speed_counted_repaint_request(arg(0).ref);
+        sync_canvas_poll_repaint(arg(0).ref);
+        if(VMS_EXEC(g_speed_cap)==60)speed_paint_schedule_request(arg(0).ref);
+        forwarded_canvas_repaint(arg(0).ref);
+        relay_repaint(arg(0).ref);
+        speed_paired_frame_repaint(arg(0).ref);
+        speed_board_frame_gate_repaint(arg(0).ref);
+        delegated_repaint_request(arg(0).ref);
+        speed_repeat_frame_repaint(arg(0).ref);
+        if(VMS_EXEC(g_speed_cap)==60&&!VMS_EXEC(g_can_suspend)) {
+            speed_serial_midlet_repaint(arg(0).ref);
+            speed_serial_canvas_repaint(arg(0).ref);
+        }
+        if(VMS_EXEC(g_exec_ctx).serial_worker_wait.worker)serial_worker_repaint(arg(0).ref);
+        speed_local_sleep_repaint(arg(0).ref);
+        speed_array_ack_repaint(arg(0).ref);
+        speed_locked_ack_repaint(arg(0).ref);
+        speed_nested_canvas_sleep_repaint(arg(0).ref);
+        speed_postpaint_sleep_pair_repaint(arg(0).ref);
+        dirty_paint_request(arg(0).ref);
         p1_request();VMS_RS(g_repaint) = true;
         VMS_EXEC(g_repaint_owner_ref) = current_context().ref;
         VMS_EXEC(g_repaint_yield_canvas) = arg(0).ref;
         VMS_EXEC(g_repaint_owner_yields) = 0;
         VMS_EXEC(g_repaint_yield_handoff) = false;
+        if(redundant_handoff) {
+            VMS_EXEC(g_yield)=true;
+            VMS_EXEC(g_repaint_yield_handoff)=true;
+        }
+        if(input_probe_repeat)repaint_input_probe(arg(0).ref,m);
         return;
     }
     if (native_match(NativeClassId::C17,"java/lang/Thread")) {
@@ -669,7 +843,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             bool locked=false;
             for(const auto& monitor:VMS_EXEC(g_monitors))
                 if(monitor.second.owner==&owner && monitor.second.depth>0) {locked=true;break;}
-            if(locked)VMS_EXEC(g_repaint_owner_yields)=0;
+            if(locked&&!speed_local_yield_site(owner)&&!speed_locked_ack_yield(owner))VMS_EXEC(g_repaint_owner_yields)=0;
             else if(VMS_EXEC(g_active_stack) && !VMS_EXEC(g_active_stack)->empty()) {
                 Method* caller=VMS_EXEC(g_active_stack)->back().method;
                 if(VMS_EXEC(g_repaint_yield_method)!=caller || VMS_EXEC(g_repaint_yield_pc)!=fr.op_pc) {
@@ -723,6 +897,12 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             return;
         }
         if (name == "getBytes") {
+#if J2ME_OPT_ASCII_SCAN
+            if(m->desc=="()[B"){
+                const int ref=copy_ascii_string_bytes(arg(0).ref);
+                if(ref){ret_ref(ref);return;}
+            }
+#endif
             int encoding = 1;
             if (m->desc != "()[B") {
                 if (!arg(1).ref) { throw_new("java/lang/NullPointerException", "charset"); return; }
@@ -804,11 +984,13 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
     if (native_match(NativeClassId::C19,"java/lang/StringBuilder")) {
         int self = arg(0).ref;
         if (name == "toString") ret_ref(make_string(VMS_HEAP(g_heap)[self].text));
-        else if (name == "append") {
+        else if (name == "append" && m->desc.compare(0, 3, "(C)") == 0) {
+            utf8_append(VMS_HEAP(g_heap)[self].text, arg(1).i);
+            ret_ref(self);
+        } else if (name == "append") {
             std::string add;
             std::string params = m->desc.substr(0, m->desc.find(')'));
-            if (params == "(C") utf8_append(add, arg(1).i);
-            else if (params.find("String;") != std::string::npos) add = arg(1).ref ? read_string(arg(1).ref) : "null";
+            if (params.find("String;") != std::string::npos) add = arg(1).ref ? read_string(arg(1).ref) : "null";
             else if (params.find("I") != std::string::npos) add = std::to_string(arg(1).i);
             else die("unexpected native append descriptor");
             VMS_HEAP(g_heap)[self].text += add;
@@ -869,7 +1051,11 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         } else die("native StringBuilder." + name);
         if (name == "append" || name == "insert" || name == "setLength") {
             if (Field* f = find_field(m->class_id, "capacity", "I")) {
-                int old = VMS_HEAP(g_heap)[self].fields[f->slot].i, size = utf8_len(VMS_HEAP(g_heap)[self].text);
+                const auto& text = VMS_HEAP(g_heap)[self].text;
+                const int old = VMS_HEAP(g_heap)[self].fields[f->slot].i;
+                // Each UTF-16 unit consumes at least one encoded byte.
+                if (old >= 0 && text.size() <= size_t(old)) return;
+                const int size = utf8_len(text);
                 if (size > old) VMS_HEAP(g_heap)[self].fields[f->slot] = Value::of_i((int)std::max<int64_t>(size, std::min<int64_t>(INT32_MAX, (int64_t)old * 2 + 2)));
             }
         }
@@ -932,7 +1118,24 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         return;
     }
     if (native_match(NativeClassId::C23,"java/lang/System")) {
-        if (name == "exit") { VMS_EXEC(g_notify_destroyed)=true; log_line("LIFECYCLE System.exit status="+std::to_string(arg(0).i)); }
+        if (name == "exit") {
+            const auto& startup = startup_runtime();
+            const auto& state = startup.state;
+            const auto& caller = current_context();
+            // A signalled startApp is still executing Java cleanup. Apply the MIDP
+            // exit denial on that worker and leave the outstanding host exit intact.
+            if (state.policy == startup_compat::StartupPolicy::ExplicitCompat &&
+                state.phase == startup_compat::Phase::Starting && state.exit_requested &&
+                startup.host_close_signal_delivered && caller.startup_role &&
+                caller.ref == startup.worker && caller.startup_launch == state.token.launch &&
+                caller.startup_attempt == state.token.attempt) {
+                throw_new("java/lang/SecurityException", "MIDlet cannot exit the VM");
+                return;
+            }
+            p123_note_exit_request("System.exit");
+            VMS_EXEC(g_notify_destroyed) = true;
+            log_line("LIFECYCLE System.exit status="+std::to_string(arg(0).i));
+        }
         else if (name == "currentTimeMillis") ret_l(game_current_ms());
         else if (name == "identityHashCode") ret_i(arg(0).ref);
         else if (name == "gc") { /* collected by the host */ }
@@ -978,11 +1181,13 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             ret_ref(class_object(VMS_CL(g_classes)[id].name));
         } else if (name == "newInstance") {
             std::string nm = VMS_HEAP(g_heap)[arg(0).ref].text;
+            if(!nm.empty()&&nm[0]=='['){throw_new("java/lang/InstantiationException",nm);return;}
             int id = ensure_class(nm);
+            Method* init=reflective_constructor(id,-1);if(!init)return;
             int obj = alloc_obj(id);
             RootScope roots(ReentrySite::NewInstance, {&obj}); // S5: obj is held in C++ until ret_ref
-            if (Method* init = find_method(id, "<init>", "()V", false)) run(init, {Value::of_ref(obj)});
-            ret_ref(obj);
+            run(init, {Value::of_ref(obj)});
+            if(!VMS_EXEC(g_thrown))ret_ref(obj);
         } else if (name == "getResourceAsStream") {
             std::string path = read_string(arg(1).ref);
             const std::vector<uint8_t>* data = nullptr;
@@ -998,6 +1203,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
                 if (slash != std::string::npos) path = owner.substr(0, slash + 1) + path;
                 const auto entry = VMS_CL(g_jar_files).find(path);
                 if (entry != VMS_CL(g_jar_files).end()) data = &entry->second;
+                else p125_known_bad(path, "resource_relative");
             } else {
                 data = jar_lookup(path);
             }
@@ -1007,6 +1213,9 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
                 if (++s_res_miss <= 32) log_line("P8RESMISS n=" + std::to_string(s_res_miss) + " name=" + path);
                 ret_ref(0); return;
             }
+#if J2ME_RESOURCE_WORKER_IDLE_ENABLED
+            if (!data->empty()) resource_worker_saw_asset();
+#endif
             ret_ref(stream_from(*data));
         } else if (name == "isInstance") {
             // 0.2.112 F1 (CLDC 1.1): null is never an instance; same assignability rules as checkcast/instanceof.
@@ -1050,6 +1259,8 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
     }
     if (native_match(NativeClassId::C26,"javax/microedition/midlet/MIDlet") && name != "getAppProperty") {
         if (arg(0).ref != VMS_EXEC(g_midlet)) return;
+        if (name == "notifyDestroyed") p123_note_exit_request("notifyDestroyed"); // P9 diagnostics only
+        if(startup_native_request(name,arg(0).ref,name=="__vmStartCompleted"?arg(1).i:-1))return;
         if (name == "notifyDestroyed") VMS_EXEC(g_notify_destroyed)=true;
         else if (name == "notifyPaused") VMS_EXEC(g_notify_paused)=true;
         else if (name == "resumeRequest") VMS_EXEC(g_midlet_resume)=true;
@@ -1217,6 +1428,26 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
                 log_line("RMS recover " + path);
             }
         }
+        auto& write_guard = VMS_PLAT(g_rms_restore_guard);
+        if (write_guard.active && (name == "saveStore" || name == "deleteStore")) {
+            const auto expected = write_guard.expected.find(store_name);
+            bool matches = expected != write_guard.expected.end();
+            if (matches && !expected->second.rms2.empty()) {
+                std::ifstream file(path, std::ios::binary);
+                rms_suite_identity_detail::Sha256 hash;
+                uint8_t block[8192];
+                while (file) {
+                    file.read(reinterpret_cast<char*>(block), sizeof(block));
+                    hash.update(block, size_t(file.gcount()));
+                }
+                const auto actual = hash.finish();
+                matches = file.eof() && !file.bad() &&
+                          (actual == expected->second.rms2 || actual == expected->second.legacy);
+            }
+            if (!matches) {
+                rms_error("restored RMS handle conflicts with disk; close and reopen the store"); return;
+            }
+        }
         if (name == "loadStore") {
             if (target_status == 0 && VMS_PLAT(g_rms_import_legacy)) {
                 int deleted_status = inspect_file(tombstone);
@@ -1296,8 +1527,10 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             }
             struct stat st;
             if (traced_stat(path.c_str(), &st) != 0) {
-                if (errno == ENOENT) ret_ref(0);
-                else throw_new("javax/microedition/rms/RecordStoreException", "cannot inspect RMS file");
+                if (errno == ENOENT) {
+                    if (write_guard.active) write_guard.expected[store_name] = {};
+                    ret_ref(0);
+                } else throw_new("javax/microedition/rms/RecordStoreException", "cannot inspect RMS file");
                 return;
             }
             if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > INT32_MAX) {
@@ -1316,6 +1549,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             CityRmsPhase allocate_java(rms_trace,"allocate_java",buf.size());
             int arr = alloc_array("[B", buf.size());allocate_java.end(0,0,buf.size());
             if (!buf.empty()) {CityRmsPhase copy(rms_trace,"copy",buf.size());std::memcpy(VMS_HEAP(g_heap)[arr].elems.byte_data(), buf.data(), buf.size());copy.end(0,0,buf.size());}
+            if (write_guard.active) write_guard.expected[store_name] = {};
             log_line("RMS load " + std::to_string(buf.size()));
             ret_ref(arr);
         } else if (name == "saveStore") {
@@ -1410,6 +1644,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
                 traced_remove(temporary.c_str());
                 throw_new(failure_errno == ENOSPC ? "javax/microedition/rms/RecordStoreFullException" : "javax/microedition/rms/RecordStoreException", "cannot commit RMS snapshot"); return;
             }
+            if (write_guard.active) write_guard.expected[store_name] = {};
             log_line("RMS save " + path + " bytes=" + std::to_string(length));
         } else if (name == "deleteStore") {
             // Even a reset of a not-yet-imported store must block a subsequent
@@ -1455,6 +1690,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             if (traced_remove(path.c_str()) != 0) {
                 throw_new(errno == ENOENT ? "javax/microedition/rms/RecordStoreNotFoundException" : "javax/microedition/rms/RecordStoreException", "cannot delete RMS file"); return;
             }
+            if (write_guard.active) write_guard.expected.erase(store_name);
             log_line("RMS delete " + path);
         } else die("native RecordStore." + name);
         return;
@@ -1462,3 +1698,38 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
     die("unimplemented native " + cn + "." + name + m->desc);
 }
 
+// A game may supply only the vendor prefix as an audio hint. Inspect the
+// current window of the stock byte-array stream without calling read or mark.
+// A recognized built-in format can then use Manager's own null-type path.
+static bool mmapi_infer_audio_type(int stream,int type) {
+    const std::string& hint=read_string(type);
+    const size_t parameter=hint.find(';');
+    size_t end=parameter==std::string::npos?hint.size():parameter,begin=0;
+    while (begin<end && uint8_t(hint[begin])<=0x20) ++begin;
+    while (end>begin && uint8_t(hint[end-1])<=0x20) --end;
+    constexpr char prefix[]="audio/x-";
+    if (end-begin!=sizeof(prefix)-1) return false;
+    for (size_t i=0;i<sizeof(prefix)-1;++i) {
+        char c=hint[begin+i];
+        if (c>='A' && c<='Z') c=char(c-'A'+'a');
+        if (c!=prefix[i]) return false;
+    }
+    if (!m3g_gpu_bridge::exact(stream,"java/io/ByteArrayInputStream")) return false;
+    const auto* pos=m3g_gpu_bridge::field(stream,"pos","I");
+    const auto* count=m3g_gpu_bridge::field(stream,"count","I");
+    const int buf=m3g_gpu_bridge::reference(stream,"buf","[B");
+    const auto& heap=VMS_HEAP(g_heap);
+    if (!pos || !count || buf<=0 || size_t(buf)>=heap.size()) return false;
+    const auto& bytes=heap[buf];
+    if (!bytes.is_array || bytes.array_desc!="[B" || pos->i<0 || count->i<pos->i ||
+        size_t(count->i)>bytes.elems.size()) return false;
+    const int length=count->i-pos->i;
+    // The frozen Manager cannot create a player above its 8 MiB input
+    // limit. Reject the incomplete hint before it can consume that stream.
+    if (length>8*1024*1024) return false;
+    const uint8_t* data=bytes.elems.read_bytes();
+    if (!data || length<4) return false;
+    data+=pos->i;
+    return (length>=14 && std::memcmp(data,"MThd",4)==0) ||
+           (length>=12 && std::memcmp(data,"RIFF",4)==0 && std::memcmp(data+8,"WAVE",4)==0);
+}

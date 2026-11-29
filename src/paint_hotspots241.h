@@ -57,6 +57,8 @@ static void report(){
     log_line("WORKERCHECK samples="+std::to_string(worker.samples)+" dropped="+std::to_string(worker.dropped)+" scope=since_report sampling=existing_interpreter_checkpoints not_method_CPU_time=1");
     for(size_t i=0;i<std::min<size_t>(8,worker.used);++i){const auto& h=worker.hits[i];
         log_line("WORKERHOT rank="+std::to_string(i+1)+" samples="+std::to_string(h.count)+" pc="+std::to_string(h.pc)+" method="+label(h.method)+" caller="+label(h.caller));}
+    // 0.2.123 C6: every report carries WORKERHOT, even with no worker samples.
+    if(!worker.used)log_line("WORKERHOT rank=0 samples=0 pc=-1 method=none caller=none reason=no_worker_samples");
     worker={};
 
     log_line("PAINTCHECK schema=1 paints="+std::to_string(paints)+" slow_paints="+std::to_string(slow_paints)+

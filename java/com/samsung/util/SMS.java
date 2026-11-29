@@ -6,7 +6,7 @@ public final class SMS {
   if(message==null)throw new NullPointerException();
   String address=message.getDestAddress();
   String data=message.getData();
-  if(address!=null&&!address.startsWith("sms://"))address="sms://"+address;
+  if(address!=null&&!javax.microedition.io.Connector.isSmsUrl(address))address="sms://"+address;
   javax.microedition.io.Connector.__vmSmsSkip("samsung",address,data==null?0:data.length(),false);
  }
 }

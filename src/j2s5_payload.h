@@ -1,0 +1,257 @@
+#pragma once
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+#include "array_descriptor.h"
+#include "audio_snapshot.h"
+
+// Wire records only. Host identity, class resolution, finished-thread migration,
+// and resource ownership belong to the capture/restore adapter.
+namespace j2s5 {
+// Instant state. Host bezel, FPS and speed stay outside this file and keep working after restore.
+struct SavValue { int32_t i = 0, ref = 0; int64_t l = 0; uint8_t is_long = 0; };
+struct SavFrame {
+    std::string cls, name, desc, init_class;
+    bool stub = false, sync_acquired = false, entry_checked = false, return_object = false, init_super_pending = false;
+    int pc = 0, op_pc = 0, sync_monitor = 0;
+    SavValue constructed;
+    std::vector<SavValue> locals, stack;
+};
+struct SavThread {
+    int ref = 0, sleep_request = 0, monitor = 0, restore_depth = 0, join_target = 0, unhandled = 0, init_wait = -1;
+    std::string init_wait_class;
+    int state = 0;
+    int64_t wake_delta = 0, sample_delta = 0, wake_us_delta = 0;
+    bool has_wake = false, has_sample = false, has_wake_us = false;
+    bool reacquire = false, interrupt_exception = false, begun = false;
+    std::vector<SavFrame> frames;
+};
+struct SavObj {
+    std::string cls, text, array_desc;
+    bool is_array = false;
+    std::vector<SavValue> fields, elems; // elems is used only for legacy input.
+    std::vector<uint8_t> array_data;
+    uint32_t array_length = 0;
+    std::vector<uint8_t> pixels, alpha;
+    int width = 0, height = 0;
+};
+struct SavClass { std::string name, instance_schema, static_schema; int init_state = 0, init_error = 0, init_owner = -1; std::vector<SavValue> statics; };
+struct SavMonitor { int ref = 0, owner = -1, depth = 0; std::vector<int> waiters; };
+struct SavState {
+    int version = 5;  // J2S5 (P2.1-c4): deterministic raw bytes; J2S1..J2S4 are rejected
+    int64_t game_millis = 0;
+    double clock_scale = 1.0;
+    std::string jar;
+    std::vector<SavObj> heap;
+    std::vector<int> free_list;
+    std::vector<SavClass> classes;
+    std::vector<SavThread> threads;
+    SavThread main;
+    bool has_main = false;
+    std::vector<SavMonitor> monitors;
+    std::vector<std::pair<std::string, int>> class_objects;
+    std::vector<std::pair<int, int>> gfx_color, gfx_target, gfx_tx, gfx_ty, offscreen;
+    struct SavClip { int ref, x, y, w, h; bool on; };
+    std::vector<SavClip> clips;
+    int midlet = 0, current = 0, display = 0, shown = 0, alert_return = 0;
+    int64_t alert_deadline_delta = 0, alert_remaining = -1;
+    bool has_alert = false;
+    std::string rms;
+    std::vector<uint8_t> fb;
+    std::vector<int> serial;
+    std::vector<j2me_audio::SavedPlayer> audio;
+};
+
+struct BinW {
+    std::string b;
+    void u8(uint8_t v) { b.push_back(char(v)); }
+    void u32(uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(char((v >> (8 * i)) & 255)); }
+    void i32(int32_t v) { u32(uint32_t(v)); }
+    void i64(int64_t v) { uint64_t u = uint64_t(v); for (int i = 0; i < 8; ++i) b.push_back(char((u >> (8 * i)) & 255)); }
+    void str(const std::string& s) { u32(uint32_t(s.size())); b.append(s); }
+    void raw(const uint8_t* p, size_t n) { u32(uint32_t(n)); if (n) b.append(reinterpret_cast<const char*>(p), n); }
+    void val(const SavValue& v) { i32(v.i); i32(v.ref); i64(v.l); u8(v.is_long); }
+    void vals(const std::vector<SavValue>& xs) { u32(uint32_t(xs.size())); for (auto& v : xs) val(v); }
+};
+struct BinR {
+    const uint8_t* p; const uint8_t* e; bool ok = true;
+    bool need(size_t n) { if (!ok || n > size_t(e - p)) { ok = false; return false; } return true; }
+    uint8_t u8() { if (!need(1)) return 0; return *p++; }
+    uint32_t u32() { if (!need(4)) return 0; uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= uint32_t(p[i]) << (8 * i); p += 4; return v; }
+    int32_t i32() { return int32_t(u32()); }
+    int64_t i64() { if (!need(8)) return 0; uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= uint64_t(p[i]) << (8 * i); p += 8; return int64_t(v); }
+    std::string str() { uint32_t n = u32(); if (!need(n)) return {}; std::string s(reinterpret_cast<const char*>(p), n); p += n; return s; }
+    std::vector<uint8_t> raw() { uint32_t n = u32(); if (!need(n)) return {}; std::vector<uint8_t> s(p, p + n); p += n; return s; }
+    uint32_t count(uint32_t limit, size_t minimum) {
+        uint32_t n = u32();
+        if (n > limit || (minimum && n > size_t(e - p) / minimum)) { ok = false; return 0; }
+        return n;
+    }
+    SavValue val() { SavValue v; v.i = i32(); v.ref = i32(); v.l = i64(); v.is_long = u8(); if (v.is_long > 1) ok = false; return v; }
+    std::vector<SavValue> vals() { uint32_t n = u32(); std::vector<SavValue> xs; if (n > 10000000 || !need(size_t(n) * 17)) { ok = false; return xs; } xs.reserve(n); for (uint32_t i = 0; i < n && ok; ++i) xs.push_back(val()); return xs; }
+};
+
+inline void write_frame(BinW& w, const SavFrame& fr) {
+    w.str(fr.cls); w.str(fr.name); w.str(fr.desc); w.u8(fr.stub ? 1 : 0);
+    w.i32(fr.pc); w.i32(fr.op_pc); w.i32(fr.sync_monitor); w.str(fr.init_class);
+    w.u8(fr.sync_acquired); w.u8(fr.entry_checked); w.u8(fr.return_object); w.u8(fr.init_super_pending);
+    w.val(fr.constructed); w.vals(fr.locals); w.vals(fr.stack);
+}
+inline void write_thread(BinW& w, const SavThread& t) {
+    w.i32(t.ref); w.i32(t.state);
+    w.u8(t.has_wake); w.i64(t.wake_delta); w.u8(t.has_sample); w.i64(t.sample_delta); w.u8(t.has_wake_us); w.i64(t.wake_us_delta);
+    w.i32(t.sleep_request); w.i32(t.monitor); w.i32(t.restore_depth); w.i32(t.join_target); w.i32(t.unhandled); w.str(t.init_wait_class);
+    w.u8(t.reacquire); w.u8(t.interrupt_exception); w.u8(t.begun);
+    w.u32(uint32_t(t.frames.size()));
+    for (auto& fr : t.frames) write_frame(w, fr);
+}
+inline SavFrame read_frame(BinR& r) {
+    SavFrame fr;
+    fr.cls = r.str(); fr.name = r.str(); fr.desc = r.str(); fr.stub = r.u8() != 0;
+    fr.pc = r.i32(); fr.op_pc = r.i32(); fr.sync_monitor = r.i32(); fr.init_class = r.str();
+    fr.sync_acquired = r.u8(); fr.entry_checked = r.u8(); fr.return_object = r.u8(); fr.init_super_pending = r.u8();
+    fr.constructed = r.val(); fr.locals = r.vals(); fr.stack = r.vals();
+    return fr;
+}
+inline SavThread read_thread(BinR& r) {
+    SavThread t;
+    t.ref = r.i32(); t.state = r.i32();
+    t.has_wake = r.u8(); t.wake_delta = r.i64(); t.has_sample = r.u8(); t.sample_delta = r.i64(); t.has_wake_us = r.u8(); t.wake_us_delta = r.i64();
+    t.sleep_request = r.i32(); t.monitor = r.i32(); t.restore_depth = r.i32(); t.join_target = r.i32(); t.unhandled = r.i32();
+    t.init_wait_class = r.str();
+    t.reacquire = r.u8(); t.interrupt_exception = r.u8(); t.begun = r.u8();
+    uint32_t n = r.count(100000, 43);
+    for (uint32_t i = 0; i < n && r.ok; ++i) t.frames.push_back(read_frame(r));
+    return t;
+}
+
+inline size_t sav_array_width(const std::string& desc) {
+    char kind = 0;
+    size_t width = 0;
+    return array_descriptor::parse(desc,kind,width) ? width : 0;
+}
+inline bool sav_array_refs(const std::string& desc) { return desc.size() > 1 && (desc[1] == '[' || desc[1] == 'L'); }
+inline void sav_array_append(std::vector<uint8_t>& bytes, const SavValue& v, const std::string& desc, size_t width) {
+    uint64_t bits = sav_array_refs(desc) ? uint32_t(v.ref) : width == 8 ? uint64_t(v.l) : uint32_t(v.i);
+    if (desc == "[Z") bits &= 1;
+    for (size_t k = 0; k < width; ++k) bytes.push_back(uint8_t(bits >> (8 * k)));
+}
+inline bool encode_state(const SavState& s, std::string& out) {
+    if(s.version != 5 || s.game_millis<0 || s.game_millis>INT64_MAX/1000 || !std::isfinite(s.clock_scale) || s.clock_scale<1 || s.clock_scale>16)return false;
+    BinW w;
+    w.b.append("J2S5", 4);
+    w.str(s.jar);
+    w.i64(s.game_millis); w.i64(int64_t(s.clock_scale*1000000));
+    w.u32(uint32_t(s.heap.size()));
+    for (auto& o : s.heap) {
+        w.str(o.cls); w.vals(o.fields); w.str(o.text); w.str(o.array_desc); w.u8(o.is_array ? 1 : 0);
+        if (!o.elems.empty()) { // Migration/testing of an old expanded snapshot.
+            std::vector<uint8_t> data;
+            size_t width = sav_array_width(o.array_desc);
+            if (!width) return false;
+            for (auto& v : o.elems) sav_array_append(data, v, o.array_desc, width);
+            w.u32(uint32_t(o.elems.size())); w.raw(data.data(), data.size());
+        } else { w.u32(o.array_length); w.raw(o.array_data.data(), o.array_data.size()); }
+        w.raw(o.pixels.data(), o.pixels.size()); w.raw(o.alpha.data(), o.alpha.size()); w.i32(o.width); w.i32(o.height);
+    }
+    w.u32(uint32_t(s.free_list.size())); for (int r : s.free_list) w.i32(r);
+    w.u32(uint32_t(s.classes.size()));
+    for (auto& c : s.classes) { w.str(c.name); w.str(c.instance_schema); w.str(c.static_schema); w.i32(c.init_state); w.i32(c.init_error); w.i32(c.init_owner); w.vals(c.statics); }
+    w.u8(s.has_main ? 1 : 0); if (s.has_main) write_thread(w, s.main);
+    w.u32(uint32_t(s.threads.size())); for (auto& t : s.threads) write_thread(w, t);
+    w.u32(uint32_t(s.monitors.size()));
+    for (auto& m : s.monitors) { w.i32(m.ref); w.i32(m.owner); w.i32(m.depth); w.u32(uint32_t(m.waiters.size())); for (int id : m.waiters) w.i32(id); }
+    w.u32(uint32_t(s.class_objects.size())); for (auto& kv : s.class_objects) { w.str(kv.first); w.i32(kv.second); }
+    auto pairs = [&](const std::vector<std::pair<int, int>>& xs) { w.u32(uint32_t(xs.size())); for (auto& kv : xs) { w.i32(kv.first); w.i32(kv.second); } };
+    pairs(s.gfx_color); pairs(s.gfx_target); pairs(s.gfx_tx); pairs(s.gfx_ty); pairs(s.offscreen);
+    w.u32(uint32_t(s.clips.size()));
+    for (auto& c : s.clips) { w.i32(c.ref); w.i32(c.x); w.i32(c.y); w.i32(c.w); w.i32(c.h); w.u8(c.on ? 1 : 0); }
+    w.i32(s.midlet); w.i32(s.current); w.i32(s.display); w.i32(s.shown); w.i32(s.alert_return);
+    w.u8(s.has_alert); w.i64(s.alert_deadline_delta); w.i64(s.alert_remaining);
+    w.str(s.rms); w.raw(s.fb.data(), s.fb.size());
+    w.u32(uint32_t(s.serial.size())); for (int r : s.serial) w.i32(r);
+    w.u32(uint32_t(s.audio.size()));
+    for (auto& p : s.audio) {
+        w.i32(p.handle); w.i32(p.state); w.i32(p.volume); w.i32(p.loops); w.i32(p.remaining);
+        w.i64(int64_t(p.frame)); w.u8(p.midi ? 1 : 0); w.u32(p.pcmRate); w.i32(p.pcmChannels);
+        w.raw(reinterpret_cast<const uint8_t*>(p.pcm.data()), p.pcm.size() * sizeof(int16_t));
+        w.u32(uint32_t(p.events.size()));
+        for (auto& e : p.events) { w.i64(int64_t(e.at)); w.u32(e.order); w.u32(e.tempo); w.u8(e.status); w.u8(e.a); w.u8(e.b); }
+    }
+    out.swap(w.b); return true;
+}
+inline bool decode_state_payload(const std::string& bytes, SavState& out) {
+    if (bytes.compare(0,4,"J2S5") != 0) return false;
+    SavState s;
+    BinR r{reinterpret_cast<const uint8_t*>(bytes.data()) + 4, reinterpret_cast<const uint8_t*>(bytes.data()) + bytes.size()};
+    s.jar = r.str();
+    s.game_millis=r.i64(); s.clock_scale=double(r.i64())/1000000;
+    if(s.game_millis<0 || s.game_millis>INT64_MAX/1000 || s.clock_scale<1 || s.clock_scale>16)return false;
+    uint32_t nheap = r.count(2000000, 41);
+    s.heap.resize(nheap);
+    for (uint32_t i = 0; i < nheap && r.ok; ++i) {
+        auto& o = s.heap[i];
+        o.cls = r.str(); o.fields = r.vals(); o.text = r.str(); o.array_desc = r.str(); o.is_array = r.u8() != 0;
+        o.array_length = r.u32(); o.array_data = r.raw();
+        o.pixels = r.raw(); o.alpha = r.raw(); o.width = r.i32(); o.height = r.i32();
+    }
+    uint32_t nfree = r.count(2000000, 4);
+    for (uint32_t i = 0; i < nfree && r.ok; ++i) s.free_list.push_back(r.i32());
+    uint32_t nclass = r.count(100000, 16);
+    for (uint32_t i = 0; i < nclass && r.ok; ++i) {
+        SavClass c; c.name = r.str(); c.instance_schema = r.str(); c.static_schema = r.str(); c.init_state = r.i32(); c.init_error = r.i32(); c.init_owner = r.i32(); c.statics = r.vals(); s.classes.push_back(std::move(c));
+    }
+    s.has_main = r.u8() != 0; if (s.has_main) s.main = read_thread(r);
+    uint32_t nthread = r.count(100000, 64);
+    for (uint32_t i = 0; i < nthread && r.ok; ++i) s.threads.push_back(read_thread(r));
+    uint32_t nmon = r.count(2000000, 16);
+    for (uint32_t i = 0; i < nmon && r.ok; ++i) {
+        SavMonitor m; m.ref = r.i32(); m.owner = r.i32(); m.depth = r.i32(); uint32_t nw = r.count(100000, 4);
+        for (uint32_t k = 0; k < nw && r.ok; ++k) m.waiters.push_back(r.i32());
+        s.monitors.push_back(std::move(m));
+    }
+    uint32_t nco = r.count(2000000, 8);
+    for (uint32_t i = 0; i < nco && r.ok; ++i) s.class_objects.push_back({r.str(), r.i32()});
+    auto pairs = [&](std::vector<std::pair<int, int>>& xs) {
+        uint32_t n = r.count(2000000, 8); for (uint32_t i = 0; i < n && r.ok; ++i) xs.push_back({r.i32(), r.i32()});
+    };
+    pairs(s.gfx_color); pairs(s.gfx_target); pairs(s.gfx_tx); pairs(s.gfx_ty); pairs(s.offscreen);
+    uint32_t nclip = r.count(2000000, 21);
+    for (uint32_t i = 0; i < nclip && r.ok; ++i) {
+        SavState::SavClip c; c.ref = r.i32(); c.x = r.i32(); c.y = r.i32(); c.w = r.i32(); c.h = r.i32(); c.on = r.u8() != 0; s.clips.push_back(c);
+    }
+    s.midlet = r.i32(); s.current = r.i32(); s.display = r.i32(); s.shown = r.i32(); s.alert_return = r.i32();
+    s.has_alert = r.u8() != 0; s.alert_deadline_delta = r.i64(); s.alert_remaining = r.i64();
+    s.rms = r.str(); s.fb = r.raw();
+    uint32_t nserial = r.count(2000000, 4);
+    for (uint32_t i = 0; i < nserial && r.ok; ++i) s.serial.push_back(r.i32());
+    uint32_t naudio = r.u32();
+    if (naudio > 64) r.ok = false;
+    for (uint32_t i = 0; i < naudio && r.ok; ++i) {
+        j2me_audio::SavedPlayer p;
+        p.handle = r.i32(); p.state = r.i32(); p.volume = r.i32(); p.loops = r.i32(); p.remaining = r.i32();
+        p.frame = uint64_t(r.i64()); p.midi = r.u8() != 0; p.pcmRate = r.u32(); p.pcmChannels = r.i32();
+        auto pcm = r.raw();
+        if (pcm.size() % 2) r.ok = false;
+        else {
+            p.pcm.resize(pcm.size() / 2);
+            if (!p.pcm.empty()) std::memcpy(p.pcm.data(), pcm.data(), pcm.size());
+        }
+        uint32_t ne = r.count(100000, 19);
+        p.events.reserve(ne);
+        for (uint32_t k = 0; k < ne && r.ok; ++k) {
+            j2me_audio::SavedEvent e;
+            e.at = uint64_t(r.i64()); e.order = r.u32(); e.tempo = r.u32(); e.status = r.u8(); e.a = r.u8(); e.b = r.u8();
+            p.events.push_back(e);
+        }
+        s.audio.push_back(std::move(p));
+    }
+    if (!r.ok || r.p != r.e) return false;
+    out = std::move(s);
+    return true;
+}
+
+} // namespace j2s5

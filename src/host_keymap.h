@@ -5,6 +5,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <vector>
 
 namespace host_keymap {
 enum Phone { SoftL, Up, SoftR, Left, Fire, Right, Down, N1, N2, N3, N4, N5, N6, N7, N8, N9, Star, N0, Hash, PhoneCount };
@@ -69,7 +70,7 @@ struct Tracker {
     }
     void clear(){pressed.clear();}
 };
-struct Store { Config global;std::map<std::string,Config> games; };
+struct Store { Config global;std::map<std::string,Config> games;bool writable=false; };
 inline bool valid_id(const std::string& id) {
     if(id.size()!=64)return false;
     return id.find_first_not_of("0123456789abcdef")==std::string::npos;
@@ -105,7 +106,7 @@ inline bool parse(const std::string& record,Store& out) {
         else if(!loaded.games.emplace(id,c).second || loaded.games.size()>8192)return false;
     }
     if(!saw_global)return false;
-    out=std::move(loaded);return true;
+    loaded.writable=true;out=std::move(loaded);return true;
 }
 inline std::string serialize(const Store& s) {
     std::ostringstream out;out<<"J2ME_KEYMAP 2\n";
@@ -118,35 +119,47 @@ inline std::string serialize(const Store& s) {
 }
 inline bool load(const std::string& path,Store& out) {
     using namespace host_menu::settings_detail;
+    // Failed reloads keep the current in-memory mappings, but revoke writes.
+    out.writable=false;
+    if(path.empty() || path.find('\0')!=std::string::npos)return false;
     const auto status=file_status(path);
-    const std::string source=status==FileStatus::missing?path+".previous":path;
     if(status==FileStatus::error)return false;
+    const std::string source=status==FileStatus::missing?path+".previous":path;
+    if(status==FileStatus::missing) {
+        const auto previous_status=file_status(source);
+        if(previous_status==FileStatus::error)return false;
+        if(previous_status==FileStatus::missing){out=Store{};out.writable=true;return true;}
+    }
     std::ifstream file(source,std::ios::binary);if(!file)return false;
     std::string record;char buffer[4096];
     while(file) {file.read(buffer,sizeof buffer);record.append(buffer,size_t(file.gcount()));if(record.size()>4*1024*1024)return false;}
     return !file.bad() && parse(record,out);
 }
 inline bool save(const std::string& path,const Store& s) {
-    if(s.games.size()>8192 || !valid(s.global))return false;
+    if(!s.writable || s.games.size()>8192 || !valid(s.global))return false;
     for(const auto& e:s.games)if(!valid_id(e.first)||!valid(e.second))return false;
     return host_menu::save_record(path,serialize(s));
 }
 inline bool commit(const std::string& path,Store& s,const std::string& id,const Config& c,bool global) {
-    if(!valid_id(id)||!valid(c))return false;
+    if(!s.writable||!valid_id(id)||!valid(c))return false;
     Store next=s;
     if(global) {next.global=c;next.games.erase(id);}else next.games[id]=c;
     if(!save(path,next))return false;
     s=std::move(next);return true;
 }
 enum class Phase { Phone, Slot, Choice };
-enum class Page { SaveExit, Keymap, Data };
-enum class Pending { None, Delete, Exit };
+enum class Page { SaveExit, GameSettings, Keymap, Data, Count };
+enum class GameSetting { Bezel, Filter, Rotation, Speed, Fps, Count };
+enum class Pending { None, Delete, Exit, Load };
 struct ChoiceRepeat {
-    int direction=0;int64_t next=0;
+    int direction=0;int64_t next=0;bool blocked=false;
     void reset(){*this=ChoiceRepeat{};}
-    int update(bool eligible,int held,bool pressed,int64_t now,bool suppress=false){
-        if(!eligible||!held||suppress){reset();return 0;}
-        if(pressed||held!=direction){direction=held;next=now+320;return held;}
+    void block(){reset();blocked=true;}
+    int update(bool eligible,int held,bool pressed,int64_t now,bool suppress=false,bool any_held=false){
+        if(blocked){if(!held&&!any_held)reset();return 0;}
+        if(!held){reset();return 0;}
+        if(!eligible||suppress){reset();return 0;}
+        if(pressed||held!=direction){direction=held;next=now+300;return held;}
         if(now<next)return 0;
         next=now+80;return held;
     }
@@ -158,14 +171,45 @@ struct Editor {
     Page page=Page::SaveExit;
     Pending pending=Pending::None;
     int save_selection=0;
+    GameSetting game_setting=GameSetting::Bezel;
+    std::string game_settings_note;
+    bool game_settings_error=false;
     bool save_note_error=false,save_note_neutral=false;
     std::string save_note;
     Config draft;
+    struct SlotEdit {int phone,slot,input;};
+    std::vector<SlotEdit> slot_edits;
+    bool replace_mapping=false;
     ChoiceRepeat choice_repeat;
     std::string name,id,note;
+    Config merged(const Store& store) const {
+        if(replace_mapping)return draft;
+        auto config=global?store.global:lookup(store,id);
+        for(const auto& edit:slot_edits)assign(config,standard,edit.phone,edit.slot,edit.input);
+        return config;
+    }
+    void accept(const Store& store) {
+        draft=global?store.global:lookup(store,id);
+        slot_edits.clear();replace_mapping=false;
+    }
     void begin(const Store& s,const std::string& game_id,const std::string& game_name,bool stdkeys,bool paused) {
-        const Page reopen_page=id==game_id?page:Page::SaveExit;
-        *this=Editor{};page=reopen_page;open=true;id=game_id;name=game_name;standard=stdkeys;was_paused=paused;draft=lookup(s,id);
+        Editor reopened;
+        if(id==game_id) {
+            reopened.page=page;
+            reopened.save_selection=save_selection;
+            reopened.game_setting=game_setting;
+            reopened.phone=phone;
+            reopened.slot=slot;
+            reopened.choice=choice;
+            reopened.phase=phase;
+        }
+        reopened.open=true;
+        reopened.id=game_id;
+        reopened.name=game_name;
+        reopened.standard=stdkeys;
+        reopened.was_paused=paused;
+        reopened.draft=lookup(s,game_id);
+        *this=std::move(reopened);
     }
 };
 inline std::pair<int,int> position(int p) {
@@ -177,36 +221,44 @@ inline void move_phone(Editor& e,int dx,int dy) {
     const auto pos=position(e.phone);
     for(int step=1;step<7;++step) {
         int x=pos.first+dx*step,y=pos.second+dy*step;
+        if(dy)y=(y%7+7)%7;
         if(x<0||x>2||y<0||y>6)return;
         for(int p=0;p<PhoneCount;++p)if(position(p)==std::make_pair(x,y)){e.phone=p;return;}
     }
 }
 enum class Action { Up, Down, Left, Right, Confirm, Back, Reset, Global, Save, Close, PreviousPage, NextPage, Clear };
-enum class Result { None, Close, Save, SaveInstant, DeleteInstant, ExitGame };
+enum class Result { None, Close, Save, SaveInstant, DeleteInstant, ExitGame, LoadInstant };
 inline Result act(Editor& e,Action a) {
     if(a!=Action::Up&&a!=Action::Down&&a!=Action::Left&&a!=Action::Right)e.choice_repeat.reset();
     if(a==Action::Close)return Result::Close;
     if(a==Action::PreviousPage || a==Action::NextPage) {
-        if(e.pending==Pending::None)e.page=static_cast<Page>((int(e.page)+(a==Action::NextPage?1:2))%3);
+        if(e.pending==Pending::None)
+            e.page=static_cast<Page>(menu_actions::move(int(e.page),a==Action::NextPage?1:-1,int(Page::Count)));
         return Result::None;
     }
     if(e.page==Page::Data)return a==Action::Back?Result::Close:Result::None;
+    if(e.page==Page::GameSettings) {
+        if(a==Action::Back)return Result::Close;
+        if(a==Action::Up||a==Action::Down)
+            e.game_setting=static_cast<GameSetting>(menu_actions::move(int(e.game_setting),a==Action::Down?1:-1,int(GameSetting::Count)));
+        return Result::None;
+    }
     if(e.page==Page::SaveExit) {
         if(e.pending!=Pending::None) {
             if(a==Action::Back)e.pending=Pending::None;
-            else if(a==Action::Confirm){const auto result=e.pending==Pending::Delete?Result::DeleteInstant:Result::ExitGame;e.pending=Pending::None;return result;}
+            else if(a==Action::Confirm){const auto result=e.pending==Pending::Load?Result::LoadInstant:e.pending==Pending::Delete?Result::DeleteInstant:Result::ExitGame;e.pending=Pending::None;return result;}
         } else if(a==Action::Back)return Result::Close;
-        else if(a==Action::Up)e.save_selection=std::max(0,e.save_selection-1);
-        else if(a==Action::Down)e.save_selection=std::min(2,e.save_selection+1);
+        else if(a==Action::Up)e.save_selection=menu_actions::move(e.save_selection,-1,4);
+        else if(a==Action::Down)e.save_selection=menu_actions::move(e.save_selection,1,4);
         else if(a==Action::Confirm) {
             if(e.save_selection==0)return Result::SaveInstant;
-            e.pending=e.save_selection==1?Pending::Delete:Pending::Exit;
+            e.pending=e.save_selection==1?Pending::Load:e.save_selection==2?Pending::Delete:Pending::Exit;
         }
         return Result::None;
     }
     if(a==Action::Save)return Result::Save;
-    if(a==Action::Clear){e.draft.automatic=false;e.draft.bindings=empty_bindings();e.phase=Phase::Phone;e.note="已清除全部映射，请按 + 保存";e.note_error=false;return Result::None;}
-    if(a==Action::Reset){e.draft=Config{};e.phase=Phase::Phone;e.note="已恢复默认，请按 + 保存";e.note_error=false;return Result::None;}
+    if(a==Action::Clear){e.draft={false,empty_bindings()};e.slot_edits.clear();e.replace_mapping=true;e.phase=Phase::Phone;e.note="已清除全部映射，请按 + 保存";e.note_error=false;return Result::None;}
+    if(a==Action::Reset){e.draft=Config{};e.slot_edits.clear();e.replace_mapping=true;e.phase=Phase::Phone;e.note="已恢复默认，请按 + 保存";e.note_error=false;return Result::None;}
     if(a==Action::Global){e.global=!e.global;e.note=e.global?"已切换为全局映射，请按 + 保存":"已切换为当前游戏映射，请按 + 保存";e.note_error=false;return Result::None;}
     if(a==Action::Back) {
         if(e.phase==Phase::Choice)e.phase=Phase::Slot;
@@ -215,7 +267,12 @@ inline Result act(Editor& e,Action a) {
     } else if(a==Action::Confirm) {
         if(e.phase==Phase::Phone){e.phase=Phase::Slot;e.slot=0;}
         else if(e.phase==Phase::Slot){e.phase=Phase::Choice;e.choice=choice_for_input(effective(e.draft,e.standard)[e.phone][e.slot]);}
-        else {assign(e.draft,e.standard,e.phone,e.slot,choice_inputs[e.choice]);e.phase=Phase::Slot;e.note="已修改，按 + 保存";e.note_error=false;}
+        else {
+            const int input=choice_inputs[e.choice];
+            if(assign(e.draft,e.standard,e.phone,e.slot,input)&&!e.replace_mapping)
+                e.slot_edits.push_back({e.phone,e.slot,input});
+            e.phase=Phase::Slot;e.note="已修改，按 + 保存";e.note_error=false;
+        }
     } else {
         int delta=a==Action::Down||a==Action::Right?1:-1;
         if(e.phase==Phase::Phone)move_phone(e,a==Action::Left?-1:a==Action::Right?1:0,a==Action::Up?-1:a==Action::Down?1:0);

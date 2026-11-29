@@ -21,9 +21,9 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-VERSION = "0.2.114-keyui7-gpuf5-fit41-menu7"
-# NACP has only 15 usable UTF-8 bytes; use a compact chapter-save build identity.
-NACP_VERSION = "0.2.114-k7-f41n"
+VERSION = "0.2.130-R51-Fixes"
+# NACP has only 15 usable UTF-8 bytes.
+NACP_VERSION = "130-R51-Fix"
 # These legacy raw-opcode regression fixtures deliberately have no Java source.
 EXAMPLE_BYTECODE_FIXTURES = {"Mix.jar": ("Wide.class",), "Old.jar": ("Jsr.class",)}
 
@@ -146,15 +146,64 @@ def rebuild_examples(compiler):
         print("Retained bundled JARs without matching source: " + ", ".join(preserved), flush=True)
 
 
-def desktop(cc, cxx):
+def desktop(cc, cxx, guarded_clock_yield=False, resource_worker_idle=False,
+            canvas_deadline_wait60=False, guarded_clock_yield60=False, elapsed_yield60=False,
+            array_period_poll60=False, tight_field_clock60=False, deadline_yield60=False,
+            published_clock60=False, palette_lookup60=False, resource_worker_idle60=False,
+            audio_worker_idle60=False, compact_small_monospace=False, hidden_canvas_idle60=False,
+            canvas_yield_deadline60=False, offline_connect_retry60=False, zero_sleep_deadline60=False,
+            loader_retry60=False, experimental_indexed_array_read=False, input_edge_idle60=False):
+    trial = ["-DJ2ME_OPT_GUARDED_CLOCK_YIELD=1"] if guarded_clock_yield else []
+    if resource_worker_idle:
+        trial.append("-DJ2ME_OPT_RESOURCE_WORKER_IDLE=1")
+    if resource_worker_idle60:
+        trial.append("-DJ2ME_OPT_RESOURCE_WORKER_IDLE60=1")
+    if audio_worker_idle60:
+        trial.append("-DJ2ME_OPT_AUDIO_WORKER_IDLE60=1")
+    if input_edge_idle60:
+        trial.append("-DJ2ME_OPT_INPUT_EDGE_IDLE60=1")
+    if hidden_canvas_idle60:
+        trial.append("-DJ2ME_OPT_HIDDEN_CANVAS_IDLE60=1")
+    if canvas_yield_deadline60:
+        trial.append("-DJ2ME_OPT_CANVAS_YIELD_DEADLINE60=1")
+    if offline_connect_retry60:
+        trial.append("-DJ2ME_OPT_OFFLINE_CONNECT_RETRY60=1")
+    if zero_sleep_deadline60:
+        trial.append("-DJ2ME_OPT_ZERO_SLEEP_DEADLINE60=1")
+    if loader_retry60:
+        trial.append("-DJ2ME_OPT_LOADER_RETRY60=1")
+    if compact_small_monospace:
+        trial.append("-DJ2ME_OPT_COMPACT_SMALL_MONOSPACE=1")
+    if canvas_deadline_wait60:
+        trial.append("-DJ2ME_OPT_CANVAS_DEADLINE_WAIT60=1")
+    if guarded_clock_yield60:
+        trial.append("-DJ2ME_OPT_GUARDED_CLOCK_YIELD60=1")
+    if elapsed_yield60:
+        trial.append("-DJ2ME_OPT_ELAPSED_YIELD60=1")
+    if array_period_poll60:
+        trial.append("-DJ2ME_OPT_ARRAY_PERIOD_POLL60=1")
+    if tight_field_clock60:
+        trial.append("-DJ2ME_OPT_TIGHT_FIELD_CLOCK60=1")
+    if deadline_yield60:
+        trial.append("-DJ2ME_OPT_DEADLINE_YIELD60=1")
+    if published_clock60:
+        trial.append("-DJ2ME_OPT_PUBLISHED_CLOCK60=1")
+    if palette_lookup60:
+        trial.append("-DJ2ME_OPT_PALETTE_LOOKUP60=1")
+    if experimental_indexed_array_read:
+        trial.append("-DJ2ME_EXPERIMENTAL_INDEXED_ARRAY_READ=1")
     objects = BUILD / "desktop"
     objects.mkdir(parents=True, exist_ok=True)
-    run("Compiling desktop VM", [cxx, "-O2", "-DJ2ME_VERSION=\"" + VERSION + "\"", "-ffile-prefix-map=" + str(ROOT) + "=.", "-std=c++17", "-fno-exceptions",
-        "-I" + str(ROOT / "src"), "-c", ROOT / "src" / "j2mevm.cpp", "-o", objects / "j2mevm.o"])
+    cxx_flags = ["-O2", "-ffile-prefix-map=" + str(ROOT) + "=.", "-std=c++17", "-fno-exceptions",
+                 "-I" + str(ROOT / "src")]
+    run("Compiling desktop VM", [cxx, *trial, *cxx_flags, "-DJ2ME_VERSION=\"" + VERSION + "\"",
+        "-DJ2ME_SEPARATE_RASTER_LINE", "-c", ROOT / "src/j2mevm.cpp", "-o", objects / "j2mevm.o"])
+    run("Compiling desktop raster lines", [cxx, *cxx_flags, "-c", ROOT / "src/raster_line.cpp",
+        "-o", objects / "raster_line.o"])
     run("Compiling DEFLATE helper", [cc, "-O2", "-ffile-prefix-map=" + str(ROOT) + "=.", "-std=c11", "-c", ROOT / "src" / "puff.c",
         "-o", objects / "puff.o"])
     output = BUILD / "j2mevm"
-    run("Linking desktop VM", [cxx, objects / "j2mevm.o", objects / "puff.o", "-ldl", "-o", output])
+    run("Linking desktop VM", [cxx, objects / "j2mevm.o", objects / "raster_line.o", objects / "puff.o", "-ldl", "-o", output])
     print("Built " + str(output), flush=True)
 
 
@@ -225,6 +274,13 @@ def stage_switch_romfs(destination):
     return destination
 
 
+def write_generated(path, text):
+    # Preserve identical CRLF/LF source pins; a UI build must not reformat them.
+    if path.exists() and path.read_bytes().replace(b"\r\n", b"\n") == text.encode("utf-8"):
+        return
+    path.write_text(text, encoding="utf-8")
+
+
 def build_filter_shaders(dkp):
     """Offline only: ship DKSH modules, never a runtime GLSL compiler."""
     uam = executable(dkp / "tools/bin/uam")
@@ -247,7 +303,7 @@ def build_filter_shaders(dkp):
         data = module.read_bytes()
         pins.append('constexpr ShaderAsset ' + stage + '_asset = {' + str(len(data)) + ', "' + hashlib.sha256(data).hexdigest() + '"};')
     pins += ["}}", ""]
-    (ROOT / "src/presentation/gpu_filter_assets.h").write_text("\n".join(pins))
+    write_generated(ROOT / "src/presentation/gpu_filter_assets.h", "\n".join(pins))
     m3g_pins = ['#pragma once', '// Generated from complete, stage-specific UAM modules.',
                 'namespace m3g_gpu { namespace shader_assets {']
     for name, stage in (("m3g", "vert"), ("m3g", "frag"), ("m3g_skin", "comp")):
@@ -258,7 +314,7 @@ def build_filter_shaders(dkp):
         m3g_pins.append('constexpr j2me_present::gpu_filter::ShaderAsset ' + stage +
                         ' = {' + str(len(data)) + ', "' + hashlib.sha256(data).hexdigest() + '"};')
     m3g_pins += ['}}', '']
-    (ROOT / "src/m3g_gpu_shader_assets.h").write_text("\n".join(m3g_pins))
+    write_generated(ROOT / "src/m3g_gpu_shader_assets.h", "\n".join(m3g_pins))
 
 
 
@@ -266,7 +322,45 @@ def switch(dkp, tools, args):
     objects = BUILD / "switch"
     objects.mkdir(parents=True, exist_ok=True)
     arch = ["-march=armv8-a+crc+crypto", "-mtune=cortex-a57", "-mtp=soft", "-fPIE"]
-    common = ["-O2", "-g1", "-DJ2ME_VERSION=\"" + VERSION + "\"", "-ffile-prefix-map=" + str(ROOT) + "=.", "-fstack-usage", "-ffunction-sections", "-fdata-sections", "-D__SWITCH__"] + arch
+    common = ["-O1", "-g1", "-DJ2ME_VERSION=\"" + VERSION + "\"", "-ffile-prefix-map=" + str(ROOT) + "=.", "-fstack-usage", "-ffunction-sections", "-fdata-sections", "-D__SWITCH__"] + arch
+    if args.guarded_clock_yield:
+        common.append("-DJ2ME_OPT_GUARDED_CLOCK_YIELD=1")
+    if args.canvas_deadline_wait60:
+        common.append("-DJ2ME_OPT_CANVAS_DEADLINE_WAIT60=1")
+    if args.guarded_clock_yield60:
+        common.append("-DJ2ME_OPT_GUARDED_CLOCK_YIELD60=1")
+    if args.elapsed_yield60:
+        common.append("-DJ2ME_OPT_ELAPSED_YIELD60=1")
+    if args.array_period_poll60:
+        common.append("-DJ2ME_OPT_ARRAY_PERIOD_POLL60=1")
+    if args.tight_field_clock60:
+        common.append("-DJ2ME_OPT_TIGHT_FIELD_CLOCK60=1")
+    if args.deadline_yield60:
+        common.append("-DJ2ME_OPT_DEADLINE_YIELD60=1")
+    if args.published_clock60:
+        common.append("-DJ2ME_OPT_PUBLISHED_CLOCK60=1")
+    if args.palette_lookup60:
+        common.append("-DJ2ME_OPT_PALETTE_LOOKUP60=1")
+    if args.experimental_indexed_array_read:
+        common.append("-DJ2ME_EXPERIMENTAL_INDEXED_ARRAY_READ=1")
+    if args.resource_worker_idle60:
+        common.append("-DJ2ME_OPT_RESOURCE_WORKER_IDLE60=1")
+    if args.audio_worker_idle60:
+        common.append("-DJ2ME_OPT_AUDIO_WORKER_IDLE60=1")
+    if args.input_edge_idle60:
+        common.append("-DJ2ME_OPT_INPUT_EDGE_IDLE60=1")
+    if args.hidden_canvas_idle60:
+        common.append("-DJ2ME_OPT_HIDDEN_CANVAS_IDLE60=1")
+    if args.canvas_yield_deadline60:
+        common.append("-DJ2ME_OPT_CANVAS_YIELD_DEADLINE60=1")
+    if args.offline_connect_retry60:
+        common.append("-DJ2ME_OPT_OFFLINE_CONNECT_RETRY60=1")
+    if args.zero_sleep_deadline60:
+        common.append("-DJ2ME_OPT_ZERO_SLEEP_DEADLINE60=1")
+    if args.loader_retry60:
+        common.append("-DJ2ME_OPT_LOADER_RETRY60=1")
+    if args.compact_small_monospace:
+        common.append("-DJ2ME_OPT_COMPACT_SMALL_MONOSPACE=1")
     gpu = not args.switch_cpu_only
     if gpu:
         for required in [dkp / 'libnx/include/deko3d.h', dkp / 'libnx/lib/libdeko3d.a']:
@@ -279,14 +373,16 @@ def switch(dkp, tools, args):
         if not (portlibs/"lib"/("lib"+lib+".a")).is_file():
             raise BuildError("Compressed audio backend requires devkitPro library: "+lib)
     includes = ["-I" + str(dkp / "libnx" / "include"), "-I" + str(ROOT / "src"), "-I"+str(portlibs/"include")]
-    run("Compiling Switch VM", [tools["cxx"]] + common + includes + [
-        "-std=gnu++17", "-fno-rtti", "-fno-exceptions", "-c", ROOT / "src" / "j2mevm.cpp",
-        "-o", objects / "j2mevm.o"])
+    cxx_flags = common + includes + ["-std=gnu++17", "-fno-rtti", "-fno-exceptions"]
+    run("Compiling Switch VM", [tools["cxx"], *cxx_flags, "-DJ2ME_SEPARATE_RASTER_LINE",
+        "-c", ROOT / "src/j2mevm.cpp", "-o", objects / "j2mevm.o"])
+    run("Compiling Switch raster lines", [tools["cxx"], *cxx_flags,
+        "-c", ROOT / "src/raster_line.cpp", "-o", objects / "raster_line.o"])
     run("Compiling Switch DEFLATE helper", [tools["cc"]] + common + [
         "-std=gnu11", "-c", ROOT / "src" / "puff.c", "-o", objects / "puff.o"])
     elf = objects / "j2mevm.elf"
     run("Linking Switch ELF", [tools["cxx"]] + arch + [
-        "-specs=" + str(dkp / "libnx" / "switch.specs"), objects / "j2mevm.o", objects / "puff.o",
+        "-specs=" + str(dkp / "libnx" / "switch.specs"), objects / "j2mevm.o", objects / "raster_line.o", objects / "puff.o",
         "-L" + str(dkp / "libnx" / "lib")] + (["-ldeko3d"] if gpu else []) + ["-L"+str(portlibs/"lib"),"-Wl,--start-group","-lavformat","-lavcodec","-lswresample","-lavutil","-ldav1d","-lbz2","-lz","-Wl,--end-group","-lnx", "-o", elf])
     romfs = objects / "romfs.bin"
     romfs.unlink(missing_ok=True)
@@ -315,6 +411,26 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--switch", action="store_true", help="build Switch NRO instead of desktop VM; requires DEVKITPRO")
     parser.add_argument("--switch-cpu-only", action="store_true", help="omit optional deko3d presentation backend from Switch build")
+    parser.add_argument("--guarded-clock-yield", action="store_true", help="enable the experimental bounded idle wait in Native mode guarded clock/yield loops")
+    parser.add_argument("--resource-worker-idle", action="store_true", help="build the Linux-only Native experiment; opt in at run time with J2ME_RESOURCE_WORKER_IDLE=1")
+    parser.add_argument("--resource-worker-idle60", action="store_true", help="defer verified idle resource workers in 60 fps mode")
+    parser.add_argument("--audio-worker-idle60", action="store_true", help="defer verified idle audio command workers in 60 fps mode")
+    parser.add_argument("--input-edge-idle60", action="store_true", help="defer stationary input-edge polls at 60 fps")
+    parser.add_argument("--hidden-canvas-idle60", action="store_true", help="defer verified read-only worker loops while their Canvas is hidden at 60 fps")
+    parser.add_argument("--canvas-yield-deadline60", action="store_true", help="bound host waits in verified visible Canvas deadline-yield loops at 60 fps")
+    parser.add_argument("--offline-connect-retry60", action="store_true", help="back off repeated failures from the bundled offline Connector at 60 fps")
+    parser.add_argument("--zero-sleep-deadline60", action="store_true", help="bound host waits in verified zero-sleep deadline loops at 60 fps")
+    parser.add_argument("--loader-retry60", action="store_true", help="defer repeated loader retries when the original progress counter stalls at 60 fps")
+    parser.add_argument("--compact-small-monospace", action="store_true", help="use compact horizontal cells for MIDP small monospace fonts")
+    parser.add_argument("--canvas-deadline-wait60", action="store_true", help="enable bounded uncontended Canvas deadline waits in 60 fps mode")
+    parser.add_argument("--guarded-clock-yield60", action="store_true", help="enable bounded clock and yield waits in verified 60 fps loops")
+    parser.add_argument("--elapsed-yield60", action="store_true", help="enable bounded clock waits in verified elapsed-time yield loops")
+    parser.add_argument("--array-period-poll60", action="store_true", help="enable experimental idle waits in verified 60 fps array-period loops")
+    parser.add_argument("--tight-field-clock60", action="store_true", help="enable bounded waits in verified 60 fps elapsed-time clock loops")
+    parser.add_argument("--deadline-yield60", action="store_true", help="enable bounded waits before verified original yield loop deadlines at 60 fps")
+    parser.add_argument("--published-clock60", action="store_true", help="enable bounded waits before verified tight clock loops that publish the sampled time at 60 fps")
+    parser.add_argument("--palette-lookup60", action="store_true", help="batch verified byte-to-palette loops in 60 fps paint callbacks")
+    parser.add_argument("--experimental-indexed-array-read", action="store_true", help="experiment with interpreter index/array-load fusion; lookahead can slow arithmetic-heavy methods")
     parser.add_argument("--frozen-java", action="store_true", help="preserve supplied romfs/classes and bundled JAR bytes; skip Java and example rebuilds")
     parser.add_argument("--javac", metavar="EXECUTABLE", help="Java compiler executable (default: javac, then java jdk.compiler)")
     parser.add_argument("--cc", default=os.environ.get("CC", "gcc"), metavar="EXECUTABLE", help="desktop C compiler")
@@ -324,6 +440,8 @@ def main():
     parser.add_argument("--app-author", default="乔治的蛋", help="Switch NACP author")
     args = parser.parse_args()
     try:
+        if args.resource_worker_idle and (args.switch or not sys.platform.startswith("linux")):
+            raise BuildError("--resource-worker-idle is available only for Linux desktop builds")
         if args.switch:
             dkp, tools = switch_tools(args.no_nacp)
             os.environ["DEVKITPRO"] = str(dkp)
@@ -349,7 +467,13 @@ def main():
         if args.switch:
             switch(dkp, tools, args)
         else:
-            desktop(cc, cxx)
+            desktop(cc, cxx, args.guarded_clock_yield, args.resource_worker_idle,
+                    args.canvas_deadline_wait60, args.guarded_clock_yield60, args.elapsed_yield60,
+                    args.array_period_poll60, args.tight_field_clock60, args.deadline_yield60, args.published_clock60,
+                    args.palette_lookup60, args.resource_worker_idle60, args.audio_worker_idle60,
+                    args.compact_small_monospace, args.hidden_canvas_idle60, args.canvas_yield_deadline60,
+                    args.offline_connect_retry60, args.zero_sleep_deadline60, args.loader_retry60,
+                    experimental_indexed_array_read=args.experimental_indexed_array_read, input_edge_idle60=args.input_edge_idle60)
     except subprocess.CalledProcessError as error:
         print("Build failed: " + Path(error.cmd[0]).name + " exited with status " + str(error.returncode), file=sys.stderr)
         return 1

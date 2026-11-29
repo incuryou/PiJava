@@ -82,6 +82,9 @@ public:
     bool acquire_frame(){
         if(!ready_||dkQueueIsInErrorState(queue_))return false;
         if(acquired_index_>=0)return true;
+        // dkQueueAcquireImage = nwindowDequeueBuffer (CPU wait for the
+        // compositor to release a swapchain image) then a GPU-side fence.
+        // R9 stalls of 0.7–1.4 s were this wait, not dkFenceWait on our slot.
         trace(Stage::Acquire);
         const auto start=Clock::now();const int index=dkQueueAcquireImage(queue_,swapchain_);
         trace(Stage::AcquireDone);
@@ -94,10 +97,12 @@ public:
     // Pointers are consumed synchronously, never retained by GPU submission.
     bool present_layers(const uint8_t* canvas,uint64_t generation,const uint8_t* game=nullptr,
                         const uint32_t* raw=nullptr,const j2me_present::gpu_filter::FrameKey* key=nullptr,
-                        const j2me_present::Viewport* overlay=nullptr){
+                        const j2me_present::Viewport* overlay=nullptr,const j2me_present::FpsBand* fps=nullptr){
         trace(Stage::Begin);
         struct EndStage{StageCallback callback;~EndStage(){if(callback)callback(Stage::Done);}} end_stage{stage_callback_};
         timings_={};if(!ready_||!canvas||(overlay&&!j2me_present::valid_viewport(*overlay)))return false;
+        if(fps && (!fps->revision || fps->pixels.empty() || fps->pixels.size()>j2me_present::canvas_pixels ||
+                   fps->pixels.size()%j2me_present::output_w))return false;
         if(raw){
             if(game||!key||!display_filter::valid(key->filter)||!logical_screen::valid_extent(key->w,key->h)||
                raw[0]!=unsigned(key->w)||raw[1]!=unsigned(key->h)||raw[2]!=unsigned(key->filter)||raw[3]!=(key->adaptive?1u:0u))return false;
@@ -114,10 +119,19 @@ public:
         if(s.pending && dkFenceWait(&s.fence,1000000000LL)!=DkResult_Success)return false;
         timings_.gpu_wait_us=elapsed(start);s.pending=false;start=Clock::now();
         trace(Stage::Upload);
-        if(s.generation.needs_upload(generation)){
-            std::memcpy(s.staging+chromeOffset_,canvas,kChromeBytes);
-            if(dkMemBlockFlushCpuCache(s.stagingMemory,chromeOffset_,kChromeBytes)!=DkResult_Success)return false;
-            s.generation.committed(generation);timings_.chrome_upload_bytes=kChromeBytes;
+        const bool full=s.generation.needs_upload(generation);
+        const uint32_t band_bytes=fps?uint32_t(fps->pixels.size()*sizeof(uint32_t)):0;
+        const uint64_t revision=fps?fps->revision:0;
+        if(full || s.fps_revision!=revision || s.fps_bytes!=band_bytes){
+            // Each fenced slot can hold a different label. A shorter band also
+            // restores every row occupied by the older label in this slot.
+            const uint32_t bytes=full?uint32_t(kChromeBytes):std::max(s.fps_bytes,band_bytes);
+            auto* dest=s.staging+chromeOffset_;
+            if(band_bytes)std::memcpy(dest,fps->pixels.data(),band_bytes);
+            if(bytes>band_bytes)std::memcpy(dest+band_bytes,canvas+band_bytes,bytes-band_bytes);
+            if(dkMemBlockFlushCpuCache(s.stagingMemory,chromeOffset_,bytes)!=DkResult_Success)return false;
+            s.generation.committed(generation);s.fps_revision=revision;s.fps_bytes=band_bytes;
+            timings_.chrome_upload_bytes=bytes;
         }
         if(game){std::memcpy(s.staging,game,kGameBytes);if(dkMemBlockFlushCpuCache(s.stagingMemory,0,kGameBytes)!=DkResult_Success)return false;timings_.frame_upload_bytes=kGameBytes;}
         if(raw&&s.frame.needs_upload(*key)){
@@ -200,6 +214,7 @@ private:
         DkCmdBuf commands=nullptr;DkMemBlock commandMemory=nullptr,stagingMemory=nullptr,outputMemory=nullptr,inputMemory=nullptr;
         DkImage game={},chrome={},output={};DkFence fence={};uint8_t* staging=nullptr;bool pending=false;
         j2me_present::LayerGeneration generation;
+        uint64_t fps_revision=0;uint32_t fps_bytes=0;
         j2me_present::gpu_filter::FrameCache frame;
     };
     static uint32_t alignUp(uint32_t v,uint32_t a){return(v+a-1)&~(a-1);}

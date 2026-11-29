@@ -410,6 +410,17 @@ public class Graphics3D
 		final int color = (background != null) ? background.getColor() : 0x00000000;
 		final boolean clearColor = (background == null) || background.isColorClearEnabled();
 		final boolean clearDepth = (background == null) || background.isDepthClearEnabled();
+		final int clipWidth = viewClipR - viewClipL;
+		final int clipHeight = viewClipB - viewClipT;
+		final int physicalX = originX + viewx + viewClipL;
+		final int firstPixel = (originY + viewy + viewClipT) * canvasWidth + physicalX;
+		int spans = clipWidth == 0 ? 0 : clipHeight;
+		int spanLength = clipWidth;
+		// Only whole physical rows are adjacent in the color and depth arrays.
+		if (clipHeight > 0 && physicalX == 0 && clipWidth == canvasWidth) {
+			spans = 1;
+			spanLength = clipHeight * canvasWidth;
+		}
 
 		/*
 		 * If the background object is null:
@@ -431,10 +442,8 @@ public class Graphics3D
 				 * changes made to the bound Graphics after bindTarget.
 				 */
 				final int paintColor = 0xFF000000 | color;
-				for (int py = viewClipT; py < viewClipB; py++)
-				{
-					final int rowStart = (originY + viewy + py) * canvasWidth + originX + viewx + viewClipL;
-					M3GArrays.fill(rasterData, rowStart, rowStart + (viewClipR - viewClipL), paintColor);
+				for (int i = 0, start = firstPixel; i < spans; i++, start += canvasWidth) {
+					M3GArrays.fill(rasterData, start, start + spanLength, paintColor);
 				}
 
 				if (bgImg != null) { clearToTarget(background, bgImg, false); }
@@ -466,10 +475,8 @@ public class Graphics3D
 			// Per JSR-184, the depth buffer always clears to the maximum depth
 			// value (1.0); the current depth range does not affect the clear.
 			final short farDepth = DEPTH_CLEAR_VALUE;
-			for (int py = viewClipT; py < viewClipB; py++)
-			{
-				final int rowStart = (originY + viewy + py) * canvasWidth + originX + viewx + viewClipL;
-				M3GArrays.fill(this.depthBuffer, rowStart, rowStart + (viewClipR - viewClipL), farDepth);
+			for (int i = 0, start = firstPixel; i < spans; i++, start += canvasWidth) {
+				M3GArrays.fill(this.depthBuffer, start, start + spanLength, farDepth);
 			}
 		}
 	}
