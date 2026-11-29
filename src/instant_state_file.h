@@ -3,6 +3,8 @@
 #include <cerrno>
 #include <cstdio>
 #include <string>
+#include <vector>
+#include <sys/stat.h>
 
 // Keep a complete old record until the replacement commits. FAT may reject
 // replacement with EEXIST; a missing main file recovers the journal on load.
@@ -45,20 +47,36 @@ inline int flush_output(FILE* f) {
     return std::fflush(f);
 #endif
 }
+inline bool read_prefix(const std::string& path, char* out, size_t cap, size_t& got, bool& missing) {
+    got = 0;
+    errno = 0;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    missing = !f && errno == ENOENT;
+    if (!f) return false;
+    got = std::fread(out, 1, cap, f);
+    bool failed = std::ferror(f) != 0;
+    failed = std::fclose(f) != 0 || failed;
+    return !failed;
+}
 inline bool read(const std::string& path, std::string& bytes, bool& missing) {
     errno = 0;
     FILE* f = std::fopen(path.c_str(), "rb");
     missing = !f && errno == ENOENT;
     if (!f) return false;
-    std::string result;
-    char block[16384];
-    size_t n;
     // Bound malformed files before allocating their full contents.
     constexpr size_t limit = 256u * 1024u * 1024u;
+    std::string result;
+    struct stat st{};
+    if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && uint64_t(st.st_size) <= limit) {
+        result.reserve(size_t(st.st_size));
+    }
+    std::vector<char> block(262144);
+    std::setvbuf(f, nullptr, _IONBF, 0);
+    size_t n;
     bool too_large = false;
-    while ((n = std::fread(block, 1, sizeof(block), f)) != 0) {
+    while ((n = std::fread(block.data(), 1, block.size(), f)) != 0) {
         if (n > limit - result.size()) { too_large = true; break; }
-        result.append(block, n);
+        result.append(block.data(), n);
     }
     bool failed = std::ferror(f) != 0 || too_large;
     failed = std::fclose(f) != 0 || failed;
@@ -81,8 +99,10 @@ inline bool save(const std::string& path, const std::string& bytes) {
         if (prior == Status::error ||
             (prior == Status::readable && rename_file(old, path) != 0)) return false;
     }
+    std::vector<char> io_buf(262144);
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return false;
+    (void)std::setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
     bool failed = write_output(bytes, f) != bytes.size();
     failed = flush_output(f) != 0 || failed;
     failed = close_output(f) != 0 || failed;

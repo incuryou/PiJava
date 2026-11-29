@@ -4,6 +4,7 @@
 #include "game_icons.h"
 #include "menu_icon_storage.h"
 #include "host_menu_settings.h"
+#include "suite_identity.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -24,6 +25,7 @@
 namespace game_titles {
 // Display metadata only: never an alias, save identity, or JAR mutation.
 struct Record { std::string path, name, detail; uint64_t size=uint64_t(-1); int64_t mtime=0; };
+struct HashRecord { std::string path, sha; uint64_t size=0; int64_t mtime=0; };
 using menu_metadata::ReadState;
 struct VerifiedMetadata {
     menu_metadata::FileIdentity identity;uint64_t catalog_epoch=0;
@@ -102,6 +104,10 @@ class Service {
     std::unordered_set<std::string> overflow_paths_;
     std::deque<std::string> priority_, results_;
     std::set<std::string> queued_;
+    // Demand-only visible-page SHA-256 hashing for menu save badges (core 2 only).
+    std::deque<std::string> hash_priority_;
+    std::unordered_set<std::string> hash_seen_;
+    std::deque<HashRecord> hash_results_;
     // Demand-only icons share the existing worker, never the full-library cursor.
     using Recency=std::list<std::string>;
     struct IconEntry {
@@ -554,6 +560,50 @@ class Service {
                     want_icon=demand_job=true;item->second.pending=false;break;
                 }
                 if(!want_icon&&!io_allowed_locked())continue;
+                if(!want_icon&&!hash_priority_.empty()&&!menu_input_active_&&!menu_scrolling_){
+                    std::string hpath=std::move(hash_priority_.front());
+                    hash_priority_.pop_front();
+                    const uint64_t hepoch=generation_;
+                    lock.unlock();
+                    struct stat st1{}, st2{};
+                    bool ok=::stat(hpath.c_str(),&st1)==0&&S_ISREG(st1.st_mode)&&uint64_t(st1.st_size)<=max_file;
+                    bool aborted_hash=false;
+                    std::string digest;
+                    if(ok){
+                        FILE* f=std::fopen(hpath.c_str(),"rb");
+                        if(f){
+                            rms_suite_identity_detail::Sha256 sha;
+                            uint8_t buf[32768];
+                            uint64_t total=0;
+                            while(true){
+                                {
+                                    std::lock_guard<std::mutex> guard(mutex_);
+                                    if(stopping_||!enabled_||hepoch!=generation_||!icon_priority_.empty()||menu_input_active_||menu_scrolling_){
+                                        aborted_hash=true;break;
+                                    }
+                                }
+                                const size_t n=std::fread(buf,1,sizeof(buf),f);
+                                if(n>0){sha.update(buf,n);total+=n;}
+                                if(n<sizeof(buf))break;
+                            }
+                            const bool err=std::ferror(f)!=0;
+                            std::fclose(f);
+                            if(!aborted_hash&&!err&&total==uint64_t(st1.st_size)&&
+                               ::stat(hpath.c_str(),&st2)==0&&st2.st_size==st1.st_size&&st2.st_mtime==st1.st_mtime){
+                                digest=sha.finish();
+                            }
+                        }
+                    }
+                    lock.lock();
+                    if(hepoch==generation_&&!stopping_){
+                        if(aborted_hash){
+                            hash_priority_.push_front(std::move(hpath));
+                        } else if(!digest.empty()&&hash_results_.size()<128){
+                            hash_results_.push_back({std::move(hpath),std::move(digest),uint64_t(st1.st_size),int64_t(st1.st_mtime)});
+                        }
+                    }
+                    continue;
+                }
                 if(!want_icon&&!icon_clear_pending_&&!menu_input_active_&&!menu_scrolling_&&icon_store_.migration_pending()){
                     const auto epoch=generation_;
                     lock.unlock();
@@ -796,6 +846,7 @@ public:
         icon_store_.configure(icon_disk_enabled_?parent:std::string(),limits_.icon_disk);icon_disk_stats_={};
         startup_icons_.clear();recent_icons_.clear();startup_pins_.clear();recent_dirty_=false;
         entries_.clear();order_.clear();overflow_paths_.clear();priority_.clear();results_.clear();queued_.clear();cursor_=dirty_=0;revision_=0;
+        hash_priority_.clear();hash_seen_.clear();hash_results_.clear();
         rescan_icon_writes_=false;icon_write_cursor_.clear();
         if(!cache_.empty()&&!load_file(cache_))load_file(cache_+".previous");
           // puff.c lazily builds mutable fixed-code tables. Initialize them on
@@ -819,6 +870,7 @@ public:
         IconMap retired;
         std::lock_guard<std::mutex> lock(mutex_);++generation_;std::map<std::string,Entry> next_entries;order_.clear();
         overflow_paths_.clear();page_icons_only_=page_icons_only;
+        hash_priority_.clear();hash_seen_.clear();hash_results_.clear();
         if(paths.size()>limits_.records)overflow_paths_.reserve(paths.size()-limits_.records);
         order_.reserve(std::min(paths.size(),limits_.records));
         for(const auto& path:paths){
@@ -1118,6 +1170,32 @@ public:
     std::vector<Record> poll(size_t limit=8) {
         std::lock_guard<std::mutex> lock(mutex_);std::vector<Record> out;limit=std::min(limit,limits_.results);
         while(!results_.empty()&&out.size()<limit){std::string path=std::move(results_.front());results_.pop_front();queued_.erase(path);auto it=entries_.find(path);if(it!=entries_.end()&&it->second.known)out.push_back(it->second.record);}return out;
+    }
+    void request_hashes(const std::vector<std::string>& paths) {
+        if(paths.empty())return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        bool added=false;
+        for(auto it=paths.rbegin();it!=paths.rend();++it){
+            if(!path_ok(*it)||hash_seen_.count(*it))continue;
+            hash_seen_.insert(*it);
+            hash_priority_.push_front(*it);
+            if(hash_priority_.size()>64)hash_priority_.pop_back();
+            added=true;
+        }
+        if(added)wake_.notify_one();
+    }
+    void clear_hash_seen() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        hash_priority_.clear();hash_seen_.clear();
+    }
+    std::vector<HashRecord> poll_hashes(size_t limit=8) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        std::vector<HashRecord> out;
+        while(!hash_results_.empty()&&out.size()<limit){
+            out.push_back(std::move(hash_results_.front()));
+            hash_results_.pop_front();
+        }
+        return out;
     }
     // Shutdown waits for one in-flight I/O and one batched save, never all JARs.
     void stop() {

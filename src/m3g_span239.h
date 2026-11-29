@@ -19,7 +19,9 @@ using m3g_texture238::mul;
 using m3g_texture238::sar;
 using m3g_texture238::stat;
 using m3g_texture238::kind;
+using m3g_texture238::kind_cached;
 using m3g_texture238::exact_class;
+using m3g_texture238::exact_tag;
 using m3g_texture238::bounded;
 constexpr int MaxPixels = 8;
 constexpr int MaxUnits = 4;
@@ -40,6 +42,7 @@ struct Input {
 };
 struct Level {
     ArrayStorage* pixels=nullptr;
+    const uint8_t* pix_bytes=nullptr;
     int w=0, h=0, shift=0;
 };
 struct TextureUnit {
@@ -54,8 +57,53 @@ struct TextureBatch {
     int count=0;
     float wx=0,wy=0;
 };
+static inline auto& g3d_slots(int cls) {
+    auto& c = VMS_CL(g_classes)[cls];
+    auto& s = c.m3g_g3d_slots;
+    if (s.last == -2) {
+        auto slot = [&](const char* name, const char* desc) {
+            auto* f = find_field(cls, name, desc);
+            return f && !f->is_static ? f->slot : -1;
+        };
+        s.rasterData = slot("rasterData", "[I");
+        s.depthBuffer = slot("depthBuffer", "[S");
+        s.rowFog240 = slot("rowFog240", "I");
+        s.rowFogStep240 = slot("rowFogStep240", "I");
+        s.spanZ239 = slot("spanZ239", "F");
+        s.spanPw239 = slot("spanPw239", "F");
+        s.spanInvPw239 = slot("spanInvPw239", "F");
+        s.spanFog239 = slot("spanFog239", "I");
+        s.currAlphaFactor = slot("currAlphaFactor", "I");
+        s.compBlender = slot("compBlender", "Ljavax/microedition/m3g/Graphics3DPipelines$CompositingBlender;");
+        s.texMode = slot("texMode", "Ljavax/microedition/m3g/Graphics3D$TexturingMode;");
+        const char* dn[] = {"deltaA","deltaR","deltaG","deltaB"};
+        const char* sn[] = {"stepA","stepR","stepG","stepB"};
+        for (int k = 0; k < 4; ++k) { s.delta[k] = slot(dn[k], "I"); s.step[k] = slot(sn[k], "I"); }
+        int mx = -1;
+        for (int v : {s.rasterData,s.depthBuffer,s.rowFog240,s.rowFogStep240,s.spanZ239,s.spanPw239,s.spanInvPw239,s.spanFog239,s.currAlphaFactor,s.compBlender,s.texMode,s.delta[0],s.delta[1],s.delta[2],s.delta[3],s.step[0],s.step[1],s.step[2],s.step[3]})
+            if (v > mx) mx = v;
+        s.last = mx;
+    }
+    return s;
+}
+static inline auto& tex_slots(int cls) {
+    auto& c = VMS_CL(g_classes)[cls];
+    auto& s = c.m3g_tex_slots;
+    if (s.last == -2) {
+        auto slot = [&](const char* name, const char* desc) {
+            auto* f = find_field(cls, name, desc);
+            return f && !f->is_static ? f->slot : -1;
+        };
+        s.texImage = slot("texImage", "Ljavax/microedition/m3g/Image2D;");
+        s.mipmaps = slot("mipmaps", "[Ljavax/microedition/m3g/Image2D;");
+        s.blendColor = slot("blendColor", "I");
+        const auto bounds = std::minmax({s.texImage, s.mipmaps, s.blendColor});
+        s.last = bounds.first < 0 ? -1 : bounds.second;
+    }
+    return s;
+}
 static bool level(int ref, ArrayStorage* target, Level& out, int& reason) {
-    if(!exact_class(ref,"javax/microedition/m3g/Image2D")) {reason=Callback;return false;}
+    if(!exact_tag(ref, m3g_texture238::TagImage2D)) {reason=Callback;return false;}
     const auto& image=VMS_HEAP(g_heap)[ref];
     auto& slots=VMS_CL(g_classes)[image.cls].m3g_image_slots;
     if(slots.last==-2){
@@ -83,16 +131,19 @@ static bool level(int ref, ArrayStorage* target, Level& out, int& reason) {
     out.pixels=m3g_array(fields[slots.pixels].ref,"[I",size_t(out.w)*out.h);
     if(!out.pixels)return false;
     if(out.pixels==target){reason=Alias;return false;}
+    out.pix_bytes=out.pixels->int_bytes_for_read();
+    if(!out.pix_bytes)return false;
     return true;
 }
 static bool prepare_texture(int cid,int count,ArrayStorage* target,TextureBatch& b,int& reason) {
     if(count<1||count>MaxUnits)return false;
     b.count=count;
     const char* fn[]={"curS","curT","stepS","stepT","sStepX","tStepX","sStepY","tStepY"};
-    ArrayStorage* floats[8];int refs[8];
+    ArrayStorage* floats[8];int refs[8];const uint8_t* fbytes[8];
     for(int j=0;j<8;++j){
         auto* v=stat(cid,4+j,fn[j],"[F");if(!v)return false;
         refs[j]=v->ref;floats[j]=m3g_array(refs[j],"[F",count);if(!floats[j])return false;
+        fbytes[j]=floats[j]->float_bytes_for_read();if(!fbytes[j])return false;
         for(int k=0;k<j;++k)if(refs[k]==refs[j]){reason=Alias;return false;}
     }
     b.cur_s=floats[0];b.cur_t=floats[1];
@@ -107,25 +158,28 @@ static bool prepare_texture(int cid,int count,ArrayStorage* target,TextureBatch&
     const char* filters[]={"NEAREST","BILINEAR"};const char* mips[]={"NEAREST","LINEAR"};
     const char* blends[]={"PASSTHROUGH","REPLACE_ALPHA","ADD_RGB","ADD_RGBA","ALPHA_MUL","BLEND_RGBA","BLEND_RGB","DECAL_RGBA","MODULATE_RGBA","MODULATE_RGB"};
     for(int i=0;i<count;++i){
-        auto& u=b.units[i];const int tr=arrays[0]->get(i).ref;
-        if(!exact_class(tr,"javax/microedition/m3g/Texture2D")){reason=Callback;return false;}
+        auto& u=b.units[i];const int tr=arrays[0]->get_ref_fast(size_t(i));
+        if(!exact_tag(tr, m3g_texture238::TagTexture2D)){reason=Callback;return false;}
+        const auto& tobj=VMS_HEAP(g_heap)[tr];
+        const auto& ts=tex_slots(tobj.cls);
+        if(ts.last<0||size_t(ts.last)>=tobj.fields.size())return false;
         auto& s=u.sampler;
-        s.wrapper=kind(arrays[1]->get(i).ref,"javax/microedition/m3g/Graphics3DPipelines$TextureWrappers","Ljavax/microedition/m3g/Graphics3DPipelines$TextureWrapper;",wraps,3);
-        int filter=kind(arrays[2]->get(i).ref,"javax/microedition/m3g/Graphics3D$TextureFilters","Ljavax/microedition/m3g/Graphics3D$TextureFilter;",filters,2);
-        u.mip=kind(arrays[3]->get(i).ref,"javax/microedition/m3g/Graphics3DPipelines$MipmapModes","Ljavax/microedition/m3g/Graphics3DPipelines$MipmapMode;",mips,2);
-        s.blend=kind(arrays[4]->get(i).ref,"javax/microedition/m3g/Graphics3DPipelines$TextureBlenders","Ljavax/microedition/m3g/Graphics3DPipelines$TextureBlender;",blends,10);
+        s.wrapper=kind_cached(cid,2,arrays[1]->get_ref_fast(size_t(i)),"javax/microedition/m3g/Graphics3DPipelines$TextureWrappers","Ljavax/microedition/m3g/Graphics3DPipelines$TextureWrapper;",wraps,3);
+        int filter=kind_cached(cid,3,arrays[2]->get_ref_fast(size_t(i)),"javax/microedition/m3g/Graphics3D$TextureFilters","Ljavax/microedition/m3g/Graphics3D$TextureFilter;",filters,2);
+        u.mip=kind_cached(cid,4,arrays[3]->get_ref_fast(size_t(i)),"javax/microedition/m3g/Graphics3DPipelines$MipmapModes","Ljavax/microedition/m3g/Graphics3DPipelines$MipmapMode;",mips,2);
+        s.blend=kind_cached(cid,5,arrays[4]->get_ref_fast(size_t(i)),"javax/microedition/m3g/Graphics3DPipelines$TextureBlenders","Ljavax/microedition/m3g/Graphics3DPipelines$TextureBlender;",blends,10);
         if(s.wrapper<=0||filter<=0||u.mip<0||s.blend<0){reason=Callback;return false;}
-        s.linear=filter==2;s.rs=arrays[5]->get(i).i!=0;s.rt=arrays[6]->get(i).i!=0;
-        int color;if(!m3g_int(tr,"blendColor","I",color))return false;s.blendColor=uint32_t(color);
+        s.linear=filter==2;s.rs=arrays[5]->get_byte_fast(size_t(i))!=0;s.rt=arrays[6]->get_byte_fast(size_t(i))!=0;
+        s.blendColor=uint32_t(tobj.fields[ts.blendColor].i);
         float* fs[]={&u.s,&u.t,&u.ds,&u.dt,&u.sx,&u.tx,&u.sy,&u.ty};
-        for(int j=0;j<8;++j){*fs[j]=bits_f(floats[j]->get(i).i);if(!std::isfinite(*fs[j])){reason=Coordinate;return false;}}
-        if(!level(m3g_ref(tr,"texImage","Ljavax/microedition/m3g/Image2D;"),target,u.base,reason))return false;
+        for(int j=0;j<8;++j){*fs[j]=ArrayStorage::load_f32(fbytes[j],size_t(i));if(!std::isfinite(*fs[j])){reason=Coordinate;return false;}}
+        if(!level(tobj.fields[ts.texImage].ref,target,u.base,reason))return false;
         if(u.mip){
-            auto* ls=m3g_array(m3g_ref(tr,"mipmaps","[Ljavax/microedition/m3g/Image2D;"),"[Ljavax/microedition/m3g/Image2D;",1);
+            auto* ls=m3g_array(tobj.fields[ts.mipmaps].ref,"[Ljavax/microedition/m3g/Image2D;",1);
             if(!ls||ls->size()>MaxLevels)return false;
             u.level_count=int(ls->size());
             for(int j=0;j<u.level_count;++j){
-                if(!level(ls->get(j).ref,target,u.levels[j],reason))return false;
+                if(!level(ls->get_ref_fast(size_t(j)),target,u.levels[j],reason))return false;
                 const int shift=u.base.shift-u.levels[j].shift;
                 if(shift<0||shift>30)return false;
             }
@@ -133,7 +187,7 @@ static bool prepare_texture(int cid,int count,ArrayStorage* target,TextureBatch&
     }
     return true;
 }
-static bool sample_unit(TextureUnit& u,const TextureBatch& b,float inv,int x,int y,uint32_t& paint) {
+static inline bool sample_unit(TextureUnit& u,const TextureBatch& b,float inv,int x,int y,uint32_t& paint) {
     auto s=u.sampler;s.s=mul(u.s,inv);s.t=mul(u.t,inv);
     if(!bounded(s.s)||!bounded(s.t))return false;
     const Level* image=&u.base;
@@ -153,7 +207,7 @@ static bool sample_unit(TextureUnit& u,const TextureBatch& b,float inv,int x,int
         s.s=float(sar(uint32_t(int32_t(s.s)),shift));s.t=float(sar(uint32_t(int32_t(s.t)),shift));
     }
     if(s.wrapper==3&&(s.s<-32000||s.s>32000||s.t<-32000||s.t>32000))return false;
-    s.w=image->w;s.h=image->h;s.pixels=image->pixels;
+    s.w=image->w;s.h=image->h;s.pixels=image->pixels;s.pix_bytes=image->pix_bytes;
     paint=m3g_texture238::blend(paint,m3g_texture238::sample(s),s);
     return true;
 }
@@ -199,21 +253,31 @@ static bool draw(int g,int cid,const Input& in) {
     auto decline=[&](){++stats.declines[reason];return false;};
     if(in.count<1||in.count>MaxPixels||in.index<0||in.x<0||in.x>1023||in.y<0||in.y>1023||
        in.count>MaxPixels-(in.x&7)||in.flags<0||(in.flags&~63))return decline();
-    if(!exact_class(g,"javax/microedition/m3g/Graphics3D")){reason=Callback;return decline();}
-    auto* pixels=m3g_array(m3g_ref(g,"rasterData","[I"),"[I",size_t(in.index)+in.count);
-    auto* depths=m3g_array(m3g_ref(g,"depthBuffer","[S"),"[S",size_t(in.index)+in.count);
+    if(!exact_tag(g, m3g_texture238::TagGraphics3D)){reason=Callback;return decline();}
+    auto& gobj=VMS_HEAP(g_heap)[g];
+    const auto& gs=g3d_slots(gobj.cls);
+    auto field_at=[&](int slot)->Value*{return (slot>=0&&size_t(slot)<gobj.fields.size())?&gobj.fields[slot]:nullptr;};
+    auto* f_pix=field_at(gs.rasterData);auto* f_dep=field_at(gs.depthBuffer);
+    auto* pixels=f_pix?m3g_array(f_pix->ref,"[I",size_t(in.index)+in.count):nullptr;
+    auto* depths=f_dep?m3g_array(f_dep->ref,"[S",size_t(in.index)+in.count):nullptr;
     Value* paint=stat(cid,1,"paintPixel","I");
     if(!pixels||!depths||!paint)return decline();
+    const uint8_t* pix_in=pixels->int_bytes_for_read();
+    const uint8_t* dep_in=depths->short_bytes_for_read();
+    if(!pix_in||!dep_in)return decline();
     // Scalars handed back are the LAST pixel's input values (before the Java
     // for-loop's update). Texture/color deltas, pixels and depth are POST-span.
-    Value* oz=m3g_field(g,"spanZ239","F"),*opw=m3g_field(g,"spanPw239","F");
-    Value* oi=m3g_field(g,"spanInvPw239","F"),*of=m3g_field(g,"spanFog239","I");
+    Value* oz=field_at(gs.spanZ239),*opw=field_at(gs.spanPw239);
+    Value* oi=field_at(gs.spanInvPw239),*of=field_at(gs.spanFog239);
     if(!oz||!opw||!oi||!of)return decline();
-    int alpha_factor;if(!m3g_int(g,"currAlphaFactor","I",alpha_factor)||alpha_factor<0||alpha_factor>256)return decline();
+    auto* f_af=field_at(gs.currAlphaFactor);
+    if(!f_af||f_af->i<0||f_af->i>256)return decline();
+    const int alpha_factor=f_af->i;
+    auto* f_cb=field_at(gs.compBlender);auto* f_tm=field_at(gs.texMode);
     const char* cn[]={"ALPHA","ALPHA_ADD","MODULATE","MODULATE_X2","PASSTHROUGH"};
-    const int comp=kind(m3g_ref(g,"compBlender","Ljavax/microedition/m3g/Graphics3DPipelines$CompositingBlender;"),"javax/microedition/m3g/Graphics3DPipelines$CompositingBlenders","Ljavax/microedition/m3g/Graphics3DPipelines$CompositingBlender;",cn,5);
+    const int comp=kind_cached(cid,0,f_cb?f_cb->ref:0,"javax/microedition/m3g/Graphics3DPipelines$CompositingBlenders","Ljavax/microedition/m3g/Graphics3DPipelines$CompositingBlender;",cn,5);
     const char* tn[]={"NO_UNIT","SINGLE_UNIT","MULTI_UNIT"};
-    const int tex=kind(m3g_ref(g,"texMode","Ljavax/microedition/m3g/Graphics3D$TexturingMode;"),"javax/microedition/m3g/Graphics3D$TexturingModes","Ljavax/microedition/m3g/Graphics3D$TexturingMode;",tn,3);
+    const int tex=kind_cached(cid,1,f_tm?f_tm->ref:0,"javax/microedition/m3g/Graphics3D$TexturingModes","Ljavax/microedition/m3g/Graphics3D$TexturingMode;",tn,3);
     if(comp<0||tex<=0){reason=Callback;return decline();}
     TextureBatch batch;
     if(in.flags&Texture){
@@ -222,9 +286,8 @@ static bool draw(int g,int cid,const Input& in) {
         if(!prepare_texture(cid,active->i,pixels,batch,reason))return decline();
     }else if(tex!=1){reason=Callback;return decline();}
     Value* delta[4]={};uint32_t colors[4]={},steps[4]={};
-    const char* dn[]={"deltaA","deltaR","deltaG","deltaB"};const char* sn[]={"stepA","stepR","stepG","stepB"};
     if(in.flags&Colors)for(int k=0;k<4;++k){
-        delta[k]=m3g_field(g,dn[k],"I");auto* s=m3g_field(g,sn[k],"I");if(!delta[k]||!s)return decline();
+        delta[k]=field_at(gs.delta[k]);auto* s=field_at(gs.step[k]);if(!delta[k]||!s)return decline();
         colors[k]=uint32_t(delta[k]->i);steps[k]=uint32_t(s->i);
     }
     if(timed)prepared=paint_clock_us();
@@ -236,7 +299,7 @@ static bool draw(int g,int cid,const Input& in) {
     for(int k=0;k<in.count;++k){
         if(k){z=add(z,in.z_step);pw=add(pw,in.pw_step);inv=add(inv,in.inv_pw_step);fog+=uint32_t(in.fog_step);}
         const int depth=depth_short(z);
-        const bool rejected=depths->get(size_t(in.index)+k).i<depth;
+        const bool rejected=int(ArrayStorage::load_i16(dep_in,size_t(in.index)+k))<depth;
         if(in.flags&Colors){
             if(!rejected){p=0;for(int c=0;c<4;++c)p|=((colors[c]>>16)&255)<<(24-c*8);}
             for(int c=0;c<4;++c)colors[c]+=steps[c];
@@ -271,18 +334,26 @@ static bool draw(int g,int cid,const Input& in) {
             for(unsigned sh:{16u,8u,0u}){int v=int((p>>sh)&255)+d;v=(v|sar(uint32_t(255-v),31))&255;out|=uint32_t(v)<<sh;}
             p=out;
         }
-        output[k]=composite(uint32_t(pixels->get(size_t(in.index)+k).i),p,alpha,comp);color_write[k]=true;++cw;
+        output[k]=comp==0?p:composite(ArrayStorage::load_u32(pix_in,size_t(in.index)+k),p,alpha,comp);color_write[k]=true;++cw;
     }
     if(timed)rendered=paint_clock_us();
     // No operation below can fail or invoke Java. All output locations and all
     // read dependencies were validated, and native scratch is now complete.
-    for(int k=0;k<in.count;++k){
-        if(depth_write[k])depths->set(size_t(in.index)+k,Value::of_i(z_out[k]));
-        if(color_write[k])pixels->set(size_t(in.index)+k,Value::of_i(int_bits(output[k])));
+    if(dw){
+        uint8_t* dep_out=depths->short_bytes_for_write();
+        for(int k=0;k<in.count;++k)if(depth_write[k])ArrayStorage::store_i16(dep_out,size_t(in.index)+k,int16_t(z_out[k]));
+    }
+    if(cw){
+        uint8_t* pix_out=pixels->int_bytes_for_write();
+        for(int k=0;k<in.count;++k)if(color_write[k])ArrayStorage::store_u32(pix_out,size_t(in.index)+k,output[k]);
     }
     *paint=Value::of_i(int_bits(p));
     if(in.flags&Colors)for(int k=0;k<4;++k)*delta[k]=Value::of_i(int_bits(colors[k]));
-    for(int k=0;k<batch.count;++k){batch.cur_s->set(k,Value::of_i(f_bits(batch.units[k].s)));batch.cur_t->set(k,Value::of_i(f_bits(batch.units[k].t)));}
+    if(batch.count){
+        uint8_t* sb=batch.cur_s->float_bytes_for_write();
+        uint8_t* tb=batch.cur_t->float_bytes_for_write();
+        for(int k=0;k<batch.count;++k){ArrayStorage::store_f32(sb,size_t(k),batch.units[k].s);ArrayStorage::store_f32(tb,size_t(k),batch.units[k].t);}
+    }
     *oz=Value::of_i(f_bits(z));*opw=Value::of_i(f_bits(pw));*oi=Value::of_i(f_bits(inv));*of=Value::of_i(int_bits(fog));
     ++stats.calls;stats.pixels+=in.count;stats.texture_samples+=ts;stats.mip_samples+=ms;
     stats.depth_rejects+=dr;stats.alpha_rejects+=ar;stats.color_writes+=cw;stats.depth_writes+=dw;

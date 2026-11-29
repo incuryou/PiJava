@@ -9,11 +9,16 @@ struct Micro3DTargetView {
 };
 static bool micro3d_target_view(int graphics,Micro3DTargetView& out) {
     if(graphics<=0||size_t(graphics)>=VMS_HEAP(g_heap).size())return false;
-    auto it=VMS_RS(g_gfx_target).find(graphics);
-    if(it==VMS_RS(g_gfx_target).end())return false;
+    int target_val = -1;
+    if(auto* gf=gfx_fast_of(graphics)) target_val = gf->target;
+    else {
+        auto it=VMS_RS(g_gfx_target).find(graphics);
+        if(it==VMS_RS(g_gfx_target).end())return false;
+        target_val=it->second;
+    }
     int cls=VMS_HEAP(g_heap)[graphics].cls;
     if(cls<0||size_t(cls)>=VMS_CL(g_classes).size()||VMS_CL(g_classes)[cls].name!="javax/microedition/lcdui/Graphics")return false;
-    out.target=it->second;
+    out.target=target_val;
     if(out.target==0){out.width=VMS_RS(g_screen_w);out.height=VMS_RS(g_screen_h);out.pixels=&VMS_RS(g_fb);}
     else {
         if(out.target<=0||size_t(out.target)>=VMS_HEAP(g_heap).size())return false;

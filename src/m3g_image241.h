@@ -19,22 +19,22 @@ struct Probe {
 };
 static bool range(ArrayStorage* a,int start,int count){return a&&start>=0&&count>0&&count<=MaxPixels&&uint64_t(start)+count<=a->size();}
 static int bpp(int f){return f==96||f==97?1:f==98?2:f==99?3:f==100?4:0;}
-static uint32_t decode_pixel(ArrayStorage& a,size_t o,int fmt){
-    auto byte=[&](size_t i){return uint32_t(a.get(i).i)&255u;};
-    const uint32_t r=byte(o);
+static inline uint32_t decode_pixel_ptr(const uint8_t* a,size_t o,int fmt){
+    const uint32_t r=a[o];
     if(fmt==96)return r<<24;
-    if(fmt==97||fmt==98)return (fmt==97?0xff000000u:byte(o+1)<<24)|r*0x010101u;
-    return (fmt==99?0xff000000u:byte(o+3)<<24)|(r<<16)|(byte(o+1)<<8)|byte(o+2);
+    if(fmt==97||fmt==98)return (fmt==97?0xff000000u:uint32_t(a[o+1])<<24)|r*0x010101u;
+    return (fmt==99?0xff000000u:uint32_t(a[o+3])<<24)|(r<<16)|(uint32_t(a[o+1])<<8)|uint32_t(a[o+2]);
 }
 static bool convert(int data,int start,int count,int fmt){
     if(!VMS_RS(g_m3g_prep241_enabled))return false;Probe p(Convert,count);
     auto* a=m3g_array(data,"[I",0);if(!bpp(fmt)||!range(a,start,count))return false;
-    for(int i=0;i<count;++i){uint32_t v=uint32_t(a->get(start+i).i);
+    uint8_t* ab=a->int_bytes_for_write();if(!ab)return false;
+    for(int i=0;i<count;++i){uint32_t v=ArrayStorage::load_u32(ab,size_t(start+i));
         if(fmt==96)v&=0xff000000u;
         else if(fmt==97||fmt==98){uint32_t l=(((v>>16)&255)+((v>>8)&255)+(v&255))/3;
             v=(fmt==97?0xff000000u:v&0xff000000u)|l*0x010101u;}
         else if(fmt==99)v|=0xff000000u;
-        a->set(start+i,Value::of_i(int_bits(v)));
+        ArrayStorage::store_u32(ab,size_t(start+i),v);
     }p.ok=true;return true;
 }
 static bool decode(int source,int src_offset,int palette,int destination,int dst_offset,int count,int fmt,bool opaque){
@@ -46,20 +46,23 @@ static bool decode(int source,int src_offset,int palette,int destination,int dst
     if(uint64_t(src_offset)+bytes>src->size())return false;
     auto* pal=palette?m3g_array(palette,"[B",0):nullptr;
     if(palette&&!pal)return false;
+    const uint8_t* sb=src->read_bytes();
+    const uint8_t* pb=pal?pal->read_bytes():nullptr;
     // Palette references are checked for the WHOLE block before the first write.
     // Invalid indices fall back to scalar Java, preserving partial-progress and
     // exception order of the reference rather than masking malformed resources.
-    if(pal)for(int i=0;i<count;++i){size_t o=(uint32_t(src->get(src_offset+i).i)&255u)*channels;
+    if(pal)for(int i=0;i<count;++i){size_t o=size_t(sb[src_offset+i])*channels;
         if(o+channels>pal->size())return false;}
-    for(int i=0;i<count;++i){size_t o=pal?(uint32_t(src->get(src_offset+i).i)&255u)*channels:size_t(src_offset)+size_t(i)*channels;
-        uint32_t v=decode_pixel(pal?*pal:*src,o,fmt);if(pal&&opaque)v|=0xff000000u;
-        dst->set(dst_offset+i,Value::of_i(int_bits(v)));}
+    uint8_t* db=dst->int_bytes_for_write();if(!db)return false;
+    for(int i=0;i<count;++i){size_t o=pal?size_t(sb[src_offset+i])*channels:size_t(src_offset)+size_t(i)*channels;
+        uint32_t v=decode_pixel_ptr(pb?pb:sb,o,fmt);if(pal&&opaque)v|=0xff000000u;
+        ArrayStorage::store_u32(db,size_t(dst_offset+i),v);}
     p.ok=true;return true;
 }
 static bool mip_row(int source,int destination,int y){
     if(!VMS_RS(g_m3g_prep241_enabled))return false;Probe p(Mipmap,0);
-    using m3g_texture238::exact_class;
-    if(!exact_class(source,"javax/microedition/m3g/Image2D")||!exact_class(destination,"javax/microedition/m3g/Image2D"))return false;
+    using m3g_texture238::exact_tag;
+    if(!exact_tag(source,m3g_texture238::TagImage2D)||!exact_tag(destination,m3g_texture238::TagImage2D))return false;
     int sw,sh,dw,dh,sp,ss,dp,ds;
     if(!m3g_int(source,"width","I",sw)||!m3g_int(source,"height","I",sh)||
        !m3g_int(destination,"width","I",dw)||!m3g_int(destination,"height","I",dh)||
@@ -70,12 +73,14 @@ static bool mip_row(int source,int destination,int y){
     auto* src=m3g_array(m3g_ref(source,"image","[I"),"[I",size_t(sw)*sh);
     auto* dst=m3g_array(m3g_ref(destination,"image","[I"),"[I",size_t(dw)*dh);
     if(!src||!dst||src==dst)return false;
+    const uint8_t* sb=src->int_bytes_for_read();uint8_t* db=dst->int_bytes_for_write();
+    if(!sb||!db)return false;
     const int sy=y*2,sy2=std::min(sy+1,sh-1);p.count=dw;
     for(int x=0;x<dw;++x){int sx=x*2,sx2=std::min(sx+1,sw-1);
-        uint32_t a=uint32_t(src->get(size_t(sy)*sw+sx).i),b=uint32_t(src->get(size_t(sy)*sw+sx2).i);
-        uint32_t c=uint32_t(src->get(size_t(sy2)*sw+sx).i),d=uint32_t(src->get(size_t(sy2)*sw+sx2).i),out=0;
+        uint32_t a=ArrayStorage::load_u32(sb,size_t(sy)*sw+sx),b=ArrayStorage::load_u32(sb,size_t(sy)*sw+sx2);
+        uint32_t c=ArrayStorage::load_u32(sb,size_t(sy2)*sw+sx),d=ArrayStorage::load_u32(sb,size_t(sy2)*sw+sx2),out=0;
         for(unsigned s:{0u,8u,16u,24u})out|=(( ((a>>s)&255)+((b>>s)&255)+((c>>s)&255)+((d>>s)&255)+2)>>2)<<s;
-        dst->set(size_t(y)*dw+x,Value::of_i(int_bits(out)));
+        ArrayStorage::store_u32(db,size_t(y)*dw+x,out);
     }p.ok=true;return true;
 }
 static void report(){const char* names[]={"convert","decode","palette","mipmap"};

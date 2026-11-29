@@ -38,6 +38,7 @@ static std::shared_ptr<const std::vector<uint8_t>> sealed_class_bytes(const std:
     if(!sealed_source_current())return {};auto found=sealed_api_source.classes.find(name);return found==sealed_api_source.classes.end()?std::shared_ptr<const std::vector<uint8_t>>{}:found->second;
 }
 static bool seal_api_source(){
+    if(!reviewed_api_sources)return false;
     if(sealed_source_current())return true;
     const uint64_t began=time_ns(),generation=pinned_bind_generation;uint64_t owned_bytes=0;
     auto fail=[&](){stats.api_seal_ns+=time_ns()-began;return false;};
@@ -56,6 +57,7 @@ static bool seal_api_source(){
 // The caller must prove the whole source set immutable before enabling cache.
 // Tests exercise this same cache logic against a declared-immutable fixture.
 static bool geometry_dependencies_impl(bool immutable) {
+    if(!reviewed_api_sources)return false;
     const uint64_t began=time_ns();
     auto& cache=dependency_cache;
     if(immutable&&cache.verified&&cache.epoch==resver::g_epoch&&cache.generation==pinned_bind_generation&&cache.classpath==VMS_CL(g_classpath)){
@@ -499,7 +501,7 @@ static bool try_whole_skin(const Value* a,int n,Value& result) {
     m3g_mesh242::stats.quantize_calls+=uint64_t((count+1023)/1024)*(c.normal?2:1);m3g_mesh242::stats.quantize_values+=count*(c.normal?2:1);result=Value::of_i(1);return true;
 }
 static bool try_invoke(Method* method,const Value* args,int n,Value& result) {
-    if(!m3g_gpu::enabled||r4::state.active||!method||method->class_id<0||size_t(method->class_id)>=VMS_CL(g_classes).size()||(method->flags&0x0020))return false;
+    if(!reviewed_api_sources||!m3g_gpu::enabled||r4::state.active||!method||method->class_id<0||size_t(method->class_id)>=VMS_CL(g_classes).size()||(method->flags&0x0020))return false;
     const auto& owner=VMS_CL(g_classes)[method->class_id];if(!owner.trusted_m3g_gpu||owner.init_state!=2)return false;
     if(diagnostic_declines&&owner.name=="javax/microedition/m3g/Graphics3D"&&method->name=="render")++stats.public_render_entries;
     if(diagnostic_declines&&owner.name=="javax/microedition/m3g/SkinnedMesh"&&method->name=="applySkinning")++stats.skinning_entries;

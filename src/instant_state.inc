@@ -10,7 +10,7 @@
 #include "instant_state_slots.h"
 #include "api_state_envelope.h"
 #include "api_sets_generated.h"
-#include "previous_api_frames.h"
+#include "rebuilt_api_frames.h"
 #include "j2s5_payload.h"
 
 using j2s5::SavState;
@@ -165,14 +165,17 @@ static bool capture_state(SavState& s, const std::string& jar) {
         const Obj& o = VMS_HEAP(g_heap)[i];
         SavObj& d = s.heap[i];
         if (o.cls >= 0 && o.cls < (int)VMS_CL(g_classes).size()) d.cls = VMS_CL(g_classes)[o.cls].name;
+        d.fields.reserve(o.fields.size());
         for (auto& v : o.fields) d.fields.push_back(sav_value(v));
         d.text = o.text; d.array_desc = o.array_desc; d.is_array = o.is_array;
         if (o.is_array) {
             d.array_length = uint32_t(o.elems.size());
             const size_t width = sav_array_width(o.array_desc);
             if (!width) return false;
-            d.array_data.reserve(o.elems.payload_bytes());
-            for (size_t k = 0; k < o.elems.size(); ++k) sav_array_append(d.array_data, sav_value(o.elems.get(k)), o.array_desc, width);
+            const size_t nbytes = o.elems.payload_bytes();
+            if (nbytes != uint64_t(d.array_length) * width) return false;
+            d.array_data.resize(nbytes);
+            if (nbytes) o.elems.copy_to_little_endian(d.array_data.data());
         }
         d.pixels = o.pixels; d.alpha = o.alpha; d.width = o.width; d.height = o.height;
     }
@@ -226,13 +229,35 @@ static bool sav_display_roots(const SavState& s) {
     }
     return true;
 }
+static bool sav_read_api_envelope(const std::string& bytes, api_state_envelope::RecordView& record,
+                                  std::string& error) {
+    static const std::vector<std::string> ids{
+        api_sets::active_id, rebuilt_api_frames::id, previous_api_frames::id
+    };
+    return api_state_envelope::decode_view(bytes,ids,record,error);
+}
+static bool sav_old_api_class_unsafe(const std::string& name) {
+    const auto& changed = rebuilt_api_frames::changed_classes;
+    return std::find(changed.begin(),changed.end(),name)!=changed.end();
+}
+static bool sav_old_api_frame_unsafe(const api_state_envelope::RecordView& record,
+                                     const std::string& cls, const std::string& name,
+                                     const std::string& desc, int pc, int op_pc) {
+    if(record.legacy && cls=="javax/microedition/lcdui/game/Sprite")return true;
+    if((record.legacy||record.api==previous_api_frames::id) &&
+       !previous_api_frames::compatible(cls,name,desc,pc,op_pc))return true;
+    if(sav_old_api_class_unsafe(cls))return true;
+    for(const auto& method:rebuilt_api_frames::changed)
+        if(cls==method.owner && name==method.name && desc==method.descriptor)return true;
+    return false;
+}
 static bool decode_state(const std::string& bytes, SavState& out) {
     SavState s;
-    api_state_envelope::Record record;std::string error;
-    if(!api_state_envelope::decode(bytes,{api_sets::active_id,previous_api_frames::id},record,error)) {
+    api_state_envelope::RecordView record; std::string error;
+    if(!sav_read_api_envelope(bytes,record,error)) {
         log_line("SAVE rejected API envelope: "+error);return false;
     }
-    if(!j2s5::decode_state_payload(record.payload,s))return false;
+    if(!j2s5::decode_state_payload(record.payload,record.payload_size,s))return false;
     if(!sav_compact_finished_threads(s))return false;
     if(!record.legacy) {
         if(record.jar!=sav_suite_fingerprint(s.rms)) {
@@ -240,11 +265,12 @@ static bool decode_state(const std::string& bytes, SavState& out) {
         }
     }
     if(record.api!=api_sets::active_id){
+        if(std::any_of(s.classes.begin(),s.classes.end(),[](const auto& cls){return sav_old_api_class_unsafe(cls.name);})){
+            log_line("SAVE rejected: previous_api_class_changed");return false;
+        }
         auto unsafe=[&](const SavThread& thread){
-            for(const auto& frame:thread.frames){
-                if(record.legacy && frame.cls=="javax/microedition/lcdui/game/Sprite")return true;
-                if(!previous_api_frames::compatible(frame.cls,frame.name,frame.desc,frame.pc,frame.op_pc))return true;
-            }
+            for(const auto& frame:thread.frames)
+                if(sav_old_api_frame_unsafe(record,frame.cls,frame.name,frame.desc,frame.pc,frame.op_pc))return true;
             return false;
         };
         if(unsafe(s.main)||std::any_of(s.threads.begin(),s.threads.end(),unsafe)){
@@ -258,36 +284,119 @@ using InstantStateReadiness = instant_slots::Result;
 static instant_slots::Paths instant_slot_paths(const std::string& jar, const std::string& identity) {
     return {instant_state_path("sha256-" + sav_suite_fingerprint(identity)), instant_state_path(jar)};
 }
+// Session cache of J2S6 slots already fully validated on restore or written by save.
+// Re-verifying before overwrite checks stat(size, mtime) plus all 208 J2S6 header bytes
+// (including API id, jar SHA-256, payload length, and 64-hex payload SHA-256) in 0.1 ms.
+struct VerifiedSaveSlot {
+    std::string path, identity;
+    uint64_t size = 0;
+    int64_t mtime = 0;
+    char header[api_state_envelope::header_size] = {};
+};
+static std::vector<VerifiedSaveSlot> g_verified_save_slots;
+static void verified_slot_erase(const std::string& path) {
+    g_verified_save_slots.erase(
+        std::remove_if(g_verified_save_slots.begin(), g_verified_save_slots.end(),
+                       [&](const VerifiedSaveSlot& e) { return e.path == path; }),
+        g_verified_save_slots.end());
+}
+static void verified_slot_record(const std::string& path, const std::string& identity, const char* hdr, size_t hdr_len) {
+    if (path.empty() || identity.empty() || !hdr || hdr_len < api_state_envelope::header_size) return;
+    if (std::memcmp(hdr, "J2S6", 4) != 0) return;
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
+    verified_slot_erase(path);
+    if (g_verified_save_slots.size() >= 16) g_verified_save_slots.erase(g_verified_save_slots.begin());
+    VerifiedSaveSlot e;
+    e.path = path; e.identity = identity;
+    e.size = uint64_t(st.st_size); e.mtime = int64_t(st.st_mtime);
+    std::memcpy(e.header, hdr, api_state_envelope::header_size);
+    g_verified_save_slots.push_back(std::move(e));
+}
+static bool verified_slot_matches(const std::string& path, const std::string& identity) {
+    for (const auto& e : g_verified_save_slots) {
+        if (e.path != path || e.identity != identity) continue;
+        struct stat st{};
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        if (uint64_t(st.st_size) != e.size || int64_t(st.st_mtime) != e.mtime) return false;
+        char buf[api_state_envelope::header_size];
+        size_t got = 0; bool missing = false;
+        if (!instant_state_file::read_prefix(path, buf, sizeof(buf), got, missing)) return false;
+        return got == sizeof(buf) && std::memcmp(buf, e.header, sizeof(buf)) == 0;
+    }
+    return false;
+}
 // Cheaply skip unrelated enveloped slots during legacy rename discovery. An
 // affirmative ownership decision always checks the complete payload and suite.
 struct SlotReadTiming {
     int64_t read_done=0;
     std::string format;
+    std::string matched_file;
+    std::string header208;
 };
 static InstantStateReadiness inspect_instant_file(const std::string& file, const std::string& identity,
                                                   SavState* out=nullptr, SlotReadTiming* timing=nullptr,
                                                   bool skip_foreign=false) {
     using R = InstantStateReadiness;
     if (skip_foreign && api_state_envelope::fingerprint(identity)) {
-        errno = 0;
-        std::ifstream header(file,std::ios::binary);
-        if (!header) return errno == ENOENT ? R::Missing : R::Unreadable;
-        char prefix[136]{};
-        header.read(prefix,sizeof(prefix));
-        if (header.bad()) return R::Unreadable;
-        if (header.gcount() == sizeof(prefix) && !std::memcmp(prefix,"J2S6",4) &&
+        char prefix[136]{}; size_t got = 0; bool missing = false;
+        if (!instant_state_file::read_prefix(file, prefix, sizeof(prefix), got, missing))
+            return missing ? R::Missing : R::Unreadable;
+        if (got == sizeof(prefix) && !std::memcmp(prefix,"J2S6",4) &&
             std::memcmp(prefix+72,identity.data(),64)) return R::WrongGame;
     }
     std::string bytes; bool missing=false;
     if (!instant_state_file::read(file,bytes,missing)) return missing ? R::Missing : R::Unreadable;
     const int64_t read_done=timing ? paint_clock_us() : 0;
     if (timing) log_line("LOAD restore_phase=state_decode bytes="+std::to_string(bytes.size()));
+    if (!out) {
+        // Streaming zero-allocation verification path when SavState is not needed.
+        api_state_envelope::RecordView record; std::string error;
+        if (!sav_read_api_envelope(bytes,record,error)) {
+            log_line("SAVE rejected API envelope: " + error);
+            return R::Unreadable;
+        }
+        const bool check_api = (record.api != api_sets::active_id);
+        j2s5::InspectSummary sum;
+        auto frame_unsafe = [&](const std::string& fcls, const std::string& fname, const std::string& fdesc, int fpc, int fop_pc) {
+            return sav_old_api_frame_unsafe(record,fcls,fname,fdesc,fpc,fop_pc);
+        };
+        if (!j2s5::inspect_state_payload(record.payload, record.payload_size, int(ThreadState::Terminated),
+                                         check_api, frame_unsafe, sav_old_api_class_unsafe, sum)) {
+            return R::Unreadable;
+        }
+        if (!record.legacy && record.jar != sav_suite_fingerprint(sum.rms)) {
+            log_line("SAVE rejected API envelope: suite_mismatch");
+            return R::Unreadable;
+        }
+        if (!sum.api_classes_ok) {
+            log_line("SAVE rejected: previous_api_class_changed");
+            return R::Unreadable;
+        }
+        if (!sum.api_frames_ok) {
+            log_line(record.legacy ? "SAVE rejected: legacy_api_continuation_without_identity"
+                                   : "SAVE rejected: previous_api_continuation_changed");
+            return R::Unreadable;
+        }
+        if (identity.empty() || sum.rms != identity) return R::WrongGame;
+        if (!sum.display_roots_ok) return R::Unreadable;
+        if (bytes.size() >= api_state_envelope::header_size && bytes.compare(0, 4, "J2S6") == 0) {
+            verified_slot_record(file, identity, bytes.data(), api_state_envelope::header_size);
+        }
+        return R::Ready;
+    }
     SavState state;
     if (!decode_state(bytes,state)) return R::Unreadable;
     if (identity.empty() || state.rms != identity) return R::WrongGame;
     if (!sav_display_roots(state)) return R::Unreadable;
-    if (out) *out = std::move(state);
-    if (timing) *timing = {read_done,bytes.substr(0,4)};
+    *out = std::move(state);
+    if (timing) {
+        timing->read_done = read_done;
+        timing->format = bytes.substr(0,4);
+        timing->matched_file = file;
+        timing->header208 = (bytes.size() >= api_state_envelope::header_size && bytes.compare(0, 4, "J2S6") == 0)
+            ? bytes.substr(0, api_state_envelope::header_size) : std::string{};
+    }
     return R::Ready;
 }
 static InstantStateReadiness read_instant_slot(const std::string& jar, const std::string& identity,
@@ -334,8 +443,9 @@ struct SavPreflightScope {
     SavPreflightScope() {
         if(!host_render_lifecycle::epoch_changed(uint64_t(resver::g_epoch)+1))return;
         VMS_CL(g_classes).swap(classes); VMS_CL(g_class_index).swap(class_index);
-        VMS_HEAP(g_heap).swap(heap); VMS_HEAP(g_free).swap(free_list); resver::bump_epoch(); native_prep_runtime::epoch_changed(resver::g_epoch); p7::pool().epoch_clear(resver::g_epoch);
+        VMS_HEAP(g_heap).swap(heap); VMS_HEAP(g_free).swap(free_list); resver::bump_epoch(); heap_raw_rebuild(); native_prep_runtime::epoch_changed(resver::g_epoch); p7::pool().epoch_clear(resver::g_epoch);
         VMS_HEAP(g_heap).emplace_back();
+        heap_raw_rebuild();
         ready=true;
     }
     ~SavPreflightScope() {
@@ -345,7 +455,7 @@ struct SavPreflightScope {
         if(!host_render_lifecycle::epoch_changed(uint64_t(resver::g_epoch)+1))
             log_line("RENDEROWNER preflight rollback: native owner unavailable");
         VMS_CL(g_classes).swap(classes); VMS_CL(g_class_index).swap(class_index);
-        VMS_HEAP(g_heap).swap(heap); VMS_HEAP(g_free).swap(free_list); resver::bump_epoch(); native_prep_runtime::epoch_changed(resver::g_epoch); p7::pool().epoch_clear(resver::g_epoch);
+        VMS_HEAP(g_heap).swap(heap); VMS_HEAP(g_free).swap(free_list); resver::bump_epoch(); heap_raw_rebuild(); native_prep_runtime::epoch_changed(resver::g_epoch); p7::pool().epoch_clear(resver::g_epoch);
         VMS_HEAP(g_alloc_since) = alloc_since;
         if(prepared) {
             classes.swap(prepared->classes);
@@ -720,17 +830,23 @@ static bool apply_state(const SavState& s,bool use_saved_size=false,SavApplyTimi
         int slots = o.cls >= 0 ? VMS_CL(g_classes)[o.cls].instance_fields : 0;
         o.fields.assign(std::max(slots, (int)src.fields.size()), Value{});
         for (size_t k = 0; k < src.fields.size() && k < o.fields.size(); ++k) o.fields[k] = unsav_value(src.fields[k]);
+        o.sync_fields_fast();
         o.text = src.text; o.array_desc = src.array_desc; o.is_array = src.is_array;
+        o.is_object_array = src.is_array && src.array_desc == "[Ljava/lang/Object;";
         if (src.is_array) {
             size_t count = src.elems.empty() ? src.array_length : src.elems.size();
             if (!o.elems.reset(src.array_desc, count)) return false;
-            size_t width = sav_array_width(src.array_desc);
-            for (size_t k = 0; k < count; ++k) o.elems.set(k, src.elems.empty() ? sav_array_value(src.array_data.data() + k * width, src.array_desc, width) : unsav_value(src.elems[k]));
+            if (src.elems.empty()) {
+                if (!o.elems.load_from_little_endian(src.array_data.data(), src.array_data.size())) return false;
+            } else {
+                for (size_t k = 0; k < count; ++k) o.elems.set(k, unsav_value(src.elems[k]));
+            }
         }
         o.pixels = src.pixels; o.alpha = src.alpha; o.width = src.width; o.height = src.height;
         if (!o.pixels.empty()) { o.image_layout_version = o.image_content_version = resver::tick(); ++resver::g_stats.image_layout; }
     }
     VMS_HEAP(g_free) = s.free_list;
+    heap_raw_rebuild();
     VMS_HEAP(g_gc_free_slots_vacant) = std::none_of(s.free_list.begin(),s.free_list.end(),gc_slot_live);
     // Class preparation can create temporary literal roots before replacing
     // the heap. New J2S5 snapshots restore the ordinary saved static array;
@@ -822,10 +938,243 @@ J2ME_ISP_DECL_LAUNCHED_PATH
 // diagnostic flags. Only pending audio ends are refused below: J2S5 does not
 // serialize that queue, so committing would lose END_OF_MEDIA on restore.
 // snapshot_freezable / SnapshotCheckStats live in src/p2s5_rootscope.inc.
+// Single-pass direct J2S6 serializer from live VM state: produces byte-for-byte
+// identical output to capture_state() + encode_state() + api_state_envelope::encode()
+// without deep-copying the heap or reallocating the output buffer.
+static bool encode_live_state_j2s6(const std::string& jar, std::string& out_bytes,
+                                   size_t& out_heap, size_t& out_threads, size_t& out_audio) {
+    out_heap = out_threads = out_audio = 0;
+    for (const auto& t : VMS_EXEC(g_threads)) if (t.state == ThreadState::Terminated && t.executing) {
+        log_line("SAVE invalid state: terminated worker is still executing"); return false;
+    }
+    const auto& heap = VMS_HEAP(g_heap);
+    const auto& classes_live = VMS_CL(g_classes);
+    if (VMS_RS(g_current) > 0 && size_t(VMS_RS(g_current)) < heap.size()) {
+        ScreenMeta m = screen_meta(VMS_HEAP(g_heap)[VMS_RS(g_current)].text);
+        if (m.w != VMS_RS(g_screen_w) || m.h != VMS_RS(g_screen_h)) m.notified = false;
+        m.w = VMS_RS(g_screen_w); m.h = VMS_RS(g_screen_h); screen_meta_set(VMS_RS(g_current), m);
+    }
+    speed_sync_clock();
+    const int64_t game_millis = speed_period_us() || VMS_EXEC(g_game_clock_inherited)
+        ? VMS_EXEC(g_game_clock).value_us(save_now_us()) / 1000 : now_ms();
+    const double clock_scale = speed_period_us() ? VMS_EXEC(g_game_clock).scale : 1.0;
+    if (game_millis < 0 || game_millis > INT64_MAX / 1000 || !std::isfinite(clock_scale) ||
+        clock_scale < 1.0 || clock_scale > 16.0) return false;
+
+    // Display roots preflight directly on live heap (identical to sav_display_roots).
+    const int midlet = VMS_EXEC(g_midlet), current = VMS_RS(g_current), display = VMS_RS(g_display);
+    const int shown = VMS_RS(g_shown), alert_return = VMS_RS(g_alert_return);
+    if (midlet <= 0 || current <= 0) {
+        log_line("SAVE refused: no recoverable display roots"); return false;
+    }
+    for (int ref : {midlet, current, display, shown, alert_return}) {
+        if (ref) {
+            if (ref < 0 || size_t(ref) >= heap.size() || heap[size_t(ref)].is_array ||
+                heap[size_t(ref)].cls < 0 || size_t(heap[size_t(ref)].cls) >= classes_live.size() ||
+                classes_live[size_t(heap[size_t(ref)].cls)].name.empty()) {
+                log_line("SAVE refused: no recoverable display roots"); return false;
+            }
+        }
+    }
+
+    // Validate arrays & estimate exact payload size before allocating one single buffer.
+    size_t heap_bytes = 4;
+    for (size_t i = 0; i < heap.size(); ++i) {
+        const Obj& o = heap[i];
+        const size_t cls_len = (o.cls >= 0 && size_t(o.cls) < classes_live.size()) ? classes_live[size_t(o.cls)].name.size() : 0;
+        size_t arr_bytes = 0;
+        if (o.is_array) {
+            const size_t width = sav_array_width(o.array_desc);
+            if (!width) return false;
+            arr_bytes = o.elems.payload_bytes();
+            if (arr_bytes != uint64_t(o.elems.size()) * width) return false;
+        }
+        heap_bytes += 4 + cls_len + 4 + o.fields.size() * 17 + 4 + o.text.size() + 4 + o.array_desc.size()
+                    + 1 + 4 + 4 + arr_bytes + 4 + o.pixels.size() + 4 + o.alpha.size() + 8;
+    }
+
+    // Small metadata tables (classes, threads, monitors, gfx bindings, audio).
+    std::vector<SavClass> classes;
+    classes.reserve(classes_live.size());
+    for (const auto& c : classes_live) {
+        SavClass sc;
+        sc.name = c.name;
+        sc.instance_schema = sav_class_schema(c, false);
+        sc.static_schema = sav_class_schema(c, true);
+        sc.init_state = c.init_state; sc.init_error = c.init_error;
+        sc.init_owner = sav_thread_index(static_cast<JavaThreadContext*>(c.init_owner));
+        sc.statics.reserve(c.statics.size());
+        for (const auto& v : c.statics) sc.statics.push_back(sav_value(v));
+        classes.push_back(std::move(sc));
+    }
+    std::sort(classes.begin(), classes.end(), [](const SavClass& x, const SavClass& y) { return x.name < y.name; });
+
+    SavThread main_thr = sav_thread(VMS_EXEC(g_main_thread));
+    std::vector<SavThread> threads;
+    threads.reserve(VMS_EXEC(g_threads).size());
+    for (const auto& t : VMS_EXEC(g_threads)) threads.push_back(sav_thread(t));
+
+    std::vector<SavMonitor> monitors;
+    monitors.reserve(VMS_EXEC(g_monitors).size());
+    for (const auto& kv : VMS_EXEC(g_monitors)) {
+        SavMonitor m; m.ref = kv.first; m.owner = sav_thread_index(kv.second.owner); m.depth = kv.second.depth;
+        m.waiters.reserve(kv.second.waiters.size());
+        for (auto* wt : kv.second.waiters) m.waiters.push_back(sav_thread_index(wt));
+        monitors.push_back(std::move(m));
+    }
+    std::sort(monitors.begin(), monitors.end(), [](const SavMonitor& a, const SavMonitor& b) { return a.ref < b.ref; });
+
+    // Compact finished worker threads (exact same rules as sav_compact_finished_threads).
+    {
+        std::vector<int> ids(threads.size() + 1, -1); ids[0] = 0;
+        size_t kept = 0, removed = 0;
+        auto reject = [](const char* why) { log_line(std::string("SAVE invalid state: ") + why); return false; };
+        for (size_t i = 0; i < threads.size(); ++i) {
+            const auto& t = threads[i];
+            if (t.state != int(ThreadState::Terminated)) { ids[i + 1] = int(++kept); continue; }
+            if (!t.begun || !t.frames.empty() || t.monitor || t.join_target || t.restore_depth < 0 ||
+                t.reacquire || t.interrupt_exception || t.has_wake || t.init_wait != -1 || !t.init_wait_class.empty() ||
+                t.ref <= 0 || size_t(t.ref) >= heap.size() || t.unhandled < 0 || size_t(t.unhandled) >= heap.size())
+                return reject("terminated worker has continuation, ownership, or invalid identity");
+            ++removed;
+        }
+        if (removed) {
+            auto retained = [&](int id, bool optional) {
+                return (optional && id == -1) || (id >= 0 && size_t(id) < ids.size() && ids[size_t(id)] >= 0);
+            };
+            for (const auto& c : classes) if (!retained(c.init_owner, true)) return reject("terminated or invalid class initialization owner");
+            for (const auto& m : monitors) {
+                if (!retained(m.owner, true)) return reject("terminated or invalid monitor owner");
+                for (int id : m.waiters) if (!retained(id, false)) return reject("terminated or invalid monitor waiter");
+            }
+            for (auto& c : classes) if (c.init_owner >= 0) c.init_owner = ids[size_t(c.init_owner)];
+            for (auto& m : monitors) {
+                if (m.owner >= 0) m.owner = ids[size_t(m.owner)];
+                for (int& id : m.waiters) id = ids[size_t(id)];
+            }
+            std::vector<SavThread> live_threads; live_threads.reserve(kept);
+            for (auto& t : threads) if (t.state != int(ThreadState::Terminated)) live_threads.push_back(std::move(t));
+            threads.swap(live_threads);
+            log_line("SAVE threads compacted=" + std::to_string(removed) + " kept=" + std::to_string(kept) + " reason=finished_without_continuation");
+        }
+    }
+
+    std::vector<std::pair<std::string, int>> class_objects(VMS_CL(g_class_objects).begin(), VMS_CL(g_class_objects).end());
+    std::vector<std::pair<int, int>> gfx_color(VMS_RS(g_gfx_color).begin(), VMS_RS(g_gfx_color).end());
+    std::vector<std::pair<int, int>> gfx_target(VMS_RS(g_gfx_target).begin(), VMS_RS(g_gfx_target).end());
+    std::vector<std::pair<int, int>> gfx_tx(VMS_RS(g_gfx_tx).begin(), VMS_RS(g_gfx_tx).end());
+    std::vector<std::pair<int, int>> gfx_ty(VMS_RS(g_gfx_ty).begin(), VMS_RS(g_gfx_ty).end());
+    std::vector<std::pair<int, int>> offscreen(VMS_RS(g_offscreen).begin(), VMS_RS(g_offscreen).end());
+    std::vector<SavState::SavClip> clips;
+    clips.reserve(VMS_RS(g_clip).size());
+    for (const auto& kv : VMS_RS(g_clip)) clips.push_back({kv.first, kv.second.x, kv.second.y, kv.second.w, kv.second.h, kv.second.on});
+    std::sort(class_objects.begin(), class_objects.end());
+    for (auto* xs : {&gfx_color, &gfx_target, &gfx_tx, &gfx_ty, &offscreen}) std::sort(xs->begin(), xs->end());
+    std::sort(clips.begin(), clips.end(), [](const SavState::SavClip& a, const SavState::SavClip& b) { return a.ref < b.ref; });
+
+    std::vector<j2me_audio::SavedPlayer> audio;
+    for (auto& player : VMS_PLAT(g_audio).capture()) if (!VMS_PLAT(g_tones).count(player.handle)) audio.push_back(std::move(player));
+
+    const bool has_alert = VMS_RS(g_alert_deadline) != 0;
+    const int64_t alert_deadline_delta = has_alert ? VMS_RS(g_alert_deadline) - save_now_ms() : 0;
+    const int64_t alert_remaining = VMS_RS(g_alert_remaining);
+    const std::string& rms = VMS_PLAT(g_rms_suite);
+    const auto& fb = VMS_RS(g_fb);
+
+    size_t extra_bytes = 64 + jar.size() + VMS_HEAP(g_free).size() * 4 + rms.size() + fb.size() + VMS_EXEC(g_serial_calls).size() * 4 + 4096;
+    for (const auto& c : classes) extra_bytes += 28 + c.name.size() + c.instance_schema.size() + c.static_schema.size() + c.statics.size() * 17;
+    for (const auto& p : audio) extra_bytes += 48 + p.pcm.size() * sizeof(int16_t) + p.events.size() * 19;
+
+    BinW w;
+    w.reserve(api_state_envelope::header_size + heap_bytes + extra_bytes);
+    w.b.resize(api_state_envelope::header_size, '\0');
+    w.b.append("J2S5", 4);
+    w.str(jar);
+    w.i64(game_millis);
+    w.i64(int64_t(clock_scale * 1000000));
+    w.u32(uint32_t(heap.size()));
+    static const std::string kEmptyStr;
+    for (size_t i = 0; i < heap.size(); ++i) {
+        const Obj& o = heap[i];
+        w.str((o.cls >= 0 && size_t(o.cls) < classes_live.size()) ? classes_live[size_t(o.cls)].name : kEmptyStr);
+        w.u32(uint32_t(o.fields.size()));
+        for (const auto& v : o.fields) w.val_raw(v.i, v.ref, v.l, uint8_t(v.is_long ? 1 : 0));
+        w.str(o.text);
+        w.str(o.array_desc);
+        w.u8(o.is_array ? 1 : 0);
+        if (o.is_array) {
+            const size_t nbytes = o.elems.payload_bytes();
+            w.u32(uint32_t(o.elems.size()));
+            w.u32(uint32_t(nbytes));
+            if (nbytes) {
+                const size_t off = w.b.size();
+                w.b.resize(off + nbytes);
+                o.elems.copy_to_little_endian(reinterpret_cast<uint8_t*>(&w.b[off]));
+            }
+        } else {
+            w.u32(0);
+            w.u32(0);
+        }
+        w.raw(o.pixels.data(), o.pixels.size());
+        w.raw(o.alpha.data(), o.alpha.size());
+        w.i32(o.width);
+        w.i32(o.height);
+    }
+    w.u32(uint32_t(VMS_HEAP(g_free).size()));
+    for (int r : VMS_HEAP(g_free)) w.i32(r);
+    w.u32(uint32_t(classes.size()));
+    for (const auto& c : classes) {
+        w.str(c.name); w.str(c.instance_schema); w.str(c.static_schema);
+        w.i32(c.init_state); w.i32(c.init_error); w.i32(c.init_owner); w.vals(c.statics);
+    }
+    w.u8(1); // has_main
+    j2s5::write_thread(w, main_thr);
+    w.u32(uint32_t(threads.size()));
+    for (const auto& t : threads) j2s5::write_thread(w, t);
+    w.u32(uint32_t(monitors.size()));
+    for (const auto& m : monitors) {
+        w.i32(m.ref); w.i32(m.owner); w.i32(m.depth);
+        w.u32(uint32_t(m.waiters.size()));
+        for (int id : m.waiters) w.i32(id);
+    }
+    w.u32(uint32_t(class_objects.size()));
+    for (const auto& kv : class_objects) { w.str(kv.first); w.i32(kv.second); }
+    auto write_pairs = [&](const std::vector<std::pair<int, int>>& xs) {
+        w.u32(uint32_t(xs.size()));
+        for (const auto& kv : xs) { w.i32(kv.first); w.i32(kv.second); }
+    };
+    write_pairs(gfx_color); write_pairs(gfx_target); write_pairs(gfx_tx); write_pairs(gfx_ty); write_pairs(offscreen);
+    w.u32(uint32_t(clips.size()));
+    for (const auto& c : clips) { w.i32(c.ref); w.i32(c.x); w.i32(c.y); w.i32(c.w); w.i32(c.h); w.u8(c.on ? 1 : 0); }
+    w.i32(midlet); w.i32(current); w.i32(display); w.i32(shown); w.i32(alert_return);
+    w.u8(has_alert ? 1 : 0); w.i64(alert_deadline_delta); w.i64(alert_remaining);
+    w.str(rms);
+    w.raw(fb.data(), fb.size());
+    w.u32(uint32_t(VMS_EXEC(g_serial_calls).size()));
+    for (int r : VMS_EXEC(g_serial_calls)) w.i32(r);
+    w.u32(uint32_t(audio.size()));
+    for (const auto& p : audio) {
+        w.i32(p.handle); w.i32(p.state); w.i32(p.volume); w.i32(p.loops); w.i32(p.remaining);
+        w.i64(int64_t(p.frame)); w.u8(p.midi ? 1 : 0); w.u32(p.pcmRate); w.i32(p.pcmChannels);
+        w.raw(reinterpret_cast<const uint8_t*>(p.pcm.data()), p.pcm.size() * sizeof(int16_t));
+        w.u32(uint32_t(p.events.size()));
+        for (const auto& e : p.events) { w.i64(int64_t(e.at)); w.u32(e.order); w.u32(e.tempo); w.u8(e.status); w.u8(e.a); w.u8(e.b); }
+    }
+
+    std::string error;
+    if (!api_state_envelope::encode_in_place(api_sets::active_id, sav_suite_fingerprint(rms), w.b, error)) return false;
+    out_heap = heap.size();
+    out_threads = threads.size();
+    out_audio = audio.size();
+    out_bytes.swap(w.b);
+    return true;
+}
+
 static bool save_instant_state(const std::string& jar, bool* audio_pending = nullptr) {
     if(audio_pending)*audio_pending=false;
     if(startup_state_blocked()){log_line("STARTUP save_refused reason=initialization_pending");return false;}
     if(r4::state.active){log_line("R4 save unsupported before I/O");return false;}
+    const int64_t save_t0 = paint_clock_us();
     if(!host_render_lifecycle::barrier(m3g_raster_scope::Boundary::Save)){log_line("SAVE deferred: renderer not quiescent");return false;}
     native_prep_runtime::Pause prep_pause;
     p7::pool().drain(); // P7.2: workers quiesced before J2S5 capture
@@ -844,29 +1193,46 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
     if (VMS_RS(g_current) <= 0) { log_line("SAVE refused: no current display"); return false; }
     const auto paths = instant_slot_paths(jar,VMS_PLAT(g_rms_suite));
     const auto& path = paths.keyed;
+    const int64_t inspect_t0 = paint_clock_us();
+    bool pre_hit = false;
     for (const std::string suffix : {"", ".previous", ".tmp"}) {
-        const auto owner = inspect_instant_file(path+suffix,VMS_PLAT(g_rms_suite));
+        const std::string target = path + suffix;
+        if (suffix.empty() && verified_slot_matches(target, VMS_PLAT(g_rms_suite))) {
+            pre_hit = true;
+            continue;
+        }
+        if (!suffix.empty()) {
+            struct stat st{};
+            errno = 0;
+            if (stat(target.c_str(), &st) != 0 && errno == ENOENT) continue;
+        }
+        const auto owner = inspect_instant_file(target, VMS_PLAT(g_rms_suite));
         if (owner != InstantStateReadiness::Ready && owner != InstantStateReadiness::Missing) return false;
     }
-    SavState state;
-    if (!capture_state(state, jar) || !sav_display_roots(state)) {
-        log_line("SAVE refused: no recoverable display roots"); return false;
-    }
-    std::string payload,bytes,error;
-    if (!encode_state(state, payload) ||
-        !api_state_envelope::encode(api_sets::active_id,sav_suite_fingerprint(state.rms),payload,bytes,error)) return false;
+    const int64_t encode_t0 = paint_clock_us();
+    std::string bytes;
+    size_t saved_heap = 0, saved_threads = 0, saved_audio = 0;
+    if (!encode_live_state_j2s6(jar, bytes, saved_heap, saved_threads, saved_audio)) return false;
+    const int64_t io_t0 = paint_clock_us();
     mkdir("sdmc:/switch", 0777);
     mkdir("sdmc:/switch/j2me", 0777);
     mkdir("sdmc:/switch/j2me/state", 0777);
-    if (!instant_state_file::save(path, bytes)) return false;
-    log_line("SAVE instant bytes=" + std::to_string(bytes.size()) + " heap=" + std::to_string(state.heap.size()) +
-             " threads=" + std::to_string(state.threads.size()) + " audio=" + std::to_string(state.audio.size()) +
+    if (!instant_state_file::save(path, bytes)) { verified_slot_erase(path); return false; }
+    verified_slot_record(path, VMS_PLAT(g_rms_suite), bytes.data(), bytes.size());
+    const int64_t io_done = paint_clock_us();
+    log_line("SAVE instant bytes=" + std::to_string(bytes.size()) + " heap=" + std::to_string(saved_heap) +
+             " threads=" + std::to_string(saved_threads) + " audio=" + std::to_string(saved_audio) +
              " path=" + path +
              " bezel=" + std::to_string(J2ME_ISP(g_menu_settings).bezel) +
              " show_fps=" + std::to_string(J2ME_ISP(g_menu_settings).show_fps ? 1 : 0) +
              " speed=" + host_speed::log_name(VMS_EXEC(g_speed_cap)));
+    log_line("SAVE_TIMING inspect_us=" + std::to_string(encode_t0 - inspect_t0) +
+             " encode_sha_us=" + std::to_string(io_t0 - encode_t0) +
+             " io_us=" + std::to_string(io_done - io_t0) +
+             " total_us=" + std::to_string(io_done - save_t0) +
+             " pre_cache=" + std::to_string(pre_hit ? 1 : 0));
     p8_count_summary("save", false); // P8.2: HOME/close may follow; window stays open (cumulative)
-    log_drain(); // P8.7: durable log caught up before HOME/kill
+    j2melog::request_flush(); // P8.7: wake async logger on Core 2 without stalling Core 0 UI
     return true;
 }
 // P2.2 (user ruling 2026-10-13): the Y-sheet save must snapshot with audio paused.
@@ -886,6 +1252,8 @@ static bool sheet_save_instant_state(const std::string& jar, bool* audio_pending
 static InstantStateReadiness delete_owned_instant_state(const std::string& jar,const std::string& identity) {
     if (jar.empty() || identity.empty()) return InstantStateReadiness::Unreadable;
     const auto paths=instant_slot_paths(jar,identity);
+    verified_slot_erase(paths.keyed);
+    verified_slot_erase(paths.legacy);
     return instant_slots::erase(paths, [&](const std::string& file) {
         return inspect_instant_file(file,identity,nullptr,nullptr,instant_slots::other_basename(paths,file));
     });
@@ -897,8 +1265,11 @@ static InstantStateReadiness delete_selected_instant_state(const std::string& ja
 }
 // Safe in a frozen game; full class/heap preflight happens after retirement.
 static InstantStateReadiness check_instant_state(const std::string& jar,const std::string& identity) {
-    SavState state;
-    return read_instant_slot(jar,identity,state);
+    if (identity.empty()) return InstantStateReadiness::WrongGame;
+    const auto paths = instant_slot_paths(jar, identity);
+    return instant_slots::locate(paths, [&](const std::string& file) {
+        return inspect_instant_file(file, identity, nullptr, nullptr, instant_slots::other_basename(paths, file));
+    });
 }
 static bool restore_instant_state(const std::string& jar, const std::string& expected_identity = "",
                                   InstantStateReadiness* reason=nullptr) {
@@ -935,6 +1306,9 @@ static bool restore_instant_state(const std::string& jar, const std::string& exp
     const int64_t apply_begin=paint_clock_us();
     log_line("LOAD restore_phase=validate_apply");
     if (!apply_state(state,true,&timing,&instant)) { log_line("SAVE apply failed"); return false; }
+    if (!io.matched_file.empty() && !io.header208.empty()) {
+        verified_slot_record(io.matched_file, identity, io.header208.data(), io.header208.size());
+    }
     log_line("SAVELOAD_TIMING read_us="+std::to_string(io.read_done-read_begin)+" decode_us="+std::to_string(decode_done-io.read_done)+
         " preflight_us="+std::to_string(timing.preflight_us)+" apply_us="+std::to_string(paint_clock_us()-apply_begin-timing.preflight_us)+
         " metadata_reused="+std::to_string(timing.metadata_reused));

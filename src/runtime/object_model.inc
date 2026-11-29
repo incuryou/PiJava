@@ -1,24 +1,91 @@
 // Java handles, packed values, class/method layout and cooperative call frames.
 // Included once by the runtime composition unit; not a standalone TU.
+struct Monitor;
+struct Clip;
+struct GfxFastCache {
+    int target = 0, color = 0, tx = 0, ty = 0;
+    int clip_x = 0, clip_y = 0, clip_w = 10000, clip_h = 10000;
+    int* color_slot = nullptr;
+    int* tx_slot = nullptr;
+    int* ty_slot = nullptr;
+    Clip* clip_slot = nullptr;
+    bool clip_on = false, valid = false;
+};
 struct Obj {
     bool indexed_key = false; // Native derived indexes never become Java roots.
+    bool is_array = false;
+    bool is_object_array = false; // Derived fast flag for "[Ljava/lang/Object;"
     int cls = -1;
     std::vector<Value> fields;
+    Value* fast_fields = nullptr;
+    uint32_t fast_fields_len = 0;
     ArrayStorage elems;
     std::string text, array_desc;
-    bool is_array = false;
     std::vector<uint8_t> pixels, alpha;
     int width = 0, height = 0;
     // P2.5 (never serialized): slot generation survives Obj{} resets; image versions are clock stamps.
     uint32_t generation = 0;
     uint64_t image_layout_version = 0, image_content_version = 0;
+    // Derived runtime caches (never serialized; reset on Obj{} / GC / restore / copy).
+    Monitor* fast_monitor = nullptr;
+    GfxFastCache gfx_fast;
+    inline void sync_fields_fast() {
+        fast_fields = fields.data();
+        fast_fields_len = uint32_t(fields.size());
+    }
+    Obj() = default;
+    Obj(const Obj& o)
+        : indexed_key(o.indexed_key), is_array(o.is_array), is_object_array(o.is_object_array),
+          cls(o.cls), fields(o.fields), fast_fields(fields.data()), fast_fields_len(uint32_t(fields.size())),
+          elems(o.elems), text(o.text), array_desc(o.array_desc), pixels(o.pixels), alpha(o.alpha),
+          width(o.width), height(o.height), generation(o.generation),
+          image_layout_version(o.image_layout_version), image_content_version(o.image_content_version),
+          fast_monitor(nullptr), gfx_fast{} {}
+    Obj& operator=(const Obj& o) {
+        if (this != &o) {
+            indexed_key = o.indexed_key; is_array = o.is_array; is_object_array = o.is_object_array;
+            cls = o.cls; fields = o.fields; sync_fields_fast();
+            elems = o.elems; text = o.text; array_desc = o.array_desc; pixels = o.pixels; alpha = o.alpha;
+            width = o.width; height = o.height; generation = o.generation;
+            image_layout_version = o.image_layout_version; image_content_version = o.image_content_version;
+            fast_monitor = nullptr; gfx_fast = GfxFastCache{};
+        }
+        return *this;
+    }
+    Obj(Obj&& o) noexcept
+        : indexed_key(o.indexed_key), is_array(o.is_array), is_object_array(o.is_object_array),
+          cls(o.cls), fields(std::move(o.fields)), fast_fields(fields.data()), fast_fields_len(uint32_t(fields.size())),
+          elems(std::move(o.elems)), text(std::move(o.text)), array_desc(std::move(o.array_desc)),
+          pixels(std::move(o.pixels)), alpha(std::move(o.alpha)),
+          width(o.width), height(o.height), generation(o.generation),
+          image_layout_version(o.image_layout_version), image_content_version(o.image_content_version),
+          fast_monitor(o.fast_monitor), gfx_fast(o.gfx_fast) {
+        o.fast_fields = nullptr; o.fast_fields_len = 0; o.fast_monitor = nullptr; o.gfx_fast = GfxFastCache{};
+    }
+    Obj& operator=(Obj&& o) noexcept {
+        if (this != &o) {
+            indexed_key = o.indexed_key; is_array = o.is_array; is_object_array = o.is_object_array;
+            cls = o.cls; fields = std::move(o.fields); sync_fields_fast();
+            elems = std::move(o.elems); text = std::move(o.text); array_desc = std::move(o.array_desc);
+            pixels = std::move(o.pixels); alpha = std::move(o.alpha);
+            width = o.width; height = o.height; generation = o.generation;
+            image_layout_version = o.image_layout_version; image_content_version = o.image_content_version;
+            fast_monitor = o.fast_monitor; gfx_fast = o.gfx_fast;
+            o.fast_fields = nullptr; o.fast_fields_len = 0; o.fast_monitor = nullptr; o.gfx_fast = GfxFastCache{};
+        }
+        return *this;
+    }
 };
 // All interpreter and Region JIT array stores arrive here after their own checks.
 static inline void store_array_element(Obj& array, size_t index, int opcode, Value value) {
+    if (opcode == 79 && array.elems.kind() == 'I') {
+        array.elems.set_int_fast(index, value.i);
+        return;
+    }
     const uint32_t bits = uint32_t(value.i);
     switch (opcode) {
     case 84: // bastore takes an int for both byte[] and boolean[].
-        value.i = array.array_desc == "[Z" ? int32_t(bits & 1u)
+        value.i = array.elems.kind() == 'Z' ? int32_t(bits & 1u)
                   : int32_t(bits & 0x7fu) - int32_t(bits & 0x80u);
         break;
     case 85: value.i = int32_t(bits & 0xffffu); break;
@@ -125,10 +192,33 @@ struct Method {
     int class_id = -1;
     MethodCpuCounters cpu_profile;
     uint8_t read_leaf_kind=0; // derived eligibility; never serialized
-#if defined(__aarch64__)
     // 4 | result_for_null | (result_for_nonnull << 1) for a verified ()Z body.
     uint8_t read_leaf_ref_results=0;
-#endif
+    // Derived caches for read-leaf fast paths; rebuilt on class reload, never serialized.
+    struct SwitchFieldCache {
+        int32_t low = 0, high = -1;
+        std::vector<int16_t> slots; // -1 = default/unrecognized/unresolved arm
+    } switch_field_cache;
+    struct FusedLeafCache {
+        uint8_t kind = 0; // 0=unchecked, 1=field_int, 2=field_ref, 3=short_mask, 4=none
+        int16_t slot = -1;
+    } fused_leaf_cache;
+    struct StaticGfxPlan {
+        uint8_t state = 0; // 0=unchecked, 1=rejected, 2=valid
+        uint8_t intrinsic = 0, gfx_argc = 0, callee_ops = 0;
+        uint8_t second_intrinsic = 0;
+        bool returns_int = false;
+        bool cond_invert = false;
+        int32_t gfx_vclass = -1;
+        int32_t cond_cls = -1, cond_slot = -1;
+        uint32_t query_loc = 0;
+        int8_t src_param[10] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+        int32_t src_const[10] = {};
+    } static_gfx_plan;
+    uint8_t early_void_kind = 0; // 0=unchecked, 1=eligible, 2=rejected
+    uint8_t m3g_batch_hook = 0; // 0=unchecked, 1=none, 2..=trusted M3G batch hook
+    uint16_t early_void_ok = 0, early_void_fail = 0;
+    uint8_t cached_argc = 255;
     uint64_t read_leaf_calls=0,read_leaf_fallbacks=0;
     jit236::Site jit_site; // nonserialized, epoch-checked native code cache ticket
     std::vector<uint8_t> jitr_skip; uint64_t jitr_skip_epoch = 0; // 1 permanent, 2 waiting for resource progress; never serialized
@@ -153,12 +243,44 @@ struct Class {
     // Bounded field lookup cache: declaring class and field index only.
     // Class reconstruction on launch/restore discards this derived metadata.
     std::vector<std::pair<int,int>> m3g_field_slots31;
-    // Derived from the exact Image2D class on first material preparation.
-    // Only field offsets survive a row. Class reconstruction discards them.
+    // Derived from exact M3G classes on first preparation.
+    // Only field offsets / class IDs survive a call. Class reconstruction discards them.
     struct {
         int width, height, shift, pot, pixels;
         int last = -2; // -2 unresolved, -1 unsupported layout
     } m3g_image_slots{};
+    struct {
+        int rasterData, depthBuffer, rowFog240, rowFogStep240;
+        int spanZ239, spanPw239, spanInvPw239, spanFog239;
+        int currAlphaFactor, compBlender, texMode;
+        int delta[4], step[4];
+        int last = -2;
+    } m3g_g3d_slots{};
+    struct {
+        int texImage, mipmaps, blendColor;
+        int last = -2;
+    } m3g_tex_slots{};
+    struct {
+        int v, invW, t, colors, sortZ, hasVertexColors;
+        int last = -2;
+    } m3g_tri_slots{};
+    struct {
+        int numVertices, numComponents, componentType, byteData, shortData;
+        int last = -2;
+    } m3g_va_slots{};
+    struct {
+        int rendering, scope, mode, color, intensity;
+        int constant, linear, quadratic, cutoffCos, exponent;
+        int last = -2;
+    } m3g_light_slots{};
+    struct {
+        int translate, rotate, scale, matrix;
+        int last = -2;
+    } m3g_xformable_slots{};
+    int m3g_matrix_slot = -2; // Transform.matrix "[F"
+    int m3g_enum_cids[6] = {-2,-2,-2,-2,-2,-2}; // cached enum class IDs for kind()
+    uint8_t m3g_exact_tag = 0; // 0=unresolved, 1..11=specific M3G/Vector classes, 255=other
+    uint8_t m3g_std_xformable = 0; // 0=unresolved, 1=no, 2=yes
     bool trusted_startup_api = false; // exact unchanged MIDlet/StartTask/Thread API bytes
     bool trusted_m3g_gpu = false; // Exact frozen API SHA; derived, never serialized.
     uint8_t trusted_library = 0;

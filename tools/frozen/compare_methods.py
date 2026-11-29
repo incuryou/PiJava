@@ -46,7 +46,9 @@ def code_shape(data,resolve):
 
 
 def describe(path):
-    r=Reader(path.read_bytes());assert r.u4()==0xcafebabe;r.take(4);n=r.u2();pool=[None]*n;i=1
+    r=Reader(path.read_bytes())
+    if r.u4()!=0xcafebabe:raise ValueError('invalid class header: '+str(path))
+    r.take(4);n=r.u2();pool=[None]*n;i=1
     while i<n:
         t=r.u1()
         if t==1:v=r.take(r.u2())

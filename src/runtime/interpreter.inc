@@ -284,7 +284,8 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             (use_thread && fr.pc==11 && owned_static_deadline_edge(fr));
         bool overlap_deferred=false;
         if (region_dispatch && !original_dispatch && !jitr_skipped(fr)) {   // P6.8: retired pcs skip the table lookup
-            const int compiled=jit_region_try(fr,remaining,&overlap_deferred);
+            const int region_remaining = r4::state.active ? remaining : std::min(8192-(guard&8191),(VMS_EXEC(g_slice_ms)<=4?250000:1000000)-guard+1);
+            const int compiled=jit_region_try(fr,region_remaining,&overlap_deferred);
             if(compiled){guard+=compiled-1;if(r4::state.active){r4::state.charge(compiled,use_thread);r4_quantum-=compiled;r4::state.jit_ops+=compiled;}continue;}
         }
         // Only a deferred, covered interior needs a handoff to its loop header.
@@ -925,7 +926,8 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             // their original bytecode PC; an unsupported probe has no Java writes.
             if (!r4::state.active) {
                 Value gpu_result;
-                if (m3g_gpu_bridge::try_invoke(mm,a,n,gpu_result)) {
+                if (m3g_gpu_bridge::try_invoke(mm,a,n,gpu_result) ||
+                    m3g_native_batch::try_invoke(mm,a,n,gpu_result)) {
                     if constexpr(ProfileMethods)if(!mm->native)VMS_EXEC(g_execution_profile).called(mm->cpu_profile);
                     if (!VMS_EXEC(g_thrown) && !is_void) push(gpu_result);
                     return;

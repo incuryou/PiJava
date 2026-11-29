@@ -1,9 +1,17 @@
 # Public source provenance
 
-The **0.2.130 R51** update uses the maintainer-supplied `PiJava-第51轮-完整源码.tar.gz`. Its SHA-256 is `3db446960d372a8418596b5256aae55bc53e56172ac57d629b90ea4c42b48d15`, and the handoff identifies local source commit `f0146795d01692f5c916c68ebdf93c58c008cf67`.
+## 0.2.130-R53-fix
 
-The public update preserves the archive bytes for production C++ and Java source, shaders, RomFS, assets, third-party sources, and imported build tools. The public commit extends the existing GitHub history and carries forward its GPL license, notices, and public documentation.
+The public checkout and source download use the production C++ and Java files, included API bytecode, shaders, ROMFS inputs, and published assets from the verified R53-fix package. This follows the repository's public-source layout and adds the current bilingual introductions. The engineering handoff archive had SHA-256 `89f4981080dc13383c1e1b3e6632fde0433e06a6866b730b67bad641d717a126`.
 
-The production tree includes the 337 current Java API classes and the 332 classes used to recognize compatible older snapshots. Test fixtures and historical engineering records are part of the handoff archive. [R51 notes](R51.md)
+The Switch GPU NRO and standalone NSP are the verified release binaries. Both use the same ELF and the same 353 production ROMFS files, including the 337 current Java API classes. The embedded NRO SHA-256 in the public manifest is `9a21349d266ef76288765f9e291c2d88378f3564eed67fa805db5deffef9f5c3`. [Release and validation notes](R53-fix.md)
 
-`SOURCE-MANIFEST.json` and `SHA256SUMS` describe the public tree. Run `python3 -B tools/verify_source_manifest.py` in a clean checkout to verify its files.
+`SOURCE-MANIFEST.json` and `SHA256SUMS` describe the public source tree. Verify the extracted release ZIP or a clean Git checkout with automatic line-ending conversion disabled.
+
+```sh
+python3 -B tools/verify_source_manifest.py
+```
+
+## Earlier R51 import
+
+The R51 update used the maintainer-supplied `PiJava-第51轮-完整源码.tar.gz`, SHA-256 `3db446960d372a8418596b5256aae55bc53e56172ac57d629b90ea4c42b48d15`. The handoff identified local commit `f0146795d01692f5c916c68ebdf93c58c008cf67`. The original public history retains its source, assets, licenses, and accompanying documentation. [R51 notes](R51.md)

@@ -127,8 +127,11 @@ template<class IO> inline Counts draw(const Command& q,IO& io){
             double zz=constantDepth?z[0]:weight[0]*z[0]+weight[1]*z[1]+weight[2]*z[2]+offset;
             int depth=int(std::max(-32768.0,std::min(32767.0,zz)));
             if(depthEnabled&&test&&io.depth(index)<depth)continue;
-            int c[4];for(int k=0;k<4;++k)c[k]=int(weight[0]*vc[0][k]+weight[1]*vc[1][k]+weight[2]*vc[2][k]);
-            uint32_t fg=hasColors?m3g_pack(c):uint32_t(defColor);
+            uint32_t fg=uint32_t(defColor);
+            if(hasColors){
+                int c[4];for(int k=0;k<4;++k)c[k]=int(weight[0]*vc[0][k]+weight[1]*vc[1][k]+weight[2]*vc[2][k]);
+                fg=m3g_pack(c);
+            }
             double recip=1;if(perspective){double q=weight[0]*iw[0]+weight[1]*iw[1]+weight[2]*iw[2];if(q==0||!std::isfinite(q))continue;recip=1/q;}
             for(int k=0;k<count;++k) {
                 double s=(weight[0]*tex[k].uv[0]+weight[1]*tex[k].uv[2]+weight[2]*tex[k].uv[4])*recip;
@@ -138,9 +141,13 @@ template<class IO> inline Counts draw(const Command& q,IO& io){
             int alpha=((fg>>24)*alphaFactor)>>8;if(alpha<int(threshold*255))continue;
             if(depthEnabled&&write)io.depth(index,depth);
             if(colorWrite||alphaWrite) {
-                uint32_t bg=io.color(index),out=m3g_composite(bg,fg,alpha,mode);
-                if(!colorWrite)out=(out&0xff000000u)|(bg&0x00ffffffu);
-                if(!alphaWrite)out=(out&0x00ffffffu)|(bg&0xff000000u);
+                uint32_t out;
+                if(mode==68&&colorWrite&&alphaWrite)out=fg;
+                else {
+                    uint32_t bg=io.color(index);out=m3g_composite(bg,fg,alpha,mode);
+                    if(!colorWrite)out=(out&0xff000000u)|(bg&0x00ffffffu);
+                    if(!alphaWrite)out=(out&0x00ffffffu)|(bg&0xff000000u);
+                }
                 io.color(index,out);++result.pixels;
             }
         }

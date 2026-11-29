@@ -9,6 +9,7 @@ retained unchanged; all other classes in matching examples are replaced.
 """
 import json
 import argparse
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -21,9 +22,9 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-VERSION = "0.2.130-R51-Fixes"
+VERSION = "0.2.130-R53-fix"
 # NACP has only 15 usable UTF-8 bytes.
-NACP_VERSION = "130-R51-Fix"
+NACP_VERSION = "0.2.130-R53-fix"
 # These legacy raw-opcode regression fixtures deliberately have no Java source.
 EXAMPLE_BYTECODE_FIXTURES = {"Mix.jar": ("Wide.class",), "Old.jar": ("Jsr.class",)}
 
@@ -59,14 +60,40 @@ def java_compiler(override):
     return [java, "-m", "jdk.compiler/com.sun.tools.javac.Main"]
 
 
+@contextmanager
+def build_lock():
+    BUILD.mkdir(parents=True, exist_ok=True)
+    # Native compilation and ROMFS staging must see the same Java generation.
+    with (BUILD / ".build.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise BuildError("Another build is using this source tree") from error
+        yield
+
+
 def rebuild_java(compiler):
+    with build_lock():
+        _rebuild_java(compiler)
+
+
+def _rebuild_java(compiler):
+    from java_api_metadata import outputs
+
     sources = sorted((ROOT / "java").rglob("*.java"))
     if not sources:
         raise BuildError("no bundled Java sources found")
     # An empty bootclasspath prevents accidental linkage against the host JDK.
     # Compile everything at once so java.lang and the rest come from this tree.
-    with tempfile.TemporaryDirectory(prefix="java-", dir=BUILD) as temporary:
-        temporary = Path(temporary)
+    temporary = Path(tempfile.mkdtemp(prefix="java-", dir=BUILD))
+    remove_work = True
+    try:
         boot = temporary / "empty-bootclasspath"
         classes = temporary / "classes"
         boot.mkdir()
@@ -76,18 +103,74 @@ def rebuild_java(compiler):
             "-bootclasspath", boot, "-classpath", boot,
             "-sourcepath", ROOT / "java", "-d", classes,
         ] + sources)
-        destination = ROOT / "romfs" / "classes"
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        previous = temporary / "previous-classes"
-        if destination.exists():
-            destination.rename(previous)
         try:
-            classes.rename(destination)
+            metadata, reviewed = outputs(ROOT, classes, temporary / "reference")
+        except (ValueError, RuntimeError, zipfile.BadZipFile) as error:
+            raise BuildError(str(error)) from error
+
+        changes = [(ROOT / "romfs" / "classes", classes)]
+        for index, (path, content) in enumerate(metadata.items()):
+            data = content.encode("utf-8")
+            if not path.is_file() or path.read_bytes() != data:
+                staged = temporary / f"metadata-{index}"
+                staged.write_bytes(data)
+                changes.append((path, staged))
+        applied = []
+        retired = []
+        archive = None
+        try:
+            # The desktop VM loads external romfs/classes at run time. Preserve an older
+            # executable away from its launch path if its Java bindings are superseded.
+            if len(changes) > 1:
+                for executable in (BUILD / "j2mevm", BUILD / "j2mevm.exe"):
+                    if not executable.is_file():
+                        continue
+                    if archive is None:
+                        archive = Path(tempfile.mkdtemp(prefix="superseded-java-", dir=BUILD))
+                    backup = archive / executable.name
+                    executable.rename(backup)
+                    retired.append((executable, backup))
+            for index, (path, staged) in enumerate(changes):
+                previous = temporary / f"previous-{index}"
+                if path.exists():
+                    path.rename(previous)
+                applied.append((path, staged, previous))
+                staged.rename(path)
         except OSError:
-            if previous.exists():
-                previous.rename(destination)
+            try:
+                for path, staged, previous in reversed(applied):
+                    if path.exists():
+                        path.rename(staged)
+                    if previous.exists():
+                        previous.rename(path)
+                for path, backup in reversed(retired):
+                    backup.rename(path)
+            except OSError as error:
+                remove_work = False
+                raise BuildError(f"Java output rollback failed; recovery files are in {temporary}: {error}") from error
             raise
-    print("Rebuilt romfs/classes from all bundled Java sources", flush=True)
+    finally:
+        if remove_work:
+            shutil.rmtree(temporary)
+    print("Rebuilt romfs/classes and API metadata from all bundled Java sources", flush=True)
+    if archive is not None:
+        print(f"Superseded desktop binaries are in {archive}", flush=True)
+    if not reviewed:
+        print("M3G native API trust disabled because the Java sources differ from the reviewed set", flush=True)
+
+
+def verify_frozen_java():
+    from java_api_metadata import outputs
+
+    with tempfile.TemporaryDirectory(prefix="java-verify-", dir=BUILD) as directory:
+        try:
+            metadata, _ = outputs(ROOT, ROOT / "romfs/classes", Path(directory), frozen=True)
+        except (ValueError, RuntimeError, zipfile.BadZipFile) as error:
+            raise BuildError(str(error)) from error
+        for path, expected in metadata.items():
+            if not path.is_file() or path.read_text(encoding="utf-8") != expected:
+                raise BuildError(f"Frozen Java API metadata differs: {path.relative_to(ROOT)}. Rebuild the Java API.")
+    print("Verified frozen Java API classes and metadata", flush=True)
 
 
 def rebuild_examples(compiler):
@@ -322,7 +405,7 @@ def switch(dkp, tools, args):
     objects = BUILD / "switch"
     objects.mkdir(parents=True, exist_ok=True)
     arch = ["-march=armv8-a+crc+crypto", "-mtune=cortex-a57", "-mtp=soft", "-fPIE"]
-    common = ["-O1", "-g1", "-DJ2ME_VERSION=\"" + VERSION + "\"", "-ffile-prefix-map=" + str(ROOT) + "=.", "-fstack-usage", "-ffunction-sections", "-fdata-sections", "-D__SWITCH__"] + arch
+    common = ["-O2", "-ffp-contract=off", "-g1", "-DJ2ME_VERSION=\"" + VERSION + "\"", "-ffile-prefix-map=" + str(ROOT) + "=.", "-fstack-usage", "-ffunction-sections", "-fdata-sections", "-D__SWITCH__"] + arch
     if args.guarded_clock_yield:
         common.append("-DJ2ME_OPT_GUARDED_CLOCK_YIELD=1")
     if args.canvas_deadline_wait60:
@@ -431,7 +514,7 @@ def main():
     parser.add_argument("--published-clock60", action="store_true", help="enable bounded waits before verified tight clock loops that publish the sampled time at 60 fps")
     parser.add_argument("--palette-lookup60", action="store_true", help="batch verified byte-to-palette loops in 60 fps paint callbacks")
     parser.add_argument("--experimental-indexed-array-read", action="store_true", help="experiment with interpreter index/array-load fusion; lookahead can slow arithmetic-heavy methods")
-    parser.add_argument("--frozen-java", action="store_true", help="preserve supplied romfs/classes and bundled JAR bytes; skip Java and example rebuilds")
+    parser.add_argument("--frozen-java", action="store_true", help="validate and reuse supplied romfs/classes and API metadata; skip Java and example rebuilds")
     parser.add_argument("--javac", metavar="EXECUTABLE", help="Java compiler executable (default: javac, then java jdk.compiler)")
     parser.add_argument("--cc", default=os.environ.get("CC", "gcc"), metavar="EXECUTABLE", help="desktop C compiler")
     parser.add_argument("--cxx", default=os.environ.get("CXX", "g++"), metavar="EXECUTABLE", help="desktop C++ compiler")
@@ -450,30 +533,30 @@ def main():
                 environment = inspect_toolchain(dkp, not args.switch_cpu_only, not args.no_nacp)
             except (ValueError, subprocess.SubprocessError) as error:
                 raise BuildError(str(error)) from error
-            BUILD.mkdir(parents=True, exist_ok=True)
-            (BUILD / "switch-toolchain.json").write_text(json.dumps(environment, indent=2) + "\n")
         else:
             cc, cxx = executable(args.cc), executable(args.cxx)
         if any(not (ROOT / item['path']).is_file() for item in json.loads((ROOT/'assets-reuse.json').read_text())['files']):
             raise BuildError("Original font dependencies missing. Run: python3 tools/restore_assets.py /path/to/your-original-0.2.31-source.zip")
-        BUILD.mkdir(parents=True, exist_ok=True)
-        if not args.frozen_java:
-            compiler = java_compiler(args.javac)
-            rebuild_java(compiler)
-            from generate_library_manifest import generate
-            generate()
-            if not args.switch:
-                rebuild_examples(compiler)
-        if args.switch:
-            switch(dkp, tools, args)
-        else:
-            desktop(cc, cxx, args.guarded_clock_yield, args.resource_worker_idle,
-                    args.canvas_deadline_wait60, args.guarded_clock_yield60, args.elapsed_yield60,
-                    args.array_period_poll60, args.tight_field_clock60, args.deadline_yield60, args.published_clock60,
-                    args.palette_lookup60, args.resource_worker_idle60, args.audio_worker_idle60,
-                    args.compact_small_monospace, args.hidden_canvas_idle60, args.canvas_yield_deadline60,
-                    args.offline_connect_retry60, args.zero_sleep_deadline60, args.loader_retry60,
-                    experimental_indexed_array_read=args.experimental_indexed_array_read, input_edge_idle60=args.input_edge_idle60)
+        with build_lock():
+            if args.switch:
+                (BUILD / "switch-toolchain.json").write_text(json.dumps(environment, indent=2) + "\n")
+            if args.frozen_java:
+                verify_frozen_java()
+            else:
+                compiler = java_compiler(args.javac)
+                _rebuild_java(compiler)
+                if not args.switch:
+                    rebuild_examples(compiler)
+            if args.switch:
+                switch(dkp, tools, args)
+            else:
+                desktop(cc, cxx, args.guarded_clock_yield, args.resource_worker_idle,
+                        args.canvas_deadline_wait60, args.guarded_clock_yield60, args.elapsed_yield60,
+                        args.array_period_poll60, args.tight_field_clock60, args.deadline_yield60, args.published_clock60,
+                        args.palette_lookup60, args.resource_worker_idle60, args.audio_worker_idle60,
+                        args.compact_small_monospace, args.hidden_canvas_idle60, args.canvas_yield_deadline60,
+                        args.offline_connect_retry60, args.zero_sleep_deadline60, args.loader_retry60,
+                        experimental_indexed_array_read=args.experimental_indexed_array_read, input_edge_idle60=args.input_edge_idle60)
     except subprocess.CalledProcessError as error:
         print("Build failed: " + Path(error.cmd[0]).name + " exited with status " + str(error.returncode), file=sys.stderr)
         return 1

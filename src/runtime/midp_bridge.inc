@@ -193,19 +193,16 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         return;
     }
     if (native_match(NativeClassId::C9,"javax/microedition/lcdui/Graphics")) {
-        const auto target_entry=VMS_RS(g_gfx_target).find(arg(0).ref);
-        const int target=target_entry==VMS_RS(g_gfx_target).end()?0:target_entry->second;
+        int self=arg(0).ref;
+        const GfxFastCache* gf=gfx_fast_of(self);
+        const int target=gf?gf->target:0;
         GraphicsGlobalScope global_sample(VMS_RS(g_graphics_profile),target!=0);
         GraphicsProfileScope native_sample(VMS_RS(g_graphics_profile),name);
-        int self=arg(0).ref;
-        auto state=[&](const std::unordered_map<int,int>& values) {
-            auto it=values.find(self);return it==values.end()?0:it->second;
-        };
         auto dotted=[&]() {
             Field* f=find_field(m->class_id,"strokeStyle","I");
             return f&&VMS_HEAP(g_heap)[self].fields[f->slot].i==1;
         };
-        int tx=state(VMS_RS(g_gfx_tx)),ty=state(VMS_RS(g_gfx_ty));
+        int tx=gf?gf->tx:0,ty=gf?gf->ty:0;
         auto coord=[](int a,int b){return int_bits(uint32_t(a)+uint32_t(b));};
         int tw=0,th=0;
         auto anchor_ok=[](int anchor,bool text) {
@@ -224,17 +221,17 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
                 if(arg(1).i<0||arg(1).i>255||arg(2).i<0||arg(2).i>255||arg(3).i<0||arg(3).i>255) {
                     throw_new("java/lang/IllegalArgumentException","color component");return;
                 }
-                VMS_RS(g_gfx_color)[self]=(arg(1).i<<16)|(arg(2).i<<8)|arg(3).i;
-            } else VMS_RS(g_gfx_color)[self]=arg(1).i&0xffffff;
+                gfx_fast_set_color(self,(arg(1).i<<16)|(arg(2).i<<8)|arg(3).i);
+            } else gfx_fast_set_color(self,arg(1).i&0xffffff);
             gfx_opacity_set(self,255);
-        } else if(name=="getColor")ret_i(state(VMS_RS(g_gfx_color))&0xffffff);
+        } else if(name=="getColor")ret_i((gf?gf->color:0)&0xffffff);
         else if(name=="fillRect") {
-            int color=state(VMS_RS(g_gfx_color));
+            int color=gf?gf->color:0;
             int x=coord(arg(1).i,tx),y=coord(arg(2).i,ty);
             note_rect(x,y,arg(3).i,arg(4).i,color&0xffffff);
             { p86::Scope p86_scope(p86::FillRect,target!=0,uint64_t(std::max(0,arg(3).i))*uint64_t(std::max(0,arg(4).i))); fill_rect(self,target,x,y,arg(3).i,arg(4).i,color); }
         } else if(name=="drawRect"||name=="fillArc"||name=="drawArc"||name=="drawRoundRect"||name=="fillRoundRect") {
-            int color=state(VMS_RS(g_gfx_color));auto* px=pixels_of(target,tw,th);
+            int color=gf?gf->color:0;auto* px=pixels_of(target,tw,th);
             int x=coord(arg(1).i,tx),y=coord(arg(2).i,ty),w=arg(3).i,h=arg(4).i;
             if(px) {
                 auto surface=gfx_surface(self,target,*px,tw,th);
@@ -245,20 +242,20 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             }
             note_rect(x,y,w,h,color&0xffffff);
         } else if(name=="drawLine") {
-            int color=state(VMS_RS(g_gfx_color));auto* px=pixels_of(target,tw,th);
+            int color=gf?gf->color:0;auto* px=pixels_of(target,tw,th);
             if(VMS_RS(g_drawacc).on)VMS_RS(g_drawacc).lines++;
             if(px) {
                 auto surface=gfx_surface(self,target,*px,tw,th);
                 raster_primitives::line(surface,coord(arg(1).i,tx),coord(arg(2).i,ty),coord(arg(3).i,tx),coord(arg(4).i,ty),uint32_t(color),dotted());
             }
         } else if(name=="fillTriangle") {
-            int color=state(VMS_RS(g_gfx_color));auto* px=pixels_of(target,tw,th);
+            int color=gf?gf->color:0;auto* px=pixels_of(target,tw,th);
             if(px) {
                 auto surface=gfx_surface(self,target,*px,tw,th);
                 raster_primitives::triangle(surface,coord(arg(1).i,tx),coord(arg(2).i,ty),coord(arg(3).i,tx),coord(arg(4).i,ty),coord(arg(5).i,tx),coord(arg(6).i,ty),uint32_t(color));
             }
         } else if(name=="drawString") {
-            int color=state(VMS_RS(g_gfx_color));
+            int color=gf?gf->color:0;
             if(!arg(1).ref){throw_new("java/lang/NullPointerException","string");return;}
             if(!anchor_ok(arg(4).i,true)){throw_new("java/lang/IllegalArgumentException","text anchor");return;}
             const std::string& text=read_string(arg(1).ref);
@@ -306,15 +303,15 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             if(name=="clipRect")b=raster_primitives::intersect(b,gfx_bounds(self,tw,th));
             int left=int(std::max(int64_t(0),std::min(int64_t(tw),b.left)));
             int top=int(std::max(int64_t(0),std::min(int64_t(th),b.top)));
-            VMS_RS(g_clip)[self]=Clip{left,top,int(std::max(int64_t(0),b.right-left)),int(std::max(int64_t(0),b.bottom-top)),true};
+            gfx_fast_set_clip(self,Clip{left,top,int(std::max(int64_t(0),b.right-left)),int(std::max(int64_t(0),b.bottom-top)),true});
             if(VMS_RS(g_drawacc).on)VMS_RS(g_drawacc).clips++;
         } else if(name=="getClipX"||name=="getClipY"||name=="getClipWidth"||name=="getClipHeight") {
-            auto it=VMS_RS(g_clip).find(self);const Clip* clip=it!=VMS_RS(g_clip).end()&&it->second.on?&it->second:nullptr;
-            if(name=="getClipX")ret_i(coord(clip?clip->x:0,int_bits(0-uint32_t(tx))));
-            else if(name=="getClipY")ret_i(coord(clip?clip->y:0,int_bits(0-uint32_t(ty))));
-            else {pixels_of(target,tw,th);ret_i(name=="getClipWidth"?(clip?std::max(0,clip->w):tw):(clip?std::max(0,clip->h):th));}
+            const bool clip_on=gf&&gf->clip_on;
+            if(name=="getClipX")ret_i(coord(clip_on?gf->clip_x:0,int_bits(0-uint32_t(tx))));
+            else if(name=="getClipY")ret_i(coord(clip_on?gf->clip_y:0,int_bits(0-uint32_t(ty))));
+            else {pixels_of(target,tw,th);ret_i(name=="getClipWidth"?(clip_on?std::max(0,gf->clip_w):tw):(clip_on?std::max(0,gf->clip_h):th));}
         }
-        else if(name=="translate"){VMS_RS(g_gfx_tx)[self]=coord(tx,arg(1).i);VMS_RS(g_gfx_ty)[self]=coord(ty,arg(2).i);}
+        else if(name=="translate"){gfx_fast_set_translate(self,coord(tx,arg(1).i),coord(ty,arg(2).i));}
         else if(name=="getTranslateX")ret_i(tx);
         else if(name=="getTranslateY")ret_i(ty);
         else die("native Graphics."+name);
@@ -327,7 +324,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         int target = VMS_RS(g_gfx_target).count(gfx) ? VMS_RS(g_gfx_target)[gfx] : 0;
         int tx = VMS_RS(g_gfx_tx).count(gfx) ? VMS_RS(g_gfx_tx)[gfx] : 0;
         int ty = VMS_RS(g_gfx_ty).count(gfx) ? VMS_RS(g_gfx_ty)[gfx] : 0;
-        if (name == "setARGBColor") { if (gfx) {VMS_RS(g_gfx_color)[gfx] = arg(1).i;gfx_opacity_set(gfx,uint32_t(arg(1).i)>>24);} }
+        if (name == "setARGBColor") { if (gfx) {gfx_fast_set_color(gfx, arg(1).i);gfx_opacity_set(gfx,uint32_t(arg(1).i)>>24);} }
         else if(name=="getAlphaComponent")ret_i(gfx_opacity(gfx));
         else if(name=="drawTriangle"||name=="fillTriangle"||name=="drawPolygon"||name=="fillPolygon") {
             int tw=0,th=0;auto* px=pixels_of(target,tw,th);if(!px)return;

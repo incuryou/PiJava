@@ -2,6 +2,7 @@
 #include "target_pixels.h"
 // M3G scenes remain Java objects; only framebuffer transfer and DEFLATE run here.
 static int m3g_target(int graphics) {
+    if (auto* gf = gfx_fast_of(graphics)) return gf->target;
     auto i=VMS_RS(g_gfx_target).find(graphics); return i==VMS_RS(g_gfx_target).end()?0:i->second;
 }
 // Inspect the target without borrowing a writable image or changing its version.

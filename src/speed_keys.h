@@ -10,6 +10,7 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <sys/stat.h>
 #include "host_speed.h"
 #include "suite_identity.h"
@@ -17,10 +18,18 @@
 
 namespace speed_keys {
 
+inline std::string norm_path_key(std::string p) {
+#ifdef __SWITCH__
+    for (char& c : p) if (c >= 'A' && c <= 'Z') c = char(c + ('a' - 'A'));
+#endif
+    return p;
+}
+
 struct CacheEntry { uint64_t size = 0; int64_t mtime = 0; std::string sha; };
 struct State {
     std::string dir;                       // e.g. sdmc:/switch/j2me
     std::map<std::string, CacheEntry> cache;
+    std::unordered_map<std::string, std::string> norm_index; // normalized path -> canonical cache key
     bool cache_dirty = false;
     std::map<std::string, std::string> memo; // per-session path->key, avoids per-frame stat
     int hashed = 0, hits = 0;              // stats for logging/tests
@@ -28,6 +37,19 @@ struct State {
     std::string bak() const { return dir + "/speed.cfg.bak"; }
     std::string cache_path() const { return dir + "/speed-hash.cache"; }
 };
+
+inline const CacheEntry* find_cached(const State& s, const std::string& path) {
+    auto it = s.cache.find(path);
+    if (it != s.cache.end()) return &it->second;
+#ifdef __SWITCH__
+    auto ni = s.norm_index.find(norm_path_key(path));
+    if (ni != s.norm_index.end()) {
+        auto it2 = s.cache.find(ni->second);
+        if (it2 != s.cache.end()) return &it2->second;
+    }
+#endif
+    return nullptr;
+}
 
 inline bool is_hash_key(const std::string& k) {
     if (k.size() != 71 || k.compare(0, 7, "sha256:") != 0) return false;
@@ -37,6 +59,7 @@ inline bool is_hash_key(const std::string& k) {
 
 inline void load_cache(State& s) {
     s.cache.clear();
+    s.norm_index.clear();
     std::ifstream in(s.cache_path().c_str(), std::ios::binary);
     std::string line;
     if (!in || !std::getline(in, line) || line != "J2ME_HASHCACHE 1") return;
@@ -48,7 +71,9 @@ inline void load_cache(State& s) {
         if (e.sha.size() != 64) continue;
         e.size = std::strtoull(line.substr(c + 1, b - c - 1).c_str(), nullptr, 10);
         e.mtime = std::strtoll(line.substr(b + 1, a - b - 1).c_str(), nullptr, 10);
-        s.cache[line.substr(0, c)] = e;
+        const std::string key = line.substr(0, c);
+        s.cache[key] = e;
+        s.norm_index[norm_path_key(key)] = key;
     }
 }
 
@@ -88,7 +113,7 @@ inline std::string jar_sha(State& s, const std::string& path) {
     std::fclose(f);
     if (err) return "";
     CacheEntry e; e.size = (uint64_t)st.st_size; e.mtime = (int64_t)st.st_mtime; e.sha = h.finish();
-    s.cache[path] = e; s.cache_dirty = true; s.hashed++;
+    s.cache[path] = e; s.norm_index[norm_path_key(path)] = path; s.cache_dirty = true; s.hashed++;
     return e.sha;
 }
 
@@ -103,7 +128,7 @@ inline std::string key_for(State& s, const std::string& path) {
 inline void install(State& s, const std::string& path, uint64_t size, int64_t mtime, const std::string& sha) {
     if (path.empty() || sha.size() != 64) return;
     CacheEntry e; e.size = size; e.mtime = mtime; e.sha = sha;
-    s.cache[path] = e; s.memo[path] = "sha256:" + sha;
+    s.cache[path] = e; s.norm_index[norm_path_key(path)] = path; s.memo[path] = "sha256:" + sha;
 }
 // Capture metadata before the archive read, then verify it again before
 // associating its exact loaded-byte digest with a reusable path cache entry.
@@ -122,13 +147,14 @@ inline bool remember_loaded(State& s, const std::string& path, size_t size,
         before->size == size && after.size == size && before->mtime == after.mtime;
     if (!stable || !is_hash_key("sha256:" + sha)) {
         s.memo.erase(path);
+        s.norm_index.erase(norm_path_key(path));
         if (s.cache.erase(path)) s.cache_dirty = true;
         return false;
     }
     auto found = s.cache.find(path);
     if (found == s.cache.end() || found->second.size != after.size ||
         found->second.mtime != after.mtime || found->second.sha != sha) {
-        after.sha = sha; s.cache[path] = after; s.cache_dirty = true;
+        after.sha = sha; s.cache[path] = after; s.norm_index[norm_path_key(path)] = path; s.cache_dirty = true;
     }
     s.memo[path] = "sha256:" + sha;
     return true;

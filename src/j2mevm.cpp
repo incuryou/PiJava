@@ -444,6 +444,23 @@ struct DrawAcc {
 
  VMS_CL_ACCESSOR(g_classes, std::deque<Class>)
  VMS_HEAP_ACCESSOR(g_heap, std::deque<Obj>)
+// Derived flat pointer index into g_heap (never serialized; rebuilt on epoch/size change).
+// std::deque guarantees stable element addresses across push_back/emplace_back.
+static std::vector<Obj*> g_heap_raw;
+static uint64_t g_heap_raw_epoch = 0;
+static void heap_raw_rebuild() {
+    auto& h = VMS_HEAP(g_heap);
+    g_heap_raw.resize(h.size());
+    for (size_t i = 0; i < h.size(); ++i) { h[i].sync_fields_fast(); g_heap_raw[i] = &h[i]; }
+    g_heap_raw_epoch = resver::g_epoch;
+}
+static inline void heap_raw_ensure() {
+    if (g_heap_raw_epoch != resver::g_epoch || g_heap_raw.size() != VMS_HEAP(g_heap).size()) heap_raw_rebuild();
+}
+static inline Obj& heap_at(int ref) {
+    heap_raw_ensure();
+    return *g_heap_raw[size_t(ref)];
+}
  VMS_HEAP_ACCESSOR(g_free, std::vector<int>)
  VMS_HEAP_ACCESSOR(g_gc_free_slots_vacant, bool)
  VMS_CL_ACCESSOR(g_class_index, std::unordered_map<std::string, int>)
@@ -1546,6 +1563,8 @@ static int alloc_slot() {
     ++VMS_HEAP(g_alloc_since);
     if (!VMS_HEAP(g_free).empty()) { int r = VMS_HEAP(g_free).back(); VMS_HEAP(g_free).pop_back(); const uint32_t gen = VMS_HEAP(g_heap)[r].generation; VMS_HEAP(g_heap)[r] = Obj{}; VMS_HEAP(g_heap)[r].generation = gen; VMS_HEAP(g_interpreter_gc).allocated(size_t(r),resver::g_epoch,VMS_HEAP(g_heap).size()); return r; }
     VMS_HEAP(g_heap).push_back(Obj{});
+    if (g_heap_raw_epoch == resver::g_epoch && g_heap_raw.size() + 1 == VMS_HEAP(g_heap).size()) g_heap_raw.push_back(&VMS_HEAP(g_heap).back());
+    else heap_raw_rebuild();
     VMS_HEAP(g_interpreter_gc).allocated(VMS_HEAP(g_heap).size()-1,resver::g_epoch,VMS_HEAP(g_heap).size());
     return (int)VMS_HEAP(g_heap).size() - 1;
 }
@@ -1554,6 +1573,7 @@ static int alloc_array(const std::string& descriptor, size_t length) {
     Obj& o = VMS_HEAP(g_heap)[ref];
     if (!o.elems.reset(descriptor, length, &VMS_HEAP(g_primitive_buffers))) die("invalid array descriptor or length");
     o.is_array = true;
+    o.is_object_array = (descriptor == "[Ljava/lang/Object;");
     o.array_desc = descriptor;
     uint64_t bytes = o.elems.payload_bytes();
     VMS_HEAP(g_array_payload_live) += bytes;
@@ -1564,12 +1584,14 @@ static int alloc_array(const std::string& descriptor, size_t length) {
 }
 static int alloc_obj(int cls) {
     int ref = alloc_slot();
-    VMS_HEAP(g_heap)[ref].cls = cls;
+    Obj& o = VMS_HEAP(g_heap)[ref];
+    o.cls = cls;
     if (cls >= 0) {
-        VMS_HEAP(g_heap)[ref].fields.assign(VMS_CL(g_classes)[cls].instance_fields, Value{});
+        o.fields.assign(VMS_CL(g_classes)[cls].instance_fields, Value{});
         for (int c = cls; c >= 0; c = VMS_CL(g_classes)[c].super_id)
             for (const auto& f : VMS_CL(g_classes)[c].fields)
-                if (!f.is_static && (f.desc == "J" || f.desc == "D")) VMS_HEAP(g_heap)[ref].fields[f.slot] = Value::of_l(0);
+                if (!f.is_static && (f.desc == "J" || f.desc == "D")) o.fields[f.slot] = Value::of_l(0);
+        o.sync_fields_fast();
     }
     for(int c=cls;c>=0;c=VMS_CL(g_classes)[c].super_id)if(VMS_CL(g_classes)[c].name=="java/lang/Thread"){p1_event("worker created ref=%d class=%s",ref,VMS_CL(g_classes)[cls].name.c_str());break;}
     return ref;
@@ -1586,6 +1608,7 @@ static int graphics_intrinsic(Method* mm) {
     if (mm->name == "drawRegion" && mm->desc=="(Ljavax/microedition/lcdui/Image;IIIIIIII)V") return 2;
     if (mm->name == "fillRect" && mm->desc=="(IIII)V") return 3;
     if (mm->name == "drawLine" && mm->desc=="(IIII)V") return 9;
+    if (mm->name == "drawRGB" && mm->desc=="([IIIIIIIZ)V") return 17;
     if(J2ME_OPT_GFX_STATE) {
         if(mm->name=="setColor" && mm->desc=="(I)V")return 4;
         if(mm->name=="setColor" && mm->desc=="(III)V")return 5;
@@ -2141,8 +2164,60 @@ static int get_px(const std::vector<uint8_t>& px, int w, int h, int x, int y) {
     size_t i = ((size_t)y * w + x) * 3;
     return 0xff000000 | (px[i] << 16) | (px[i + 1] << 8) | px[i + 2];
 }
+static inline GfxFastCache* gfx_fast_of(int self) {
+    heap_raw_ensure();
+    if (self <= 0 || size_t(self) >= g_heap_raw.size()) return nullptr;
+    Obj& o = *g_heap_raw[size_t(self)];
+    if (!o.gfx_fast.valid) {
+        auto& g = o.gfx_fast;
+        auto it_t = VMS_RS(g_gfx_target).find(self);
+        g.target = it_t == VMS_RS(g_gfx_target).end() ? 0 : it_t->second;
+        auto it_c = VMS_RS(g_gfx_color).find(self);
+        if (it_c != VMS_RS(g_gfx_color).end()) { g.color = it_c->second; g.color_slot = &it_c->second; } else { g.color = 0; g.color_slot = nullptr; }
+        auto it_x = VMS_RS(g_gfx_tx).find(self);
+        if (it_x != VMS_RS(g_gfx_tx).end()) { g.tx = it_x->second; g.tx_slot = &it_x->second; } else { g.tx = 0; g.tx_slot = nullptr; }
+        auto it_y = VMS_RS(g_gfx_ty).find(self);
+        if (it_y != VMS_RS(g_gfx_ty).end()) { g.ty = it_y->second; g.ty_slot = &it_y->second; } else { g.ty = 0; g.ty_slot = nullptr; }
+        auto it_cl = VMS_RS(g_clip).find(self);
+        if (it_cl != VMS_RS(g_clip).end()) {
+            g.clip_slot = &it_cl->second;
+            g.clip_x = it_cl->second.x; g.clip_y = it_cl->second.y;
+            g.clip_w = it_cl->second.w; g.clip_h = it_cl->second.h;
+            g.clip_on = it_cl->second.on;
+        } else {
+            g.clip_slot = nullptr; g.clip_x = g.clip_y = 0; g.clip_w = g.clip_h = 10000; g.clip_on = false;
+        }
+        g.valid = true;
+    }
+    return &o.gfx_fast;
+}
+static inline void gfx_fast_set_color(int self, int color) {
+    if (auto* g = gfx_fast_of(self)) {
+        g->color = color;
+        if (g->color_slot) *g->color_slot = color;
+        else g->color_slot = &(VMS_RS(g_gfx_color)[self] = color);
+    } else VMS_RS(g_gfx_color)[self] = color;
+}
+static inline void gfx_fast_set_translate(int self, int tx, int ty) {
+    if (auto* g = gfx_fast_of(self)) {
+        g->tx = tx; g->ty = ty;
+        if (g->tx_slot) *g->tx_slot = tx; else g->tx_slot = &(VMS_RS(g_gfx_tx)[self] = tx);
+        if (g->ty_slot) *g->ty_slot = ty; else g->ty_slot = &(VMS_RS(g_gfx_ty)[self] = ty);
+    } else { VMS_RS(g_gfx_tx)[self] = tx; VMS_RS(g_gfx_ty)[self] = ty; }
+}
+static inline void gfx_fast_set_clip(int self, const Clip& c) {
+    if (auto* g = gfx_fast_of(self)) {
+        g->clip_x = c.x; g->clip_y = c.y; g->clip_w = c.w; g->clip_h = c.h; g->clip_on = c.on;
+        if (g->clip_slot) *g->clip_slot = c;
+        else g->clip_slot = &(VMS_RS(g_clip)[self] = c);
+    } else VMS_RS(g_clip)[self] = c;
+}
 static raster_primitives::Bounds gfx_bounds(int gfx,int tw,int th) {
     raster_primitives::Bounds b{0,0,tw,th};
+    if (const auto* g = gfx_fast_of(gfx)) {
+        if (g->clip_on) b = raster_primitives::intersect(b, {g->clip_x, g->clip_y, int64_t(g->clip_x) + std::max(0, g->clip_w), int64_t(g->clip_y) + std::max(0, g->clip_h)});
+        return b;
+    }
     auto it=VMS_RS(g_clip).find(gfx);
     if(it!=VMS_RS(g_clip).end()&&it->second.on) {
         const Clip& c=it->second;
@@ -2151,6 +2226,10 @@ static raster_primitives::Bounds gfx_bounds(int gfx,int tw,int th) {
     return b;
 }
 static bool clip_ok(int gfx, int x, int y) {
+    if (const auto* g = gfx_fast_of(gfx)) {
+        if (!g->clip_on) return true;
+        return x>=g->clip_x&&y>=g->clip_y&&int64_t(x)<int64_t(g->clip_x)+g->clip_w&&int64_t(y)<int64_t(g->clip_y)+g->clip_h;
+    }
     auto it=VMS_RS(g_clip).find(gfx);
     if(it==VMS_RS(g_clip).end()||!it->second.on) return true;
     const Clip& c=it->second;
@@ -2326,6 +2405,7 @@ static bool gfx_anchor_ok(int anchor, bool text) {
         (text?(vertical==16||vertical==32||vertical==64):(vertical==2||vertical==16||vertical==32));
 }
 static void draw_region(int gfx, int target, int image_ref, int sx, int sy, int w, int h, int transform, int dx, int dy);
+static void blit_argb(int gfx, int target, int tx, int ty, int array, int offset, int scan, int x, int y, int w, int h, int manip, bool trans);
 // Resolved native ()I queries keep their diagnostic/profiling boundary and
 // original invoke charge, without constructing native argument/result Frames.
 // The interpreter and checked compiled queries share this call boundary.
@@ -2334,27 +2414,23 @@ static int gfx_query_intrinsic(int kind,int self,Method* method) {
     int result=0;
     {
         P61_SCOPE(2, method);
-        const auto target_entry=VMS_RS(g_gfx_target).find(self);
-        const int target=target_entry==VMS_RS(g_gfx_target).end()?0:target_entry->second;
+        const GfxFastCache* gf=gfx_fast_of(self);
+        const int target=gf?gf->target:0;
         GraphicsGlobalScope global_sample(VMS_RS(g_graphics_profile),target!=0);
         GraphicsProfileScope native_sample(VMS_RS(g_graphics_profile),0);
-        auto state=[&](const std::unordered_map<int,int>& values) {
-            auto at=values.find(self);return at==values.end()?0:at->second;
-        };
         auto difference=[](int a,int b){uint32_t bits=uint32_t(a)-uint32_t(b);int32_t value;std::memcpy(&value,&bits,4);return int(value);};
-        if(kind==16)result=state(VMS_RS(g_gfx_color))&0xffffff;
-        else if(kind==14)result=state(VMS_RS(g_gfx_tx));
-        else if(kind==15)result=state(VMS_RS(g_gfx_ty));
+        if(kind==16)result=(gf?gf->color:0)&0xffffff;
+        else if(kind==14)result=gf?gf->tx:0;
+        else if(kind==15)result=gf?gf->ty:0;
         else {
-            auto at=VMS_RS(g_clip).find(self);
-            const Clip* clip=at!=VMS_RS(g_clip).end()&&at->second.on?&at->second:nullptr;
-            if(kind==10)result=difference(clip?clip->x:0,state(VMS_RS(g_gfx_tx)));
-            else if(kind==11)result=difference(clip?clip->y:0,state(VMS_RS(g_gfx_ty)));
+            const bool clip_on=gf&&gf->clip_on;
+            if(kind==10)result=difference(clip_on?gf->clip_x:0,gf?gf->tx:0);
+            else if(kind==11)result=difference(clip_on?gf->clip_y:0,gf?gf->ty:0);
             else {
                 // The native width/height queries borrow pixels even with an
                 // explicit clip; retain that existing image-version barrier.
                 int w=0,h=0;pixels_of(target,w,h);
-                result=kind==12?(clip?std::max(0,clip->w):w):(clip?std::max(0,clip->h):h);
+                result=kind==12?(clip_on?std::max(0,gf->clip_w):w):(clip_on?std::max(0,gf->clip_h):h);
             }
         }
     }
@@ -2383,13 +2459,12 @@ static void gfx_intrinsic(int kind, Value* a) {
         if(!method)method=find_method(VMS_HEAP(g_heap)[self].cls,"drawLine","(IIII)V",true);
         const auto diagnostic=diag_native_enter(method);
         {
-            const auto it=VMS_RS(g_gfx_target).find(self);
-            const int target=it==VMS_RS(g_gfx_target).end()?0:it->second;
+            const GfxFastCache* gf=gfx_fast_of(self);
+            const int target=gf?gf->target:0;
             GraphicsGlobalScope global_sample(VMS_RS(g_graphics_profile),target!=0);
             GraphicsProfileScope native_sample(VMS_RS(g_graphics_profile),0);
-            auto state=[&](const std::unordered_map<int,int>& values) {auto at=values.find(self);return at==values.end()?0:at->second;};
             auto coord=[](int x,int y){uint32_t bits=uint32_t(x)+uint32_t(y);int32_t result;std::memcpy(&result,&bits,4);return int(result);};
-            const int tx=state(VMS_RS(g_gfx_tx)),ty=state(VMS_RS(g_gfx_ty)),color=state(VMS_RS(g_gfx_color));
+            const int tx=gf?gf->tx:0,ty=gf?gf->ty:0,color=gf?gf->color:0;
             int tw=0,th=0;auto* pixels=pixels_of(target,tw,th);
             if(VMS_RS(g_drawacc).on)++VMS_RS(g_drawacc).lines;
             if(pixels) {
@@ -2401,24 +2476,21 @@ static void gfx_intrinsic(int kind, Value* a) {
         }
         diag_native_leave(diagnostic);return;
     }
-    const auto target_entry=VMS_RS(g_gfx_target).find(a[0].ref);
-    const int target=target_entry==VMS_RS(g_gfx_target).end()?0:target_entry->second;
+    int self=a[0].ref;
+    const GfxFastCache* gf=gfx_fast_of(self);
+    const int target=gf?gf->target:0;
     GraphicsGlobalScope global_sample(VMS_RS(g_graphics_profile),target!=0);
     GraphicsProfileScope native_sample(VMS_RS(g_graphics_profile), (kind==6||kind==7)?2:(kind==1||kind==2)?1:0);
-    int self=a[0].ref;
-    auto state=[&](const std::unordered_map<int,int>& values) {
-        auto it=values.find(self);return it==values.end()?0:it->second;
-    };
     auto coord=[](int x,int y){uint32_t bits=uint32_t(x)+uint32_t(y);int32_t result;std::memcpy(&result,&bits,4);return (int)result;};
-    if(kind==4) {VMS_RS(g_gfx_color)[self]=a[1].i&0xffffff;gfx_opacity_set(self,255);return;}
+    if(kind==4) {gfx_fast_set_color(self,a[1].i&0xffffff);gfx_opacity_set(self,255);return;}
     if(kind==5) {
         if(a[1].i<0||a[1].i>255||a[2].i<0||a[2].i>255||a[3].i<0||a[3].i>255) {
             throw_new("java/lang/IllegalArgumentException","color component");return;
         }
-        VMS_RS(g_gfx_color)[self]=(a[1].i<<16)|(a[2].i<<8)|a[3].i;gfx_opacity_set(self,255);return;
+        gfx_fast_set_color(self,(a[1].i<<16)|(a[2].i<<8)|a[3].i);gfx_opacity_set(self,255);return;
     }
-    int tx=state(VMS_RS(g_gfx_tx)), ty=state(VMS_RS(g_gfx_ty));
-    if(kind==8) {VMS_RS(g_gfx_tx)[self]=coord(tx,a[1].i);VMS_RS(g_gfx_ty)[self]=coord(ty,a[2].i);return;}
+    int tx=gf?gf->tx:0, ty=gf?gf->ty:0;
+    if(kind==8) {gfx_fast_set_translate(self,coord(tx,a[1].i),coord(ty,a[2].i));return;}
     if(kind==6 || kind==7) {
         int tw=0,th=0;pixels_of(target,tw,th);
         const int64_t x=coord(a[1].i,tx),y=coord(a[2].i,ty);
@@ -2426,14 +2498,23 @@ static void gfx_intrinsic(int kind, Value* a) {
         if(kind==7)b=raster_primitives::intersect(b,gfx_bounds(self,tw,th));
         const int left=int(std::max(int64_t(0),std::min(int64_t(tw),b.left)));
         const int top=int(std::max(int64_t(0),std::min(int64_t(th),b.top)));
-        VMS_RS(g_clip)[self]=Clip{left,top,int(std::max(int64_t(0),b.right-left)),int(std::max(int64_t(0),b.bottom-top)),true};
+        gfx_fast_set_clip(self,Clip{left,top,int(std::max(int64_t(0),b.right-left)),int(std::max(int64_t(0),b.bottom-top)),true});
         if(VMS_RS(g_drawacc).on)++VMS_RS(g_drawacc).clips;return;
     }
     if(kind==3) {
-        int color=state(VMS_RS(g_gfx_color));
+        int color=gf?gf->color:0;
         int x=coord(a[1].i,tx), y=coord(a[2].i,ty);
         note_rect(x,y,a[3].i,a[4].i,color&0xffffff);
         { p86::Scope p86_scope(p86::FillRect,target!=0,uint64_t(std::max(0,a[3].i))*uint64_t(std::max(0,a[4].i))); fill_rect(self,target,x,y,a[3].i,a[4].i,color); }
+        return;
+    }
+    if(kind==17) {
+        int array=a[1].ref;
+        if(!array){throw_new("java/lang/NullPointerException","RGB data");return;}
+        if(!raster_primitives::array_range(VMS_HEAP(g_heap)[array].elems.size(),a[2].i,a[3].i,a[6].i,a[7].i)) {
+            throw_new("java/lang/ArrayIndexOutOfBoundsException","RGB range");return;
+        }
+        blit_argb(self,target,tx,ty,array,a[2].i,a[3].i,a[4].i,a[5].i,a[6].i,a[7].i,0,a[8].i!=0);
         return;
     }
     int img=a[1].ref;
@@ -2461,10 +2542,14 @@ static void draw_region(int gfx, int target, int image_ref, int sx, int sy, int 
     p86::Scope p86_scope(mutable_argb_target236(target) ? p86::ImgArgbDst : transform ? p86::ImgTransform : !src.alpha.empty() ? p86::ImgAlpha : p86::ImgPlain,
                          target != 0, uint64_t(std::max(0, w)) * uint64_t(std::max(0, h)));
     raster_region::Clip clip;
-    auto it = VMS_RS(g_clip).find(gfx);
-    if (it != VMS_RS(g_clip).end() && it->second.on) {
-        const Clip& c = it->second;
-        clip = {true, c.x, c.y, c.w, c.h};
+    if (const GfxFastCache* gf = gfx_fast_of(gfx)) {
+        if (gf->clip_on) clip = {true, gf->clip_x, gf->clip_y, gf->clip_w, gf->clip_h};
+    } else {
+        auto it = VMS_RS(g_clip).find(gfx);
+        if (it != VMS_RS(g_clip).end() && it->second.on) {
+            const Clip& c = it->second;
+            clip = {true, c.x, c.y, c.w, c.h};
+        }
     }
     star_map_bounds_compat_clip(gfx,target,image_ref,transform,clip);
     {
@@ -2619,12 +2704,20 @@ static void read_argb(int target, int tx, int ty, int array, int offset, int sca
 }
 static void gfx_bind(int gid, int target, int color) {
     VMS_RS(g_gfx_target)[gid] = target;
-    VMS_RS(g_gfx_color)[gid] = color;
+    int& color_ref = (VMS_RS(g_gfx_color)[gid] = color);
     gfx_opacity_set(gid,255);
-    VMS_RS(g_gfx_tx)[gid] = 0;
-    VMS_RS(g_gfx_ty)[gid] = 0;
+    int& tx_ref = (VMS_RS(g_gfx_tx)[gid] = 0);
+    int& ty_ref = (VMS_RS(g_gfx_ty)[gid] = 0);
     int w=0,h=0;pixels_of(target,w,h);
-    VMS_RS(g_clip)[gid] = Clip{0,0,w,h,true};
+    Clip& clip_ref = (VMS_RS(g_clip)[gid] = Clip{0,0,w,h,true});
+    heap_raw_ensure();
+    if (gid > 0 && size_t(gid) < g_heap_raw.size()) {
+        auto& g = g_heap_raw[size_t(gid)]->gfx_fast;
+        g.target = target; g.color = color; g.tx = 0; g.ty = 0;
+        g.clip_x = 0; g.clip_y = 0; g.clip_w = w; g.clip_h = h; g.clip_on = true;
+        g.color_slot = &color_ref; g.tx_slot = &tx_ref; g.ty_slot = &ty_ref; g.clip_slot = &clip_ref;
+        g.valid = true;
+    }
 }
 // Display metadata uses existing J2S5 object payloads, not new Java fields.
 struct ScreenMeta { int w=240,h=320;bool full=false,notified=true; };
@@ -2909,6 +3002,7 @@ static bool direct_handshake_calc_ready(JavaThreadContext&);
 #include "m3g_assembly242.h"
 #include "m3g_gpu_bridge.inc"
 #include "m3g_cpu_raster_bridge.inc"
+#include "m3g_native_batch.inc"
 
 static void repaint_input_probe(int,const Method*);
 #include "runtime/media_events.inc"
@@ -3111,6 +3205,7 @@ static void gc_collect(const std::string& why) {
         VMS_RS(g_gfx_color).erase(i); VMS_RS(g_gfx_target).erase(i); VMS_RS(g_gfx_tx).erase(i); VMS_RS(g_gfx_ty).erase(i); VMS_RS(g_clip).erase(i);
         VMS_HEAP(g_free).push_back(i); freed++;
     }
+    g_monitors_hwm = VMS_EXEC(g_monitors).size();
     idle_timers.close_orphans();
     if (freed > 0 && (++VMS_HEAP(g_gc_logs) <= 2 || (VMS_HEAP(g_gc_logs) % 20) == 0))
         log_line("GC " + why + " live=" + std::to_string(live) + " freed=" + std::to_string(freed) +
@@ -3265,7 +3360,7 @@ static void gc_safepoint(GcPoint point) {
         if (VMS_HEAP(g_gc_cycles) % 1000 == 0) std::fprintf(stderr, "GC_STRESS every=%d forced_cycles_so_far=%llu\n", stress, (unsigned long long)VMS_HEAP(g_gc_cycles));
     }
     else
-    if (!VMS_HEAP(g_interpreter_gc).outer_due && VMS_HEAP(g_alloc_since) < 256 && VMS_HEAP(g_array_alloc_since_gc) < 4 * 1024 * 1024) { ++g_gc_sp.below_threshold[pi]; return; }
+    if (!VMS_HEAP(g_interpreter_gc).outer_due && VMS_HEAP(g_alloc_since) < 2560 && VMS_HEAP(g_array_alloc_since_gc) < 4 * 1024 * 1024) { ++g_gc_sp.below_threshold[pi]; return; }
     S0_HOOK(s0_assert_gc_safe());
     if (!gc_safepoint_conditions() && ++g_gc_sp.violations <= 8) log_line("SAFEPOINT gc_safepoint_violation n=" + std::to_string(g_gc_sp.violations) + " point=" + why + " run_depth=" + std::to_string(VMS_EXEC(g_run_depth)) + " pump_depth=" + std::to_string(VMS_EXEC(g_pump_depth)) + " paint_depth=" + std::to_string(VMS_RS(g_paint_depth)) + " open_rootscopes=" + native_roots_open_sites() + " (counted only)");
     ++g_gc_sp.collections[pi];
@@ -3326,6 +3421,7 @@ static void stop_thread(int p1_reason=2, const char* wait_end="suite_reset") {
     VMS_EXEC(g_exec_ctx).startup=StartupRuntime{};
     cpu_raster_boundary(m3g_raster_scope::Boundary::Lifecycle);
     if(m3g_cpu_raster_bridge::stats.commands)log_line(m3g_cpu_raster_bridge::counters());
+    m3g_native_batch::report();
     VMS_EXEC(g_exec_ctx).native_poll_host_deadline_us=0;
     g_timer_clock_owner=nullptr;
     if(p7::g_window_start.load(std::memory_order_relaxed)){ log_line(p7::counters_summary(p1_reason==3?"destroy":"stop")); p7::g_window_start.store(0,std::memory_order_relaxed); }
@@ -3391,7 +3487,7 @@ static void stop_thread(int p1_reason=2, const char* wait_end="suite_reset") {
     VMS_RS(g_shown)=VMS_RS(g_alert_return)=0; VMS_RS(g_alert_deadline)=0; VMS_RS(g_alert_remaining)=-1; VMS_EXEC(g_serial_calls).clear(); cont_new_epoch(); callback_boundary_reset(); VMS_PLAT(g_pressed_keys).clear(); VMS_PLAT(g_command_keys).clear(); VMS_PLAT(g_key_states)=0;
     VMS_PLAT(g_rms_restore_guard) = {};
     VMS_PLAT(g_rms_suite).clear(); VMS_PLAT(g_rms_import_legacy) = false;
-    VMS_EXEC(g_threads).clear(); VMS_EXEC(g_monitors).clear(); VMS_CL(g_class_objects).clear(); VMS_EXEC(g_main_thread) = JavaThreadContext{};
+    VMS_EXEC(g_threads).clear(); VMS_EXEC(g_monitors).clear(); for (auto& o : VMS_HEAP(g_heap)) o.fast_monitor = nullptr; VMS_CL(g_class_objects).clear(); VMS_EXEC(g_main_thread) = JavaThreadContext{};
     VMS_EXEC(g_exec_ctx).event_callback_owner=nullptr;
     VMS_EXEC(g_exec_ctx).active_paint_canvas=0;
     VMS_EXEC(g_exec_ctx).sync_repaint_yield_resumes=0;
@@ -3735,6 +3831,9 @@ static void configure_runtime_diagnostics() {
         native_prep_runtime::configure(native_prep_requested,resver::g_epoch);
         m3g_gpu::enabled=m3g_gpu_requested&&!VMS_DIAG(g_p1_profile).active;
         m3g_gpu_bridge::diagnostic_declines=m3g_gpu::enabled;
+        { std::string mb_src, mba_src;
+          m3g_native_batch::enabled=p810_switch("m3g-batch","J2ME_M3G_BATCH",mb_src);
+          m3g_native_batch::async_enabled=p810_switch("m3g-batch-async","J2ME_M3G_BATCH_ASYNC",mba_src); }
         log_line("M3GGPU requested="+std::to_string(m3g_gpu_requested)+" enabled="+std::to_string(m3g_gpu::enabled)+" provider=owner_or_test execution_evidence=separate prototype_visibility=per_request geometry_depth_policy=strict_depthless classes=frozen");
         log_line("NATIVEPREP requested="+std::to_string(native_prep_requested)+" enabled="+std::to_string(native_prep_runtime::prep_queue()!=nullptr)+" worker=core2 sync_API_order=preserved source="+native_prep_src);
 #ifdef __SWITCH__
@@ -5500,6 +5599,7 @@ static void launch_class(const std::string& main, const std::string& suite = "",
     VMS_EXEC(g_main_thread).startup_launch=launch_generation;
     native_image::totals::reset();
     m3g_gpu_bridge::stats={};
+    m3g_native_batch::reset();
     VMS_EXEC(g_last_console_line).clear(); VMS_EXEC(g_self_exit)=false;   // 0.2.112 F2: per-launch
     p1_new_launch(identity,main);
     VMS_PLAT(g_rms_suite) = identity; VMS_PLAT(g_rms_import_legacy) = import_legacy;
@@ -5524,7 +5624,7 @@ static void launch_class(const std::string& main, const std::string& suite = "",
     resver::bump_epoch(); // P2.5: launch/suite switch invalidates every ResourceKey
     native_prep_runtime::epoch_changed(resver::g_epoch);
     p7::pool().epoch_clear(resver::g_epoch); p7::counters_reset(); p8_caught_reset(); // P7.2 / P8.2
-    VMS_HEAP(g_heap).assign(1, Obj{}); VMS_HEAP(g_free).clear();
+    VMS_HEAP(g_heap).assign(1, Obj{}); VMS_HEAP(g_free).clear(); heap_raw_rebuild();
     VMS_HEAP(g_gc_free_slots_vacant) = true;
     VMS_DIAG(g_exception_traces).clear();
     VMS_HEAP(g_array_payload_live) = VMS_HEAP(g_array_payload_peak) = VMS_HEAP(g_array_alloc_since_gc) = 0;

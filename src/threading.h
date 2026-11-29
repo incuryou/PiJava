@@ -234,6 +234,7 @@ static void refresh_thread(JavaThreadContext& t) {
 }
 static bool monitor_enter(int ref) {
     auto& t=current_context(); auto& m=VMS_EXEC(g_monitors)[ref];
+    if (ref > 0 && size_t(ref) < VMS_HEAP(g_heap).size()) { VMS_HEAP(g_heap)[ref].fast_monitor = &m; g_monitors_hwm = VMS_EXEC(g_monitors).size(); }
     if(m.try_enter(t))return true;
     t.state=ThreadState::Blocked; t.monitor=ref; t.restore_depth=1; t.reacquire=false;
     return false;

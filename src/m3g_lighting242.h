@@ -11,35 +11,57 @@ static Value* field(int cid,int key,const char* name,const char* desc){return m3
 static bool draw(int cid,const Input& in){
     if(!VMS_RS(g_m3g_mesh242_enabled))return false;
     auto fail=[](){++declines;return false;};
-    if(!exact_class(in.norm,"javax/microedition/m3g/VertexArray")||!exact_class(in.matrix,"javax/microedition/m3g/Transform")||
-       !exact_class(in.material,"javax/microedition/m3g/Material")||!exact_class(in.lights,"javax/microedition/m3g/M3GVector"))return fail();
+    if(!exact_tag(in.norm,m3g_texture238::TagVertexArray)||!exact_tag(in.matrix,m3g_texture238::TagTransform)||
+       !exact_tag(in.material,m3g_texture238::TagMaterial)||!exact_tag(in.lights,m3g_texture238::TagM3GVector))return fail();
     ArrayStorage* norms=nullptr;int nn,nc,nt;
     if(!vertex(in.norm,norms,nn,nc,nt)||nc!=3||in.offset<0)return fail();
     auto* tri=m3g_array(in.tris,"[I",size_t(in.offset)+3);auto* output=m3g_array(in.out,"[I",3);
     auto* eye=m3g_array(in.eye,"[F",0);auto* lp=m3g_array(in.positions,"[F",0);auto* ld=m3g_array(in.directions,"[F",0);
     if(!tri||!output||!eye||!lp||!ld||tri==output)return fail();
-    int idx[3],colors[3];for(int i=0;i<3;++i){idx[i]=tri->get(in.offset+i).i;colors[i]=output->get(i).i;
+    const uint8_t* tri_in=tri->int_bytes_for_read();
+    const uint8_t* out_in=output->int_bytes_for_read();
+    const uint8_t* eye_in=eye->float_bytes_for_read();
+    const uint8_t* lp_in=lp->float_bytes_for_read();
+    const uint8_t* ld_in=ld->float_bytes_for_read();
+    const uint8_t* norms_in=norms->fast_data();
+    int idx[3],colors[3];for(int i=0;i<3;++i){idx[i]=ArrayStorage::load_i32(tri_in,size_t(in.offset+i));colors[i]=ArrayStorage::load_i32(out_in,size_t(i));
         if(idx[i]<0||idx[i]>=nn||size_t(idx[i])*4+3>eye->size())return fail();}
     int tracking=0;if(!m3g_int(in.material,"tracking","Z",tracking))return fail();
     int vec=m3g_ref(in.lights,"elements","Ljava/util/Vector;"),ln=0;
-    if(!exact_class(vec,"java/util/Vector")||!m3g_int(vec,"elementCount","I",ln)||ln<0||ln>32)return fail();
+    if(!exact_tag(vec,m3g_texture238::TagVector)||!m3g_int(vec,"elementCount","I",ln)||ln<0||ln>32)return fail();
     // Do not bypass an outstanding synchronized Vector getter.
-    auto monitor=VMS_EXEC(g_monitors).find(vec);
-    if(monitor!=VMS_EXEC(g_monitors).end()&&monitor->second.depth>0&&monitor->second.owner!=&current_context())return fail();
+    if(!VMS_EXEC(g_monitors).empty()){
+        auto monitor=VMS_EXEC(g_monitors).find(vec);
+        if(monitor!=VMS_EXEC(g_monitors).end()&&monitor->second.depth>0&&monitor->second.owner!=&current_context())return fail();
+    }
     auto* lights=m3g_array(m3g_ref(vec,"elementData","[Ljava/lang/Object;"),"[Ljava/lang/Object;",ln);
     if(!lights||lp->size()<size_t(ln)*4||ld->size()<size_t(ln)*4)return fail();
     struct LightData {int mode;bool enabled;float r,g,b,pos[3],dir[3],constant,linear,quadratic,cutoff,exponent;};
     LightData ls[32];
-    for(int l=0;l<ln;++l){int ref=lights->get(l).ref,rendering=0,scope=0,color=0,bits=0;auto& d=ls[l];
+    for(int l=0;l<ln;++l){int ref=lights->get_ref_fast(size_t(l));auto& d=ls[l];
         if(!ref){d.enabled=false;continue;} // setLight(null) leaves an empty slot.
-        if(!exact_class(ref,"javax/microedition/m3g/Light")||!m3g_int(ref,"rendering","Z",rendering)||!m3g_int(ref,"scope","I",scope))return fail();
+        if(!exact_tag(ref,m3g_texture238::TagLight))return fail();
+        const Obj& lo=VMS_HEAP(g_heap)[ref];
+        auto& lsl=VMS_CL(g_classes)[lo.cls].m3g_light_slots;
+        if(lsl.last==-2){
+            auto slot=[&](const char* nm,const char* ds){auto* f=find_field(lo.cls,nm,ds);return f&&!f->is_static?f->slot:-1;};
+            lsl.rendering=slot("rendering","Z");lsl.scope=slot("scope","I");lsl.mode=slot("mode","I");
+            lsl.color=slot("color","I");lsl.intensity=slot("intensity","F");
+            lsl.constant=slot("constant","F");lsl.linear=slot("linear","F");lsl.quadratic=slot("quadratic","F");
+            lsl.cutoffCos=slot("cutoffCos","F");lsl.exponent=slot("exponent","F");
+            const auto bounds=std::minmax({lsl.rendering,lsl.scope,lsl.mode,lsl.color,lsl.intensity,lsl.constant,lsl.linear,lsl.quadratic,lsl.cutoffCos,lsl.exponent});
+            lsl.last=bounds.first<0?-1:bounds.second;
+        }
+        if(lsl.last<0||size_t(lsl.last)>=lo.fields.size())return fail();
+        const int rendering=lo.fields[lsl.rendering].i,scope=lo.fields[lsl.scope].i;
         d.enabled=rendering&&(scope&in.scope)!=0;if(!d.enabled)continue;
-        if(!m3g_int(ref,"mode","I",d.mode)||!m3g_int(ref,"color","I",color)||!m3g_int(ref,"intensity","F",bits))return fail();
-        float intensity=bits_f(bits);d.r=mul(mul(float((uint32_t(color)>>16)&255),0.003921569f),intensity);
+        d.mode=lo.fields[lsl.mode].i;const int color=lo.fields[lsl.color].i;
+        float intensity=bits_f(lo.fields[lsl.intensity].i);d.r=mul(mul(float((uint32_t(color)>>16)&255),0.003921569f),intensity);
         d.g=mul(mul(float((uint32_t(color)>>8)&255),0.003921569f),intensity);d.b=mul(mul(float(uint32_t(color)&255),0.003921569f),intensity);
-        for(int j=0;j<3;++j){d.pos[j]=get(lp,4*l+j);d.dir[j]=get(ld,4*l+j);}
-        const char* names[]={"constant","linear","quadratic","cutoffCos","exponent"};float* outs[]={&d.constant,&d.linear,&d.quadratic,&d.cutoff,&d.exponent};
-        for(int j=0;j<5;++j){if(!m3g_int(ref,names[j],"F",bits))return fail();*outs[j]=bits_f(bits);}
+        for(int j=0;j<3;++j){d.pos[j]=ArrayStorage::load_f32(lp_in,size_t(4*l+j));d.dir[j]=ArrayStorage::load_f32(ld_in,size_t(4*l+j));}
+        d.constant=bits_f(lo.fields[lsl.constant].i);d.linear=bits_f(lo.fields[lsl.linear].i);
+        d.quadratic=bits_f(lo.fields[lsl.quadratic].i);d.cutoff=bits_f(lo.fields[lsl.cutoffCos].i);
+        d.exponent=bits_f(lo.fields[lsl.exponent].i);
     }
     const char* names[]={"maR","mdR","msR","meR","maG","mdG","msG","meG","maB","mdB","msB","meB","shininess"};
     Value* scalars[13];float material[13];
@@ -49,18 +71,23 @@ static bool draw(int cid,const Input& in){
     auto* ne=nv?m3g_array(nv->ref,"[F",4):nullptr;auto* ve=vv?m3g_array(vv->ref,"[F",4):nullptr;auto* mat=mv?m3g_array(mv->ref,"[F",16):nullptr;
     if(!ne||!ve||!mat||ne==ve||ne==mat||ve==mat||ne==eye||ve==eye||mat==eye||ne==lp||ve==lp||mat==lp||ne==ld||ve==ld||mat==ld)return fail();
     float m[16];if(!m3g_read_matrix(in.matrix,m))return fail();
-    float normal[3]={get(ne,0),get(ne,1),get(ne,2)},vEye[3]={get(ve,0),get(ve,1),get(ve,2)};
+    const uint8_t* ne_in=ne->float_bytes_for_read();const uint8_t* ve_in=ve->float_bytes_for_read();
+    float normal[3]={ArrayStorage::load_f32(ne_in,0),ArrayStorage::load_f32(ne_in,1),ArrayStorage::load_f32(ne_in,2)};
+    float vEye[3]={ArrayStorage::load_f32(ve_in,0),ArrayStorage::load_f32(ve_in,1),ArrayStorage::load_f32(ve_in,2)};
     uint64_t done=0,visits=0;
     // PolygonMode.SHADE_FLAT = 164; the original uses vertex 2, not vertex 0.
     for(int v=in.shade==164?2:0;v<=2;++v){
         if(in.shade!=164){bool reused=false;for(int j=0;j<3;++j)if(idx[v]==in.prev[j]){colors[v]=in.colors[j];reused=true;break;}if(reused)continue;}
         if(tracking){uint32_t color=uint32_t(colors[v]);lightAlpha=int(color>>24);for(int j=0;j<3;++j){float c=mul(float((color>>(16-8*j))&255),0.003921569f);material[4*j]=material[4*j+1]=c;}}
-        float src[3];for(int j=0;j<3;++j)src[j]=mul(float(norms->get(size_t(idx[v])*3+j).i),nt==1?0.007874016f:3.051851E-5f);
+        float src[3];
+        const size_t noff=size_t(idx[v])*3;
+        if(nt==1)for(int j=0;j<3;++j)src[j]=mul(float(ArrayStorage::load_i8(norms_in,noff+j)),0.007874016f);
+        else for(int j=0;j<3;++j)src[j]=mul(float(ArrayStorage::load_i16(norms_in,noff+j)),3.051851E-5f);
         for(int j=0;j<3;++j)normal[j]=dot(m[j*4],src[0],m[j*4+1],src[1],m[j*4+2],src[2]);
         float length=dot(normal[0],normal[0],normal[1],normal[1],normal[2],normal[2]);
         if(length>1.0e-30f){float inv=invsqrt(length,true);for(int j=0;j<3;++j)normal[j]=mul(normal[j],inv);}else{normal[0]=normal[1]=0.0f;normal[2]=1.0f;}
         if(in.flip)for(float& x:normal)x=-x;
-        for(int j=0;j<3;++j)vEye[j]=get(eye,size_t(idx[v])*4+j);
+        for(int j=0;j<3;++j)vEye[j]=ArrayStorage::load_f32(eye_in,size_t(idx[v])*4+j);
         float rgb[3]={material[3],material[7],material[11]},view[3]={0,0,1};
         if(in.local){for(int j=0;j<3;++j)view[j]=-vEye[j];float len=invsqrt(dot(view[0],view[0],view[1],view[1],view[2],view[2]),true);
             if(len>0.0001f)for(float& x:view)x=mul(x,len);}
@@ -92,8 +119,12 @@ static bool draw(int cid,const Input& in){
         if(in.shade==164){colors[0]=colors[1]=colors[v];break;}
     }
     // Single commit after validation/computation; no intermediate Java state.
-    for(int j=0;j<3;++j){output->set(j,Value::of_i(colors[j]));put(ne,j,normal[j]);put(ve,j,vEye[j]);}
-    for(int j=0;j<16;++j)put(mat,j,m[j]);for(int j=0;j<13;++j)*scalars[j]=Value::of_i(f_bits(material[j]));*alpha=Value::of_i(lightAlpha);
+    uint8_t* out_b=output->int_bytes_for_write();
+    uint8_t* ne_b=ne->float_bytes_for_write();
+    uint8_t* ve_b=ve->float_bytes_for_write();
+    for(int j=0;j<3;++j){ArrayStorage::store_i32(out_b,size_t(j),colors[j]);ArrayStorage::store_f32(ne_b,size_t(j),normal[j]);ArrayStorage::store_f32(ve_b,size_t(j),vEye[j]);}
+    std::memcpy(mat->float_bytes_for_write(),m,sizeof(m));
+    for(int j=0;j<13;++j)*scalars[j]=Value::of_i(f_bits(material[j]));*alpha=Value::of_i(lightAlpha);
     ++calls;vertices+=done;light_visits+=visits;return true;
 }
 static void report(){log_line("M3GLIGHT schema=1 enabled="+std::to_string(VMS_RS(g_m3g_mesh242_enabled))+" calls="+std::to_string(calls)+" vertices="+std::to_string(vertices)+" light_visits="+std::to_string(light_visits)+" declines="+std::to_string(declines)+" max_vertices=3 max_lights=32 scope=process_cumulative");}

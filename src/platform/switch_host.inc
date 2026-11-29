@@ -1346,6 +1346,7 @@ static std::string instant_state_path(const std::string& jar) {
 static void refresh_saved_mark(const std::string&) {
     g_saved_marks.refresh("sdmc:/switch/j2me/state");
     g_menu_name_ui.catalog.invalidate_saved();
+    g_title_service.clear_hash_seen();
 }
 #include "../instant_state.inc"
 static void draw_menu(const std::vector<Entry>& items, int sel, const std::string& status) {
@@ -1365,8 +1366,15 @@ static void draw_menu(const std::vector<Entry>& items, int sel, const std::strin
     }
     if (VMS_PLAT(g_menu_selected) != g_menu_name_ui.last_sel) { g_menu_name_ui.last_sel = VMS_PLAT(g_menu_selected); g_menu_name_ui.scroll_t0 = monotonic_ms(); }
     menu_stall::main(menu_stall::Stage::Page);
+    std::vector<std::string> need_hashes;
     catalog.prepare_page(VMS_PLAT(g_menu_paths), VMS_PLAT(g_menu_saved), VMS_PLAT(g_menu_selected), host_menu::visible_rows,
-                         [](const std::string& path){return g_saved_marks.verified(path,g_speed_keys);});
+                         [&](const std::string& path){
+                             bool need = false;
+                             const bool ok = g_saved_marks.verified(path, g_speed_keys, &need);
+                             if (need) need_hashes.push_back(path);
+                             return ok;
+                         });
+    if (!need_hashes.empty() && g_title_worker_available) g_title_service.request_hashes(need_hashes);
     prepare_history_page(items,selected,monotonic_ms());
 
     menu_stall::main(menu_stall::Stage::Titles);refresh_visible_titles();
@@ -1481,6 +1489,22 @@ static void poll_menu_name(std::vector<Entry>& items,int& sel) {
         bool visible_icons=false;
         if(g_title_service.poll_icons(&visible_icons))queue_menu_pack_refresh(monotonic_ms());
         changed=changed||visible_icons;
+        for(const auto& hr:g_title_service.poll_hashes(8)){
+            speed_keys::install(g_speed_keys,hr.path,hr.size,hr.mtime,hr.sha);
+            g_speed_keys.cache_dirty=true;
+            g_saved_marks.bind(hr.path,hr.sha);
+            const auto found=g_title_indices.find(hr.path);
+            if(found!=g_title_indices.end()&&found->second<VMS_PLAT(g_menu_saved).size()){
+                const size_t idx=found->second;
+                const uint8_t next_mark=g_saved_marks.verified(hr.path,g_speed_keys)?1:0;
+                if(idx<catalog.saved_known.size())catalog.saved_known[idx]=1;
+                if(VMS_PLAT(g_menu_saved)[idx]!=next_mark){
+                    VMS_PLAT(g_menu_saved)[idx]=next_mark;
+                    const size_t first=size_t(std::max(0,sel))/host_menu::visible_rows*host_menu::visible_rows;
+                    if(idx>=first&&idx<first+host_menu::visible_rows)changed=true;
+                }
+            }
+        }
         if(was_empty&&!items.empty())draw_menu(items,sel,VMS_PLAT(g_menu_status));
         // Coalesced results can drop old notifications. Recheck only this
         // page, including after the selected row was populated from RAM.
@@ -2023,7 +2047,13 @@ static bool update_keymap_editor(u64 down,u64 held,bool focus_paused) {
         }
         bool audio_pending=false;
         const bool ok=sheet_save_instant_state(VMS_PLAT(g_launched_path),&audio_pending);
-        refresh_saved_mark(VMS_PLAT(g_launched_path));
+        if(ok&&g_speed_keys.cache_dirty)speed_keys::save_cache(g_speed_keys);
+        if(ok && api_state_envelope::fingerprint(VMS_PLAT(g_rms_suite))) {
+            g_saved_marks.note_saved_identity(VMS_PLAT(g_launched_path),VMS_PLAT(g_rms_suite));
+            g_menu_name_ui.catalog.invalidate_saved();
+        } else {
+            refresh_saved_mark(VMS_PLAT(g_launched_path));
+        }
         g_keymap_editor.save_note=audio_pending?"音频事件待处理，请返回游戏后重试":ok?"已保存即时存档":"即时存档失败";
         g_keymap_editor.save_note_error=!ok&&!audio_pending;g_keymap_editor.save_note_neutral=audio_pending;
         log_line("L3MENU save_instant ok="+std::to_string(ok)+" audio_pending="+std::to_string(audio_pending));

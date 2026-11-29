@@ -31,6 +31,10 @@ static bool m3g_clear_to_target(int g,int background,int image,bool imageTarget)
     int64_t left=std::max<int64_t>(l,-originX),right=std::min<int64_t>(r,int64_t(cw)-originX);
     int64_t top=std::max<int64_t>(t,-originY),bottom=std::min<int64_t>(b,int64_t(ch)-originY);
     ++VMS_RS(g_m3g_native_backgrounds);if(left>=right||top>=bottom)return true;
+    const uint8_t* src_b=source->int_bytes_for_read();
+    uint8_t* dst_b=dest->int_bytes_for_write();
+    if(!src_b||!dst_b)return false;
+    uint64_t written=0;
     for(int y=int(top);y<int(bottom);++y) {
         int32_t cy=int32_t((uint32_t(cropy)<<16)+uint32_t(y)*uint32_t(sy));
         int32_t cx=int32_t((uint32_t(cropx)<<16)+uint32_t(left)*uint32_t(sx));
@@ -39,15 +43,16 @@ static bool m3g_clear_to_target(int g,int background,int image,bool imageTarget)
             int tx=cx>>16;
             if((modex==32&&(tx<0||tx>=iw))||(modey==32&&(ty<0||ty>=ih)))continue;
             int xx=m3g_wrap(tx,iw,modex==33),yy=m3g_wrap(ty,ih,modey==33);
-            uint32_t pixel=source->get(size_t(yy)*iw+xx).i;
+            uint32_t pixel=ArrayStorage::load_u32(src_b,size_t(yy)*iw+xx);
             if(hints&4) {
                 int amount=(((x^y)&1)<<3)|((y&1)<<2)|(((x^y)&2)<<1)|((y&2)>>1),c[4];m3g_unpack(pixel,c);
                 for(int k=1;k<4;++k)c[k]=std::min(255,c[k]+amount);
                 pixel=m3g_pack(c);
             }
-            dest->set(size_t(originY+y)*cw+size_t(originX+x),Value::of_i(int32_t(pixel)));++VMS_RS(g_m3g_native_background_pixels);
+            ArrayStorage::store_u32(dst_b,size_t(originY+y)*cw+size_t(originX+x),pixel);++written;
         }
     }
+    VMS_RS(g_m3g_native_background_pixels)+=written;
     return true;
 }
 static bool m3g_sort_front_to_back(int array,int count) {

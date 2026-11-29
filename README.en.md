@@ -2,63 +2,49 @@
 
 <img src="assets/icon.png" width="128" alt="Pi Java emulator icon">
 
-**A J2ME / MIDP emulator for Nintendo Switch homebrew environments.**
+Pi Java is a J2ME / MIDP emulator for Nintendo Switch homebrew. It runs Java mobile game JARs with instant snapshots, per-game controls and display settings, and selected M3G, MascotCapsule Micro3D, and vendor APIs.
 
-[Download current source](https://github.com/incuryou/PiJava/archive/refs/heads/main.zip) · [中文](README.md) · [Build](docs/BUILDING.md) · [Usage](docs/USAGE.md) · [Third-party licenses](THIRD_PARTY.md)
+[Latest release](https://github.com/incuryou/PiJava/releases/tag/v0.2.130-R53-fix) · [中文](README.md) · [Usage](docs/USAGE.md) · [Build](docs/BUILDING.md) · [Project status](docs/STATUS.md)
 
-The current source is **0.2.130 R51**, with build ID `0.2.130-R51-Fixes`, NACP version `130-R51-Fix`, and title ID `05004A324D450000`.
+## Download and play
 
-## 0.2.130 R51
+**0.2.130-R53-fix** provides a Switch GPU NRO, a standalone NSP, and a public source archive. Open the NRO from the Homebrew Menu, or launch the installed NSP. The NSP keeps title ID `05004A324D450000`. [Download R53-fix](https://github.com/incuryou/PiJava/releases/tag/v0.2.130-R53-fix)
 
-- Speeds up row-wise ARGB transfers and avoids repeated lookups in the region JIT.
-- Fixes an extra wait after closing the L3 menu and repeated early wakeups within a single presentation cycle in Native mode.
-- Improves short-array reuse, FPS overlay updates, and Switch audio queue refill.
+1. Put game JARs you may use in `switch/j2me/games/` on the SD card.
+2. Press **A** to start a game, **X** to resume its snapshot, **Y** to switch between favorites and all games, **−** to toggle a favorite, and **+** for more options.
+3. In a game, press **L3** for the menu and use **L / R** to switch between save and exit, per-game settings, controls, and the integer editor.
+4. Instant snapshots are stored in `switch/j2me/state/`. Resume with the JAR that matches the snapshot. Chapter import copies in-game RMS data. After importing, start the target game with **A**. [Usage details in Chinese](docs/USAGE.md)
 
-The handoff includes Linux replay, Cortex-A57 QEMU, and GPU and CPU-only Switch build results. Physical Switch performance and audio still need on-device testing. [R51 notes in Chinese](docs/R51.md)
+## R53-fix
 
-## Fit41-menu7 (historical)
+- The build derives the API fingerprint and M3G class hashes from the same Java compiler output. `--frozen-java` verifies and reuses the bundled classes.
+- The restore path accepts compatible older snapshots and checks saved execution frames before applying state.
+- Four older game snapshots restored and resumed drawing in the Windows host VM. A Fit22 fixture also passed restore, resave, and restore again. The Switch NRO and NSP passed build and package-content checks. Physical Switch testing remains pending. [Release and validation notes in Chinese](docs/R53-fix.md)
 
-Ten-row game lists, favorites, search and Chinese aliases; an in-game integer search/editor; Micro3D/M3G compatibility work; native image/presentation workers and conservative busy-wait handling. See the [feature and validation notes](docs/FIT41.md). Host tests and content checks do not establish physical Switch performance or guaranteed 60 FPS.
+## Features
 
-## Fit30 (historical)
+- Favorites, search, aliases, sorting, and play history. An alias changes the display name while saves continue to use the JAR identity.
+- Per-game display masks, filters, rotation, speed targets, frame-rate display, and control mapping.
+- Five deko3d display filters with CPU fallback. The dedicated M3G GPU path depends on the configuration and game.
+- Canvas and GameCanvas, 2D graphics and text, selected 3D APIs, MIDI and WAV, and FFmpeg-based compressed audio.
+- Native, 30, and 60 speed settings. Actual frame rates depend on the game and scene. [Architecture and roadmap](docs/ROADMAP.md)
 
-- Bounded fusion of two generic read-only getter shapes reduces interpreter preparation while preserving operation budgets and exception fallback.
-- Slow-paint reports now associate CPU time and observed waits with the same selected paint. Game-requested waits and clock policy are unchanged.
-- Earlier Graphics query shortcuts, standard stream field-slot caching, and full-ellipse rendering improvements remain included.
-- The controlled original sprite replay used about 1.6% less calling-thread CPU at the median. This is not a physical Switch or whole-game FPS claim.
-
-See [the Fit30 validation report](docs/FIT30.md). Host validation and package-content checks passed; they do not establish full-game compatibility or guaranteed 60 FPS.
-
-## Screenshots
-
-The two masked views below are extracted from a user-provided video at 76.131 and 214.554 seconds. Its build version is unverified; these are interface examples, not Fit30 device-performance evidence.
-
-![Runtime with mask 1](docs/screenshots/fit30/video-mask-01.png)
-![Runtime with mask 2](docs/screenshots/fit30/video-mask-02.png)
-
-These game-only images are Fit30 host VM replays, not physical Switch captures:
-
-| Spider-Man | Assassin's Creed Brotherhood | Biohazard Thriller 2 |
-|---|---|---|
-| ![Spider-Man](docs/screenshots/fit30/spider-host.png) | ![Assassin](docs/screenshots/fit30/assassin-host.png) | ![Biohazard2](docs/screenshots/fit30/biohazard2-host.png) |
-
-## Features and scope
-
-- Load authorized JARs from `SD:/switch/j2me/games/`.
-- MIDlet lifecycle, Canvas/GameCanvas, 2D graphics and text, with selected vendor and 3D APIs.
-- Per-game controls, phone/controller masks, RMS, J2S5 snapshots and explicit cross-chapter RMS copying.
-- MIDI/WAV and FFmpeg-based compressed audio decoding.
-- Native/30/60 speed targets and five GPU display filters through deko3d; a recoverable CPU fallback remains available.
-
-The Java VM remains cooperatively scheduled. Host workers handle audio, GC tracing and selected pixel preparation; this does not mean multiple Java interpreters run the game in parallel or that all 3D rendering is hardware accelerated.
-
-## Build and downloads
+## Build from source
 
 ```sh
-bash BUILD-R6-DESKTOP.sh
-DEVKITPRO=/opt/devkitpro bash BUILD-R6-DESKTOP.sh --switch
+DEVKITPRO=/opt/devkitpro python3 -B tools/build.py --switch --frozen-java
 ```
 
-The R51 build scripts use the switches from the handoff. The historical Fit41-menu7 release provides an NRO and a standalone NSP. [Build instructions](docs/BUILDING.md) · [Fit41-menu7 downloads](https://github.com/incuryou/PiJava/releases/tag/v0.2.114-keyui7-gpuf5-fit41-menu7)
+The GPU build uses devkitA64, libnx, Switch portlibs and tools, deko3d, and UAM. For a Java rebuild, supply JDK 17 and omit `--frozen-java`. [Build and package verification](docs/BUILDING.md)
 
-Project code is GPL-3.0-or-later. Preserve third-party notices and licenses in [LICENSE](LICENSE), [NOTICE.md](NOTICE.md), [THIRD_PARTY.md](THIRD_PARTY.md) and [dependency sources](docs/DEPENDENCY-SOURCES.md). Contributions: [CONTRIBUTING.md](CONTRIBUTING.md). This project is not affiliated with Nintendo or Nokia.
+## Previews and earlier releases
+
+| Fit41 launcher | Fit41 more options |
+|---|---|
+| ![Fit41 host launcher preview](docs/screenshots/fit41/main-menu.png) | ![Fit41 host more options preview](docs/screenshots/fit41/more-settings.png) |
+
+The images are Fit41 host UI previews. [Fit30 replay and video image provenance](docs/screenshots/fit30/README.md)
+
+[R51](docs/R51.md) · [Fit41-menu7](docs/FIT41.md) · [Fit30](docs/FIT30.md) · [KeyUI6 / GPUF5 / Save1](https://github.com/incuryou/PiJava/releases/tag/v0.2.114-keyui6-gpuf5-save1) · [All releases](https://github.com/incuryou/PiJava/releases)
+
+Project-owned code is GPL-3.0-or-later. Third-party code, fonts, and artwork retain their original terms. [License](LICENSE) · [Third-party notices](THIRD_PARTY.md) · [Dependency sources](docs/DEPENDENCY-SOURCES.md) · [Contributing](CONTRIBUTING.md)

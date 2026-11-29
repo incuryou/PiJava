@@ -67,13 +67,32 @@ struct SavState {
 
 struct BinW {
     std::string b;
+    void reserve(size_t n) { b.reserve(n); }
     void u8(uint8_t v) { b.push_back(char(v)); }
-    void u32(uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(char((v >> (8 * i)) & 255)); }
+    void u32(uint32_t v) {
+        char tmp[4] = { char(v & 255), char((v >> 8) & 255), char((v >> 16) & 255), char((v >> 24) & 255) };
+        b.append(tmp, 4);
+    }
     void i32(int32_t v) { u32(uint32_t(v)); }
-    void i64(int64_t v) { uint64_t u = uint64_t(v); for (int i = 0; i < 8; ++i) b.push_back(char((u >> (8 * i)) & 255)); }
-    void str(const std::string& s) { u32(uint32_t(s.size())); b.append(s); }
+    void i64(int64_t v) {
+        uint64_t u = uint64_t(v);
+        char tmp[8];
+        for (int i = 0; i < 8; ++i) tmp[i] = char((u >> (8 * i)) & 255);
+        b.append(tmp, 8);
+    }
+    void str(const std::string& s) { u32(uint32_t(s.size())); if (!s.empty()) b.append(s); }
     void raw(const uint8_t* p, size_t n) { u32(uint32_t(n)); if (n) b.append(reinterpret_cast<const char*>(p), n); }
-    void val(const SavValue& v) { i32(v.i); i32(v.ref); i64(v.l); u8(v.is_long); }
+    void val_raw(int32_t vi, int32_t vref, int64_t vl, uint8_t vis_long) {
+        uint32_t ui = uint32_t(vi), ur = uint32_t(vref);
+        uint64_t ul = uint64_t(vl);
+        char tmp[17];
+        tmp[0] = char(ui & 255); tmp[1] = char((ui >> 8) & 255); tmp[2] = char((ui >> 16) & 255); tmp[3] = char((ui >> 24) & 255);
+        tmp[4] = char(ur & 255); tmp[5] = char((ur >> 8) & 255); tmp[6] = char((ur >> 16) & 255); tmp[7] = char((ur >> 24) & 255);
+        for (int i = 0; i < 8; ++i) tmp[8 + i] = char((ul >> (8 * i)) & 255);
+        tmp[16] = char(vis_long);
+        b.append(tmp, 17);
+    }
+    void val(const SavValue& v) { val_raw(v.i, v.ref, v.l, v.is_long); }
     void vals(const std::vector<SavValue>& xs) { u32(uint32_t(xs.size())); for (auto& v : xs) val(v); }
 };
 struct BinR {
@@ -85,6 +104,17 @@ struct BinR {
     int64_t i64() { if (!need(8)) return 0; uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= uint64_t(p[i]) << (8 * i); p += 8; return int64_t(v); }
     std::string str() { uint32_t n = u32(); if (!need(n)) return {}; std::string s(reinterpret_cast<const char*>(p), n); p += n; return s; }
     std::vector<uint8_t> raw() { uint32_t n = u32(); if (!need(n)) return {}; std::vector<uint8_t> s(p, p + n); p += n; return s; }
+    uint32_t skip_str() { uint32_t n = u32(); if (!need(n)) return 0; p += n; return n; }
+    uint32_t skip_raw() { uint32_t n = u32(); if (!need(n)) return 0; p += n; return n; }
+    bool skip_bytes(size_t n) { if (!need(n)) return false; p += n; return true; }
+    void skip_vals() {
+        uint32_t n = u32();
+        if (n > 10000000 || !need(size_t(n) * 17)) { ok = false; return; }
+        for (uint32_t i = 0; i < n; ++i) {
+            if (p[16] > 1) { ok = false; return; }
+            p += 17;
+        }
+    }
     uint32_t count(uint32_t limit, size_t minimum) {
         uint32_t n = u32();
         if (n > limit || (minimum && n > size_t(e - p) / minimum)) { ok = false; return 0; }
@@ -183,10 +213,10 @@ inline bool encode_state(const SavState& s, std::string& out) {
     }
     out.swap(w.b); return true;
 }
-inline bool decode_state_payload(const std::string& bytes, SavState& out) {
-    if (bytes.compare(0,4,"J2S5") != 0) return false;
+inline bool decode_state_payload(const char* data, size_t size, SavState& out) {
+    if (!data || size < 4 || std::memcmp(data, "J2S5", 4) != 0) return false;
     SavState s;
-    BinR r{reinterpret_cast<const uint8_t*>(bytes.data()) + 4, reinterpret_cast<const uint8_t*>(bytes.data()) + bytes.size()};
+    BinR r{reinterpret_cast<const uint8_t*>(data) + 4, reinterpret_cast<const uint8_t*>(data) + size};
     s.jar = r.str();
     s.game_millis=r.i64(); s.clock_scale=double(r.i64())/1000000;
     if(s.game_millis<0 || s.game_millis>INT64_MAX/1000 || s.clock_scale<1 || s.clock_scale>16)return false;
@@ -251,6 +281,210 @@ inline bool decode_state_payload(const std::string& bytes, SavState& out) {
     }
     if (!r.ok || r.p != r.e) return false;
     out = std::move(s);
+    return true;
+}
+inline bool decode_state_payload(const std::string& bytes, SavState& out) {
+    return decode_state_payload(bytes.data(), bytes.size(), out);
+}
+
+struct InspectSummary {
+    std::string rms;
+    bool display_roots_ok = false;
+    bool api_frames_ok = true;
+    bool api_classes_ok = true;
+};
+
+// Zero-allocation streaming validator for J2S5 payloads (used by ownership checks
+// when SavState is not needed). Mirrors decode_state_payload + finished-thread
+// compaction checks + sav_display_roots + optional API compatibility.
+template <typename FrameUnsafeFn, typename ClassUnsafeFn>
+inline bool inspect_state_payload(const char* data, size_t size, int terminated_state_value,
+                                  bool check_api, FrameUnsafeFn&& frame_unsafe, ClassUnsafeFn&& class_unsafe,
+                                  InspectSummary& out) {
+    out = InspectSummary{};
+    if (!data || size < 4 || std::memcmp(data, "J2S5", 4) != 0) return false;
+    BinR r{reinterpret_cast<const uint8_t*>(data) + 4, reinterpret_cast<const uint8_t*>(data) + size};
+    r.skip_str(); // jar
+    const int64_t game_millis = r.i64();
+    const double clock_scale = double(r.i64()) / 1000000.0;
+    if (!r.ok || game_millis < 0 || game_millis > INT64_MAX / 1000 || clock_scale < 1.0 || clock_scale > 16.0) return false;
+
+    const uint32_t nheap = r.count(2000000, 41);
+    if (!r.ok) return false;
+    std::vector<uint8_t> root_eligible(nheap, 0);
+    for (uint32_t i = 0; i < nheap && r.ok; ++i) {
+        const uint32_t cls_len = r.skip_str();
+        r.skip_vals();
+        r.skip_str(); // text
+        r.skip_str(); // array_desc
+        const bool is_arr = r.u8() != 0;
+        r.u32();      // array_length
+        r.skip_raw(); // array_data
+        r.skip_raw(); // pixels
+        r.skip_raw(); // alpha
+        r.skip_bytes(8); // width, height
+        if (cls_len > 0 && !is_arr) root_eligible[i] = 1;
+    }
+    if (!r.ok) return false;
+
+    const uint32_t nfree = r.count(2000000, 4);
+    if (!r.ok || !r.skip_bytes(size_t(nfree) * 4)) return false;
+
+    const uint32_t nclass = r.count(100000, 16);
+    if (!r.ok) return false;
+    std::vector<int> class_init_owners;
+    class_init_owners.reserve(nclass);
+    for (uint32_t i = 0; i < nclass && r.ok; ++i) {
+        if (check_api && out.api_classes_ok) out.api_classes_ok = !class_unsafe(r.str());
+        else r.skip_str(); // name
+        r.skip_str(); // instance_schema
+        r.skip_str(); // static_schema
+        r.skip_bytes(8); // init_state, init_error
+        class_init_owners.push_back(r.i32());
+        r.skip_vals(); // statics
+    }
+    if (!r.ok) return false;
+
+    auto inspect_frame = [&]() {
+        if (check_api) {
+            const std::string fcls = r.str();
+            const std::string fname = r.str();
+            const std::string fdesc = r.str();
+            r.u8(); // stub
+            const int fpc = r.i32();
+            const int fop_pc = r.i32();
+            r.i32(); // sync_monitor
+            r.skip_str(); // init_class
+            r.skip_bytes(4); // flags
+            const SavValue c = r.val(); (void)c;
+            r.skip_vals(); // locals
+            r.skip_vals(); // stack
+            if (r.ok && out.api_frames_ok && frame_unsafe(fcls, fname, fdesc, fpc, fop_pc)) {
+                out.api_frames_ok = false;
+            }
+        } else {
+            r.skip_str(); r.skip_str(); r.skip_str();
+            r.skip_bytes(13); // stub(1) + pc(4) + op_pc(4) + sync_monitor(4)
+            r.skip_str(); // init_class
+            r.skip_bytes(4); // flags
+            const SavValue c = r.val(); (void)c;
+            r.skip_vals(); // locals
+            r.skip_vals(); // stack
+        }
+    };
+
+    auto inspect_thread = [&](bool is_worker, bool& is_terminated_valid) {
+        is_terminated_valid = false;
+        const int tref = r.i32();
+        const int tstate = r.i32();
+        const uint8_t has_wake = r.u8(); r.skip_bytes(8);
+        r.skip_bytes(18); // has_sample(1)+sample_delta(8)+has_wake_us(1)+wake_us_delta(8)
+        r.i32(); // sleep_request
+        const int tmon = r.i32();
+        const int trestore = r.i32();
+        const int tjoin = r.i32();
+        const int tunhandled = r.i32();
+        const uint32_t wait_len = r.skip_str();
+        const uint8_t treacq = r.u8();
+        const uint8_t tintr = r.u8();
+        const uint8_t tbegun = r.u8();
+        const uint32_t nf = r.count(100000, 43);
+        for (uint32_t k = 0; k < nf && r.ok; ++k) inspect_frame();
+        if (!r.ok) return true;
+        if (is_worker && tstate == terminated_state_value) {
+            if (!tbegun || nf != 0 || tmon != 0 || tjoin != 0 || trestore < 0 ||
+                treacq != 0 || tintr != 0 || has_wake != 0 || wait_len != 0 ||
+                tref <= 0 || size_t(tref) >= nheap || tunhandled < 0 || size_t(tunhandled) >= nheap) {
+                return false;
+            }
+            is_terminated_valid = true;
+        }
+        return true;
+    };
+
+    const bool has_main = r.u8() != 0;
+    if (has_main) {
+        bool dummy = false;
+        if (!inspect_thread(false, dummy) || !r.ok) return false;
+    }
+    const uint32_t nthread = r.count(100000, 64);
+    if (!r.ok) return false;
+    std::vector<int> ids(size_t(nthread) + 1, -1);
+    ids[0] = 0;
+    size_t kept = 0, removed = 0;
+    for (uint32_t i = 0; i < nthread && r.ok; ++i) {
+        bool term = false;
+        if (!inspect_thread(true, term) || !r.ok) return false;
+        if (term) ++removed;
+        else ids[size_t(i) + 1] = int(++kept);
+    }
+    if (!r.ok) return false;
+    auto retained = [&](int id, bool optional) {
+        return (optional && id == -1) || (id >= 0 && size_t(id) < ids.size() && ids[size_t(id)] >= 0);
+    };
+    if (removed) {
+        for (int owner : class_init_owners) if (!retained(owner, true)) return false;
+    }
+
+    const uint32_t nmon = r.count(2000000, 16);
+    if (!r.ok) return false;
+    for (uint32_t i = 0; i < nmon && r.ok; ++i) {
+        r.i32(); // ref
+        const int owner = r.i32();
+        r.i32(); // depth
+        if (removed && !retained(owner, true)) return false;
+        const uint32_t nw = r.count(100000, 4);
+        if (!r.ok) return false;
+        if (removed) {
+            for (uint32_t k = 0; k < nw && r.ok; ++k) if (!retained(r.i32(), false)) return false;
+        } else if (!r.skip_bytes(size_t(nw) * 4)) {
+            return false;
+        }
+    }
+    if (!r.ok) return false;
+
+    const uint32_t nco = r.count(2000000, 8);
+    if (!r.ok) return false;
+    for (uint32_t i = 0; i < nco && r.ok; ++i) { r.skip_str(); r.skip_bytes(4); }
+    for (int p = 0; p < 5 && r.ok; ++p) {
+        const uint32_t np = r.count(2000000, 8);
+        if (!r.ok || !r.skip_bytes(size_t(np) * 8)) return false;
+    }
+    const uint32_t nclip = r.count(2000000, 21);
+    if (!r.ok || !r.skip_bytes(size_t(nclip) * 21)) return false;
+
+    const int midlet = r.i32();
+    const int current = r.i32();
+    const int display = r.i32();
+    const int shown = r.i32();
+    const int alert_return = r.i32();
+    r.skip_bytes(17); // has_alert(1) + alert_deadline_delta(8) + alert_remaining(8)
+    out.rms = r.str();
+    r.skip_raw(); // fb
+    const uint32_t nserial = r.count(2000000, 4);
+    if (!r.ok || !r.skip_bytes(size_t(nserial) * 4)) return false;
+
+    const uint32_t naudio = r.u32();
+    if (!r.ok || naudio > 64) return false;
+    for (uint32_t i = 0; i < naudio && r.ok; ++i) {
+        if (!r.skip_bytes(37)) return false; // 5*i32 + i64 + u8 + u32 + i32
+        const uint32_t pcm_bytes = r.skip_raw();
+        if (!r.ok || (pcm_bytes & 1u) != 0) return false;
+        const uint32_t ne = r.count(100000, 19);
+        if (!r.ok || !r.skip_bytes(size_t(ne) * 19)) return false;
+    }
+    if (!r.ok || r.p != r.e) return false;
+
+    bool roots_ok = (midlet > 0 && current > 0);
+    if (roots_ok) {
+        for (int ref : {midlet, current, display, shown, alert_return}) {
+            if (ref && (ref < 0 || size_t(ref) >= nheap || !root_eligible[size_t(ref)])) {
+                roots_ok = false;
+                break;
+            }
+        }
+    }
+    out.display_roots_ok = roots_ok;
     return true;
 }
 

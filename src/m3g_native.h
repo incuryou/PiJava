@@ -123,13 +123,26 @@ static bool m3g_draw_triangle(int g,int tri,int appearance,int defColor,bool has
     for(int j=0;j<count;++j){command.textures[size_t(j)]=tex[j];texture_sources[size_t(j)]=tex[j].pixels;}
     if(m3g_raster::cpu_capture&&m3g_raster::cpu_capture(g,command,pixels,depths,texture_sources))return true;
     struct DirectIO {
-        ArrayStorage *pixels,*depths;const std::array<ArrayStorage*,4>& textures;
-        uint32_t color(size_t i)const{return uint32_t(pixels->get(i).i);}
-        void color(size_t i,uint32_t v){pixels->set(i,Value::of_i(int32_t(v)));}
-        int depth(size_t i)const{return depths->get(i).i;}
-        void depth(size_t i,int v){depths->set(i,Value::of_i(v));}
-        uint32_t texture(int unit,size_t i)const{return uint32_t(textures[size_t(unit)]->get(i).i);}
-    } io{pixels,depths,texture_sources};
+        ArrayStorage *pixels,*depths;
+        const uint8_t *pix_in,*dep_in;
+        uint8_t *pix_out,*dep_out;
+        std::array<const uint8_t*,4> tex_in;
+        uint32_t color(size_t i)const{return ArrayStorage::load_u32(pix_in,i);}
+        void color(size_t i,uint32_t v){
+            if(!pix_out)pix_out=pixels->int_bytes_for_write();
+            ArrayStorage::store_u32(pix_out,i,v);
+        }
+        int depth(size_t i)const{return int(ArrayStorage::load_i16(dep_in,i));}
+        void depth(size_t i,int v){
+            if(!dep_out)dep_out=depths->short_bytes_for_write();
+            ArrayStorage::store_i16(dep_out,i,int16_t(v));
+        }
+        uint32_t texture(int unit,size_t i)const{return ArrayStorage::load_u32(tex_in[size_t(unit)],i);}
+    } io{pixels,depths,pixels->int_bytes_for_read(),depths?depths->short_bytes_for_read():nullptr,nullptr,nullptr,
+         {texture_sources[0]?texture_sources[0]->int_bytes_for_read():nullptr,
+          texture_sources[1]?texture_sources[1]->int_bytes_for_read():nullptr,
+          texture_sources[2]?texture_sources[2]->int_bytes_for_read():nullptr,
+          texture_sources[3]?texture_sources[3]->int_bytes_for_read():nullptr}};
     const auto result=m3g_raster::draw(command,io);
     VMS_RS(g_m3g_native_triangles)+=result.triangles;VMS_RS(g_m3g_native_pixels)+=result.pixels;
     return result.ok;

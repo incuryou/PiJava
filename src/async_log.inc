@@ -176,6 +176,11 @@ static void enqueue(std::string line,bool is_key){
     lk.unlock(); g_cv.notify_one();
 }
 
+static void request_flush(){
+    if(g_sync||!g_started){flush_raw();return;}
+    { std::lock_guard<std::mutex> lk(g_mu); ++g_flush_request; g_flush_target=g_enqueued; }
+    g_cv.notify_one();
+}
 static bool drain(std::chrono::milliseconds timeout=std::chrono::milliseconds(2000)){
     if(g_sync||!g_started){const bool ok=flush_raw();return ok&&!g_io_uncertain.load()&&!g_key_drops.load();}
     std::unique_lock<std::mutex> lk(g_mu);

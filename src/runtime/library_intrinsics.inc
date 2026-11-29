@@ -83,15 +83,28 @@ static bool library_scalar_key(int ref,j2me_runtime::ScalarKey& key){
     key.kind=c.trusted_library;key.value=c.trusted_library==LibLong?uint64_t(value.l):uint32_t(value.i);key.text={};
     o.indexed_key=true;return true;
 }
+static size_t g_monitors_hwm = 0;
+static inline void monitors_fast_sync() {
+    const size_t sz = VMS_EXEC(g_monitors).size();
+    if (sz < g_monitors_hwm) {
+        for (auto& o : VMS_HEAP(g_heap)) o.fast_monitor = nullptr;
+    }
+    g_monitors_hwm = sz;
+}
 static bool library_intrinsic_dispatch(int kind,const Method* method,Value* args,Value& result,bool existing_monitor_only=false){
 #if J2ME_OPT_LIBRARY_INDEX
+    heap_raw_ensure();
+    monitors_fast_sync();
     const int self=args[0].ref;
-    if(self<=0||size_t(self)>=VMS_HEAP(g_heap).size()||VMS_HEAP(g_heap)[self].cls!=method->class_id)return false;
+    const size_t heap_size=g_heap_raw.size();
+    if(self<=0||size_t(self)>=heap_size)return false;
+    Obj& self_obj=*g_heap_raw[size_t(self)];
+    if(self_obj.cls!=method->class_id)return false;
     const auto& cls=VMS_CL(g_classes)[method->class_id];
 #if J2ME_OPT_ASCII_SCAN
     if(kind==LibStringDefaultBytes){
         if(existing_monitor_only || cls.trusted_library!=LibString || cls.init_state!=2 ||
-           VMS_HEAP(g_heap)[self].is_array || args[0].i || args[0].l || args[0].is_long)return false;
+           self_obj.is_array || args[0].i || args[0].l || args[0].is_long)return false;
         const int ref=copy_ascii_string_bytes(self);
         if(!ref)return false;
         result=Value::of_ref(ref);
@@ -100,26 +113,27 @@ static bool library_intrinsic_dispatch(int kind,const Method* method,Value* args
     }
 #endif
     if(kind==LibVectorSize||kind==LibVectorGet||kind==LibVectorSet){
-        if(cls.trusted_library!=LibVector||cls.init_state!=2||VMS_HEAP(g_heap)[self].is_array||args[0].i||args[0].l||args[0].is_long)return false;
-        const auto& fields=VMS_HEAP(g_heap)[self].fields;
-        if(cls.library_count_slot<0||size_t(cls.library_count_slot)>=fields.size())return false;
-        const auto& count=fields[cls.library_count_slot];
+        if(cls.trusted_library!=LibVector||cls.init_state!=2||self_obj.is_array||args[0].i||args[0].l||args[0].is_long)return false;
+        const auto* fields_ptr=self_obj.fast_fields;
+        const size_t fields_len=self_obj.fast_fields_len;
+        if(cls.library_count_slot<0||size_t(cls.library_count_slot)>=fields_len)return false;
+        const auto& count=fields_ptr[cls.library_count_slot];
         if(count.ref||count.l||count.is_long||count.i<0)return false;
-        auto valid_ref=[](int ref){
+        auto valid_ref=[&](int ref){
             if(!ref)return true;
-            if(ref<0||size_t(ref)>=VMS_HEAP(g_heap).size())return false;
-            const auto& obj=VMS_HEAP(g_heap)[ref];
+            if(ref<0||size_t(ref)>=heap_size)return false;
+            const Obj& obj=*g_heap_raw[size_t(ref)];
             return obj.is_array||(obj.cls>=0&&size_t(obj.cls)<VMS_CL(g_classes).size());
         };
         // The pinned size() bytecode only reads elementCount.
         ArrayStorage* elements=nullptr;
         int index=0;
         if(kind!=LibVectorSize){
-            if(cls.library_keys_slot<0||size_t(cls.library_keys_slot)>=fields.size())return false;
-            const auto& data=fields[cls.library_keys_slot];
-            if(data.i||data.l||data.is_long||data.ref<=0||size_t(data.ref)>=VMS_HEAP(g_heap).size())return false;
-            auto& array=VMS_HEAP(g_heap)[data.ref];
-            if(!array.is_array||array.array_desc!="[Ljava/lang/Object;"||!array.elems.references()||size_t(count.i)>array.elems.size())return false;
+            if(cls.library_keys_slot<0||size_t(cls.library_keys_slot)>=fields_len)return false;
+            const auto& data=fields_ptr[cls.library_keys_slot];
+            if(data.i||data.l||data.is_long||data.ref<=0||size_t(data.ref)>=heap_size)return false;
+            Obj& array=*g_heap_raw[size_t(data.ref)];
+            if(!array.is_object_array||!array.elems.references()||size_t(count.i)>array.elems.size())return false;
             const auto& pos=args[kind==LibVectorGet?1:2];index=pos.i;
             if(pos.ref||pos.l||pos.is_long||index<0||index>=count.i)return false;
             if(kind==LibVectorSet&&(args[1].i||args[1].l||args[1].is_long||!valid_ref(args[1].ref)))return false;
@@ -128,25 +142,32 @@ static bool library_intrinsic_dispatch(int kind,const Method* method,Value* args
         // A compiled region may reuse, but never create, a monitor. Contention
         // returns to Java at the invoke PC without blocking the caller here.
         auto& monitors=VMS_EXEC(g_monitors);
-        auto locked=monitors.find(self);
-        const bool created=locked==monitors.end();
-        if(created){
-            if(existing_monitor_only)return false;
-            locked=monitors.try_emplace(self).first;
+        Monitor* monitor=self_obj.fast_monitor;
+        bool created=false;
+        auto locked=monitors.end();
+        if(!monitor){
+            locked=monitors.find(self);
+            created=locked==monitors.end();
+            if(created){
+                if(existing_monitor_only)return false;
+                locked=monitors.try_emplace(self).first;
+            }
+            monitor=&locked->second;
+            self_obj.fast_monitor=monitor;
+            g_monitors_hwm=monitors.size();
         }
-        auto& monitor=locked->second;
-        if(!monitor.try_enter(current_context()))return false;
+        auto& ctx=current_context();
+        if(monitor->owner && monitor->owner!=&ctx)return false;
         if(kind==LibVectorSize)result=Value::of_i(count.i);
         else if(kind==LibVectorGet){
-            const auto element=elements->get(index);
-            if(!valid_ref(element.ref)){
-                monitor.release_owned();
-                if(created)monitors.erase(locked);
+            const int32_t elem_ref=elements->get_ref_fast(size_t(index));
+            if(!valid_ref(elem_ref)){
+                if(created){self_obj.fast_monitor=nullptr;monitors.erase(locked);}
                 return false;
             }
-            result=element;
-        }else elements->set(index,args[1]);
-        monitor.release_owned();++VMS_NATIVE(g_library_leaf_calls);return true;
+            result=Value::of_ref(elem_ref);
+        }else elements->set(size_t(index),args[1]);
+        ++VMS_NATIVE(g_library_leaf_calls);return true;
     }
     if(kind==LibFind){
         // Null/custom keys follow the original Java method and exception order.

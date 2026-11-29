@@ -1,5 +1,6 @@
 #pragma once
 #include "vm_rs_fallback.h"
+#include "m3g_float.h"
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Arithmetic translated from the bundled FreeJ2ME Graphics3D/Graphics3DPipelines.
 /* Stage 0.2.38-s1: bounded texture-only native island.
@@ -16,12 +17,12 @@
  VMS_RS_ACCESSOR(g_m3g_texture238_calls, uint64_t) VMS_RS_ACCESSOR(g_m3g_texture238_units, uint64_t)
  VMS_RS_ACCESSOR(g_m3g_texture238_mips, uint64_t) VMS_RS_ACCESSOR(g_m3g_texture238_declined, uint64_t)
 namespace m3g_texture238 {
-// Force binary32 rounding, including on an FMA-capable AArch64 compiler.
-static float mul(float a,float b){volatile float v=a*b;return v;}
-static float add(float a,float b){volatile float v=a+b;return v;}
-static float sub(float a,float b){volatile float v=a-b;return v;}
-static int32_t sar(uint32_t x,unsigned n){n&=31;if(!n)return int_bits(x);return int_bits((x>>n)|((x&0x80000000u)?(~0u<<(32-n)):0u));}
-static bool bounded(float x){return std::isfinite(x)&&x>-8000000.0f&&x<8000000.0f;}
+// Force binary32 rounding, including on an FMA-capable AArch64 compiler, without stack spills.
+static inline float mul(float a,float b){return m3g_float::mul(a,b);}
+static inline float add(float a,float b){return m3g_float::add(a,b);}
+static inline float sub(float a,float b){return m3g_float::sub(a,b);}
+static inline int32_t sar(uint32_t x,unsigned n){n&=31;if(!n)return int_bits(x);return int_bits((x>>n)|((x&0x80000000u)?(~0u<<(32-n)):0u));}
+static inline bool bounded(float x){return std::isfinite(x)&&x>-8000000.0f&&x<8000000.0f;}
 static Value* stat(int cid,int key,const char* name,const char* desc){
     if(cid<0||size_t(cid)>=VMS_CL(g_classes).size()||key<0||key>=48)return nullptr;
     auto& cache=VMS_CL(g_classes)[cid].m3g_slots238;
@@ -35,30 +36,70 @@ static Value* stat(int cid,int key,const char* name,const char* desc){
     return &VMS_CL(g_classes)[bound.first].statics[bound.second];
 }
 static int class_id(const char* name){auto it=VMS_CL(g_class_index).find(name);return it==VMS_CL(g_class_index).end()?-1:it->second;}
-static int kind(int obj,const char* cls,const char* desc,const char* const* names,int n){
+static int kind_cid(int cid,int obj,const char* desc,const char* const* names,int n){
     if(!obj)return 0;
-    const int cid=class_id(cls);if(cid<0)return -1;
+    if(cid<0)return -1;
     for(int i=0;i<n;++i){auto* v=stat(cid,32+i,names[i],desc);if(v&&v->ref==obj)return i+1;}
     return -1;
+}
+static int kind(int obj,const char* cls,const char* desc,const char* const* names,int n){
+    if(!obj)return 0;
+    return kind_cid(class_id(cls),obj,desc,names,n);
+}
+static int kind_cached(int owner_cid,int enum_idx,int obj,const char* cls,const char* desc,const char* const* names,int n){
+    if(!obj)return 0;
+    if(owner_cid<0||size_t(owner_cid)>=VMS_CL(g_classes).size()||enum_idx<0||enum_idx>=6)
+        return kind(obj,cls,desc,names,n);
+    int& ecid=VMS_CL(g_classes)[owner_cid].m3g_enum_cids[enum_idx];
+    if(ecid==-2){ecid=class_id(cls);if(ecid<0)ecid=-2;}
+    return kind_cid(ecid,obj,desc,names,n);
+}
+enum ExactTag : uint8_t {
+    TagGraphics3D=1, TagImage2D=2, TagTexture2D=3, TagVertexArray=4, TagVertexBuffer=5,
+    TagTransform=6, TagMaterial=7, TagM3GVector=8, TagVector=9, TagLight=10, TagTriangle=11
+};
+static inline uint8_t resolve_exact_tag(Class& c){
+    if(c.m3g_exact_tag)return c.m3g_exact_tag;
+    const std::string& n=c.name;
+    if(n=="javax/microedition/m3g/Graphics3D")return c.m3g_exact_tag=TagGraphics3D;
+    if(n=="javax/microedition/m3g/Image2D")return c.m3g_exact_tag=TagImage2D;
+    if(n=="javax/microedition/m3g/Texture2D")return c.m3g_exact_tag=TagTexture2D;
+    if(n=="javax/microedition/m3g/VertexArray")return c.m3g_exact_tag=TagVertexArray;
+    if(n=="javax/microedition/m3g/VertexBuffer")return c.m3g_exact_tag=TagVertexBuffer;
+    if(n=="javax/microedition/m3g/Transform")return c.m3g_exact_tag=TagTransform;
+    if(n=="javax/microedition/m3g/Material")return c.m3g_exact_tag=TagMaterial;
+    if(n=="javax/microedition/m3g/M3GVector")return c.m3g_exact_tag=TagM3GVector;
+    if(n=="java/util/Vector")return c.m3g_exact_tag=TagVector;
+    if(n=="javax/microedition/m3g/Light")return c.m3g_exact_tag=TagLight;
+    if(n=="javax/microedition/m3g/Triangle")return c.m3g_exact_tag=TagTriangle;
+    return c.m3g_exact_tag=255;
+}
+static inline bool exact_tag(int ref,uint8_t tag){
+    if(ref<=0||size_t(ref)>=VMS_HEAP(g_heap).size())return false;
+    const int cls=VMS_HEAP(g_heap)[ref].cls;
+    if(cls<0||size_t(cls)>=VMS_CL(g_classes).size())return false;
+    Class& c=VMS_CL(g_classes)[cls];
+    return (c.m3g_exact_tag?c.m3g_exact_tag:resolve_exact_tag(c))==tag;
 }
 static bool exact_class(int ref,const char* name){
     return ref>0&&size_t(ref)<VMS_HEAP(g_heap).size()&&VMS_HEAP(g_heap)[ref].cls>=0&&VMS_CL(g_classes)[VMS_HEAP(g_heap)[ref].cls].name==name;
 }
 static bool scalar(int obj,const char* name,const char* desc,int& v){return m3g_int(obj,name,desc,v);}
-struct Unit {ArrayStorage* pixels=nullptr;int w=0,h=0,shift=0,wrapper=0,blend=0;bool pot=false,linear=false,rs=false,rt=false;uint32_t blendColor=0;float s=0,t=0,nextS=0,nextT=0;bool mip=false;};
-static int wrap(int32_t c,int size,int k){
+struct Unit {ArrayStorage* pixels=nullptr;const uint8_t* pix_bytes=nullptr;int w=0,h=0,shift=0,wrapper=0,blend=0;bool pot=false,linear=false,rs=false,rt=false;uint32_t blendColor=0;float s=0,t=0,nextS=0,nextT=0;bool mip=false;};
+static inline int wrap(int32_t c,int size,int k){
     if(k==1)return int(uint32_t(c)&uint32_t(size-1)); // source POT_REPEAT
     if(k==2)return c<0?0:(c>=size?size-1:c); // CLAMP
     // Normalized signed modulo: also used by the corrected Java reference.
     // The former signed Barrett reduction failed at negative multiples.
     int v=c%size;return v<0?v+size:v;
 }
-static uint32_t sample(const Unit& u){
+static inline uint32_t sample(const Unit& u){
     int32_t sx,sy;int fx=0,fy=0;
     if(u.linear){sx=int_bits(uint32_t(int32_t(mul(u.s,256.0f)))-128u);sy=int_bits(uint32_t(int32_t(mul(u.t,256.0f)))-128u);fx=uint32_t(sx)&255;fy=uint32_t(sy)&255;sx=sar(uint32_t(sx),8);sy=sar(uint32_t(sy),8);}
     else{sx=int32_t(add(u.s,32768.0f))-32768;sy=int32_t(add(u.t,32768.0f))-32768;}
     const int x0=wrap(sx,u.w,u.wrapper),y0=wrap(sy,u.h,u.wrapper);
-    auto pix=[&](int x,int y){return uint32_t(u.pixels->get(size_t(y)*u.w+x).i);};
+    const uint8_t* pb=u.pix_bytes?u.pix_bytes:u.pixels->fast_data();
+    auto pix=[&](int x,int y){return ArrayStorage::load_u32(pb,size_t(y)*u.w+x);};
     const uint32_t a=pix(x0,y0);if(!u.linear)return a;
     const int x1=x0+1<u.w?x0+1:(u.rs?0:x0),y1=y0+1<u.h?y0+1:(u.rt?0:y0);
     const uint32_t b=pix(x1,y0),c=pix(x0,y1),d=pix(x1,y1);
@@ -147,6 +188,7 @@ static bool prepare(int cid,float inv,int x,int y,int count,Unit (&u)[4],ArraySt
         if(u[i].w<=0||u[i].h<=0||u[i].w>1024||u[i].h>1024)return false;
         if(pot&&(u[i].shift<0||u[i].shift>10||(1<<u[i].shift)!=u[i].w))return false;
         u[i].pixels=m3g_array(m3g_ref(image,"image","[I"),"[I",size_t(u[i].w)*u[i].h);if(!u[i].pixels)return false;
+        u[i].pix_bytes=u[i].pixels->int_bytes_for_read();if(!u[i].pix_bytes)return false;
         // Restrict NPOT fast reduction to its documented source coordinate domain.
         if(u[i].wrapper==3&&(u[i].s<-32000||u[i].s>32000||u[i].t<-32000||u[i].t>32000))return false;
     }
@@ -161,6 +203,7 @@ static bool m3g_apply_texture238(int cid,float inv,int x,int y,int count){
     for(int i=0;i<count;++i)out=m3g_texture238::blend(out,m3g_texture238::sample(units[i]),units[i]);
     // Atomic from Java's perspective: all eligibility checks have finished.
     *paint=Value::of_i(int_bits(out));
-    for(int i=0;i<count;++i){s->set(i,Value::of_i(f_bits(units[i].nextS)));t->set(i,Value::of_i(f_bits(units[i].nextT)));VMS_RS(g_m3g_texture238_mips)+=units[i].mip;}
+    uint8_t* sb=s->float_bytes_for_write();uint8_t* tb=t->float_bytes_for_write();
+    for(int i=0;i<count;++i){ArrayStorage::store_f32(sb,size_t(i),units[i].nextS);ArrayStorage::store_f32(tb,size_t(i),units[i].nextT);VMS_RS(g_m3g_texture238_mips)+=units[i].mip;}
     ++VMS_RS(g_m3g_texture238_calls);VMS_RS(g_m3g_texture238_units)+=count;return true;
 }

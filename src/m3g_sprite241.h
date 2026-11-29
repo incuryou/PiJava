@@ -22,43 +22,57 @@ static bool draw(int g,int cid,const Input& in){
     if(in.count<1||in.count>MaxPixels||in.index<0||in.left<0||in.width<1||in.tex_row<0||
        in.flags<0||(in.flags&~7)||in.alpha<0||in.alpha>256||in.threshold<0||in.threshold>255||
        in.z<-32768||in.z>32767)return decline();
-    if(!exact_class(g,"javax/microedition/m3g/Graphics3D")||!exact_class(in.image,"javax/microedition/m3g/Image2D")){reason=Callback;return decline();}
-    auto* dst=m3g_array(m3g_ref(g,"rasterData","[I"),"[I",size_t(in.index)+in.count);
+    if(!exact_tag(g,TagGraphics3D)||!exact_tag(in.image,TagImage2D)){reason=Callback;return decline();}
+    auto& gobj=VMS_HEAP(g_heap)[g];
+    const auto& gs=m3g_span239::g3d_slots(gobj.cls);
+    auto gfield=[&](int slot)->Value*{return (slot>=0&&size_t(slot)<gobj.fields.size())?&gobj.fields[slot]:nullptr;};
+    auto* f_dst=gfield(gs.rasterData);auto* f_dep=gfield(gs.depthBuffer);
+    auto* dst=f_dst?m3g_array(f_dst->ref,"[I",size_t(in.index)+in.count):nullptr;
     auto* src=m3g_array(m3g_ref(in.image,"image","[I"),"[I",0);
-    auto* depth=(in.flags&(DepthTest|DepthWrite))?m3g_array(m3g_ref(g,"depthBuffer","[S"),"[S",size_t(in.index)+in.count):nullptr;
+    auto* depth=(in.flags&(DepthTest|DepthWrite))?(f_dep?m3g_array(f_dep->ref,"[S",size_t(in.index)+in.count):nullptr):nullptr;
     Value* paint=stat(cid,1,"paintPixel","I");
     if(!dst||!src||!paint||((in.flags&(DepthTest|DepthWrite))&&!depth))return decline();
     if(src==dst){reason=Alias;return decline();}
+    const uint8_t* dst_in=dst->int_bytes_for_read();
+    const uint8_t* src_in=src->int_bytes_for_read();
+    const uint8_t* dep_in=depth?depth->short_bytes_for_read():nullptr;
+    if(!dst_in||!src_in||(depth&&!dep_in))return decline();
     int width,height;if(!m3g_int(in.image,"width","I",width)||!m3g_int(in.image,"height","I",height))return decline();
     if(width<1||height<1||width>2048||height>2048||int64_t(in.left)+in.width>width||
        in.tex_row%width||int64_t(in.tex_row)/width>=height||uint64_t(in.tex_row)+in.left+in.width>src->size())return decline();
     const char* names[]={"ALPHA","ALPHA_ADD","MODULATE","MODULATE_X2","PASSTHROUGH"};
-    const int comp=kind(m3g_ref(g,"compBlender","Ljavax/microedition/m3g/Graphics3DPipelines$CompositingBlender;"),
+    auto* f_cb=gfield(gs.compBlender);
+    const int comp=kind_cached(cid,0,f_cb?f_cb->ref:0,
         "javax/microedition/m3g/Graphics3DPipelines$CompositingBlenders","Ljavax/microedition/m3g/Graphics3DPipelines$CompositingBlender;",names,5);
     if(comp<0){reason=Callback;return decline();}
-    uint32_t output[MaxPixels];bool writes[MaxPixels]={};
+    uint32_t output[MaxPixels];bool writes[MaxPixels];
+    std::fill_n(writes,in.count,false);
     uint32_t pixel=uint32_t(paint->i);float u=in.u;
     uint64_t dr=0,ar=0,ts=0,cw=0;
     for(int i=0;i<in.count;++i,u=add(u,in.du)){
-        if((in.flags&DepthTest)&&depth->get(size_t(in.index)+i).i<in.z){++dr;continue;}
+        if((in.flags&DepthTest)&&int(ArrayStorage::load_i16(dep_in,size_t(in.index)+i))<in.z){++dr;continue;}
         // Conservative finite domain: no UB converting Java NaNs/infinities.
         // Late rejection discards the whole row, including paintPixel.
         if(!bounded(u)){reason=Coordinate;return decline();}
         int64_t x=int64_t(in.left)+int32_t(u);
         x=std::max<int64_t>(in.left,std::min<int64_t>(int64_t(in.left)+in.width-1,x));
-        pixel=uint32_t(src->get(size_t(in.tex_row)+size_t(x)).i);++ts;
+        pixel=ArrayStorage::load_u32(src_in,size_t(in.tex_row)+size_t(x));++ts;
         int alpha=int(((pixel>>24)*uint32_t(in.alpha))>>8);
         if(alpha<in.threshold||alpha==0){++ar;continue;}
         if(in.flags&Fog){uint32_t rb=pixel&0x00ff00ffu,gr=(pixel>>8)&255u;
             uint32_t out_rb=(uint32_t(in.fog_rb)+uint32_t(sar((rb-uint32_t(in.fog_rb))*uint32_t(in.fog),8)))&0x00ff00ffu;
             uint32_t out_g=uint32_t(in.fog_g)+uint32_t(sar((gr-uint32_t(in.fog_g))*uint32_t(in.fog),8));
             pixel=(pixel&0xff000000u)|out_rb|(out_g<<8);}
-        output[i]=m3g_span239::composite(uint32_t(dst->get(size_t(in.index)+i).i),pixel,alpha,comp);
+        output[i]=comp==0?pixel:m3g_span239::composite(ArrayStorage::load_u32(dst_in,size_t(in.index)+i),pixel,alpha,comp);
         writes[i]=true;++cw;
     }
-    for(int i=0;i<in.count;++i)if(writes[i]){
-        dst->set(size_t(in.index)+i,Value::of_i(int_bits(output[i])));
-        if(in.flags&DepthWrite)depth->set(size_t(in.index)+i,Value::of_i(in.z));
+    if(cw){
+        uint8_t* dst_out=dst->int_bytes_for_write();
+        uint8_t* dep_out=(in.flags&DepthWrite)?depth->short_bytes_for_write():nullptr;
+        for(int i=0;i<in.count;++i)if(writes[i]){
+            ArrayStorage::store_u32(dst_out,size_t(in.index)+i,output[i]);
+            if(dep_out)ArrayStorage::store_i16(dep_out,size_t(in.index)+i,int16_t(in.z));
+        }
     }
     paint->i=int_bits(pixel);++stats.calls;stats.pixels+=in.count;stats.samples+=ts;
     stats.depth_rejects+=dr;stats.alpha_rejects+=ar;stats.color_writes+=cw;if(in.flags&DepthWrite)stats.depth_writes+=cw;
