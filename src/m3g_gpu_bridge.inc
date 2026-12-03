@@ -346,8 +346,12 @@ static bool capture_geometry(const Value* a,int n,m3g_gpu::GeometryRequest& p,Ge
     int colors=reference(g,"rasterData","[I"),depth=reference(g,"depthBuffer","[S");auto* ca=m3g_array(colors,"[I",size_t(w)*h);auto* da=m3g_array(depth,"[S",size_t(w)*h);
     if(!ca||!da||colors==depth||ca->size()!=size_t(w)*h)return false;
     p.colors.resize(size_t(w)*h);p.depth.resize(size_t(w)*h);
+    if(!m3g_gpu::validate(p).empty())return false;
+    // A native raster batch may still own newer values for these Java arrays.
+    m3g_native_batch::flush_for_resource(colors);
+    m3g_native_batch::flush_for_resource(depth);
     for(size_t i=0;i<size_t(w)*h;++i){p.colors[i]=uint32_t(ca->get(i).i);p.depth[i]=int16_t(da->get(i).i);}
-    commit.object=stamp(g);commit.color=stamp(colors);commit.depth=stamp(depth);commit.target=stamp(target);commit.backing=stamp(backing);commit.width=w;commit.height=h;return m3g_gpu::validate(p).empty();
+    commit.object=stamp(g);commit.color=stamp(colors);commit.depth=stamp(depth);commit.target=stamp(target);commit.backing=stamp(backing);commit.width=w;commit.height=h;return true;
 }
 struct SkinCommit {Stamp output,normal,bounds;int first=0,count=0;uint64_t weights=0;std::array<float,6> box{};};
 static bool capture_skin(const Value* a,int n,m3g_gpu::SkinRequest& p,SkinCommit& c) {

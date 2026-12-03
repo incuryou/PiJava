@@ -6,6 +6,7 @@
 #include "host_menu_settings.h"
 #include "suite_identity.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -98,6 +99,7 @@ class Service {
     static void* entry(void* self) {static_cast<Service*>(self)->run();return nullptr;}
 #endif
     std::map<std::string,Entry> entries_;
+    std::atomic<uint64_t> known_title_ver_{1};
     std::vector<std::string> order_;
     // Beyond the persistent title budget, register just paths. Only a visible
     // page gets records and I/O, regardless of its directory position.
@@ -143,6 +145,7 @@ class Service {
     bool icon_disk_enabled_=false,icon_disk_read_allowed_=true,icon_clear_pending_=false,icon_clear_failed_=false;
     bool prefer_icon_write_=true;
     bool menu_input_active_=false,menu_scrolling_=false;uint64_t menu_input_revision_=0,trim_count_=0;
+    std::atomic<bool> input_active_fast_{false},scrolling_fast_{false};
     Clock::time_point last_activity_=Clock::now();
     Clock::time_point icon_quiet_until_=Clock::now(),icon_next_write_=Clock::now();
     size_t cursor_=0, dirty_=0, icon_fill_cursor_=0;
@@ -364,6 +367,7 @@ class Service {
             auto& entry=loaded.try_emplace(loaded.end(),r.path)->second;
             if(loaded.size()==before)return false;
             entry.record=std::move(r);entry.known=true;
+            known_title_ver_.fetch_add(1,std::memory_order_release);
             // Keep legacy fallback text visible while the worker rechecks empty names.
             if(current||state==ReadState::Ready){entry.title_state=state;entry.classified=true;}
         }
@@ -769,6 +773,7 @@ class Service {
                         const bool state_changed=old.title_state!=title_state||old.classified!=menu_metadata::terminal(title_state);
                         if(old.known&&identity(old.record)!=identity(result))retire_icon(path,retired);
                         current.record=result;current.known=true;current.pending=false;current.title_state=title_state;
+                        if(record_changed)known_title_ver_.fetch_add(1,std::memory_order_release);
                         current.classified=menu_metadata::terminal(title_state);current.verified_epoch=stat_error?0:generation;
                         if(want_icon){current.icon_state=icon_result.state;current.icon_error=icon_result.os_error;}
                         const bool failed=stat_error||!menu_metadata::terminal(title_state)||(want_icon&&!menu_metadata::terminal(icon_result.state));
@@ -840,7 +845,9 @@ public:
         if(cache_path.find('\0')!=std::string::npos)return false;
         icons_.clear();icon_recency_.clear();icon_ram_limit_=max_icons;icon_priority_.clear();icon_visible_.clear();icon_ahead_.clear();icon_inflight_.clear();icon_clock_=0;icons_changed_=visible_icons_changed_=false;
         cache_=cache_path;icon_writes_.clear();icon_write_inflight_=false;
-        menu_input_active_=false;menu_scrolling_=false;menu_input_revision_=0;trim_count_=0;last_activity_=Clock::now();icon_quiet_until_=Clock::now()+std::chrono::milliseconds(limits_.icon_quiet_ms);icon_next_write_=Clock::now();
+        menu_input_active_=false;menu_scrolling_=false;menu_input_revision_=0;trim_count_=0;
+        input_active_fast_.store(false,std::memory_order_relaxed);scrolling_fast_.store(false,std::memory_order_relaxed);
+        last_activity_=Clock::now();icon_quiet_until_=Clock::now()+std::chrono::milliseconds(limits_.icon_quiet_ms);icon_next_write_=Clock::now();
         icon_disk_enabled_=limits_.persistent_icons&&!cache_path.empty();icon_disk_read_allowed_=true;icon_clear_pending_=icon_clear_failed_=false;prefer_icon_write_=true;
         const auto slash=cache_path.find_last_of("/\\");const std::string parent=slash==std::string::npos?".":cache_path.substr(0,slash);
         icon_store_.configure(icon_disk_enabled_?parent:std::string(),limits_.icon_disk);icon_disk_stats_={};
@@ -943,10 +950,12 @@ public:
     // Real input sampling, not a redraw or prioritize signal. Repeated false
     // samples do not postpone the deadline; held input parks until release.
     void note_menu_input(bool active) {
+        if(!active&&!input_active_fast_.load(std::memory_order_relaxed))return;
         std::lock_guard<std::mutex> lock(mutex_);
         const bool changed=active!=menu_input_active_;
         if(active||changed)last_activity_=Clock::now();
         menu_input_active_=active;
+        input_active_fast_.store(active,std::memory_order_relaxed);
         if(limits_.interactive_icon_writes&&(active||changed)){
             ++menu_input_revision_;icon_quiet_until_=Clock::now()+std::chrono::milliseconds(limits_.icon_quiet_ms);
         }
@@ -956,9 +965,11 @@ public:
     // the 16 ms present path. R9 only deferred persist on held keys, so a
     // growing title-cache write ran mid-scroll and stalled nwindowDequeueBuffer.
     void note_menu_scroll(bool scrolling) {
+        if(!scrolling&&!scrolling_fast_.load(std::memory_order_relaxed))return;
         std::lock_guard<std::mutex> lock(mutex_);
         const bool changed=scrolling!=menu_scrolling_;
         menu_scrolling_=scrolling;
+        scrolling_fast_.store(scrolling,std::memory_order_relaxed);
         if(scrolling||changed){
             last_activity_=Clock::now();
             icon_quiet_until_=Clock::now()+std::chrono::milliseconds(std::max(1u,limits_.icon_quiet_ms));
@@ -1098,6 +1109,43 @@ public:
             ++n;
         }
         return n;
+    }
+    struct PageRowSnapshot {
+        bool known=false;
+        bool icon_ready=false;
+        Record record;
+        game_icons::Ptr icon;
+    };
+    // Single-lock visible-page snapshot: replaces up to 20 per-row find()/find_icon()
+    // lock acquisitions during menu refresh & compose.
+    void snapshot_visible_page(const std::vector<std::string>& paths,size_t first,size_t count,
+                               std::vector<PageRowSnapshot>& out) {
+        out.clear();
+        if(first>=paths.size()||!count)return;
+        const size_t end=std::min(paths.size(),first+count);
+        out.resize(end-first);
+        std::lock_guard<std::mutex> lock(mutex_);
+        for(size_t idx=first;idx<end;++idx){
+            auto& dst=out[idx-first];
+            const auto& path=paths[idx];
+            const auto entry=entries_.find(path);
+            if(entry==entries_.end())continue;
+            if(entry->second.known){dst.known=true;dst.record=entry->second.record;}
+            const auto icon=icons_.find(path);
+            if(icon!=icons_.end()&&icon_matches(path,entry->second)){
+                touch_icon(icon);
+                dst.icon_ready=true;
+                dst.icon=icon->second.pixels;
+            }
+        }
+    }
+    uint64_t known_title_version()const {return known_title_ver_.load(std::memory_order_acquire);}
+    // Single-lock bulk read of already-known titles for full-catalog search/name sort.
+    template<class Fn> void for_each_known_title(Fn&& fn) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for(const auto& kv:entries_){
+            if(kv.second.known)fn(kv.first,kv.second.record.name);
+        }
     }
     game_icons::Ptr find_icon(const std::string& path) {
         std::lock_guard<std::mutex> lock(mutex_);auto i=icons_.find(path);

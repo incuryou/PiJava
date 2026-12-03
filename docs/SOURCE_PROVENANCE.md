@@ -1,5 +1,9 @@
 # Public source provenance
 
+## 0.2.130-R53-f3d-V8-input
+
+The production sources, frozen Java classes and build resources on this branch come from the V8 input delivery at local commit `ae2dc416f263dda08d73eea85bd5d7f470d3b520`, based on `2706e60533e580e60cc49abadcb1460b1ecc2062`. The source archive SHA-256 is `40d6cfc340cf0633438cb1ea863927dfd8a6b9c1764735a428a5f1e9831abe34`. Shell and Python scripts use LF in the public checkout. The source manifest records the corresponding Switch NRO hash.
+
 ## 0.2.130-R53-fix
 
 The public checkout and source download use the production C++ and Java files, included API bytecode, shaders, ROMFS inputs, and published assets from the verified R53-fix package. This follows the repository's public-source layout and adds the current bilingual introductions. The engineering handoff archive had SHA-256 `89f4981080dc13383c1e1b3e6632fde0433e06a6866b730b67bad641d717a126`.

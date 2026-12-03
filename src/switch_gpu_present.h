@@ -97,7 +97,8 @@ public:
     // Pointers are consumed synchronously, never retained by GPU submission.
     bool present_layers(const uint8_t* canvas,uint64_t generation,const uint8_t* game=nullptr,
                         const uint32_t* raw=nullptr,const j2me_present::gpu_filter::FrameKey* key=nullptr,
-                        const j2me_present::Viewport* overlay=nullptr,const j2me_present::FpsBand* fps=nullptr){
+                        const j2me_present::Viewport* overlay=nullptr,const j2me_present::FpsBand* fps=nullptr,
+                        uint16_t dirty_y0=0,uint16_t dirty_y1=0){
         trace(Stage::Begin);
         struct EndStage{StageCallback callback;~EndStage(){if(callback)callback(Stage::Done);}} end_stage{stage_callback_};
         timings_={};if(!ready_||!canvas||(overlay&&!j2me_present::valid_viewport(*overlay)))return false;
@@ -119,19 +120,39 @@ public:
         if(s.pending && dkFenceWait(&s.fence,1000000000LL)!=DkResult_Success)return false;
         timings_.gpu_wait_us=elapsed(start);s.pending=false;start=Clock::now();
         trace(Stage::Upload);
+        const bool dirty_valid=dirty_y0<dirty_y1&&dirty_y1<=j2me_present::output_h&&!fps;
+        if(generation!=last_presented_gen_){
+            const bool chainable=dirty_valid&&last_presented_gen_!=0;
+            dirty_ring_[dirty_head_]={last_presented_gen_,generation,dirty_y0,dirty_y1,chainable};
+            dirty_head_=(dirty_head_+1)%kDirtyHistory;
+            last_presented_gen_=generation;
+        }
         const bool full=s.generation.needs_upload(generation);
         const uint32_t band_bytes=fps?uint32_t(fps->pixels.size()*sizeof(uint32_t)):0;
         const uint64_t revision=fps?fps->revision:0;
         if(full || s.fps_revision!=revision || s.fps_bytes!=band_bytes){
-            // Each fenced slot can hold a different label. A shorter band also
-            // restores every row occupied by the older label in this slot.
-            const uint32_t bytes=full?uint32_t(kChromeBytes):std::max(s.fps_bytes,band_bytes);
-            auto* dest=s.staging+chromeOffset_;
-            if(band_bytes)std::memcpy(dest,fps->pixels.data(),band_bytes);
-            if(bytes>band_bytes)std::memcpy(dest+band_bytes,canvas+band_bytes,bytes-band_bytes);
-            if(dkMemBlockFlushCpuCache(s.stagingMemory,chromeOffset_,bytes)!=DkResult_Success)return false;
-            s.generation.committed(generation);s.fps_revision=revision;s.fps_bytes=band_bytes;
-            timings_.chrome_upload_bytes=bytes;
+            uint16_t union_y0=0,union_y1=0;
+            const bool partial_ok=full&&!fps&&s.fps_bytes==0&&s.fps_revision==0&&s.generation.valid&&
+                try_dirty_union(s.generation.uploaded,generation,union_y0,union_y1);
+            if(partial_ok){
+                const uint32_t row_bytes=uint32_t(j2me_present::output_w)*4u;
+                const uint32_t off=uint32_t(union_y0)*row_bytes;
+                const uint32_t bytes=uint32_t(union_y1-union_y0)*row_bytes;
+                std::memcpy(s.staging+chromeOffset_+off,canvas+off,bytes);
+                if(dkMemBlockFlushCpuCache(s.stagingMemory,chromeOffset_+off,bytes)!=DkResult_Success)return false;
+                s.generation.committed(generation);
+                timings_.chrome_upload_bytes=bytes;
+            }else{
+                // Each fenced slot can hold a different label. A shorter band also
+                // restores every row occupied by the older label in this slot.
+                const uint32_t bytes=full?uint32_t(kChromeBytes):std::max(s.fps_bytes,band_bytes);
+                auto* dest=s.staging+chromeOffset_;
+                if(band_bytes)std::memcpy(dest,fps->pixels.data(),band_bytes);
+                if(bytes>band_bytes)std::memcpy(dest+band_bytes,canvas+band_bytes,bytes-band_bytes);
+                if(dkMemBlockFlushCpuCache(s.stagingMemory,chromeOffset_,bytes)!=DkResult_Success)return false;
+                s.generation.committed(generation);s.fps_revision=revision;s.fps_bytes=band_bytes;
+                timings_.chrome_upload_bytes=bytes;
+            }
         }
         if(game){std::memcpy(s.staging,game,kGameBytes);if(dkMemBlockFlushCpuCache(s.stagingMemory,0,kGameBytes)!=DkResult_Success)return false;timings_.frame_upload_bytes=kGameBytes;}
         if(raw&&s.frame.needs_upload(*key)){
@@ -191,6 +212,8 @@ public:
         if(fragmentCode_){dkMemBlockDestroy(fragmentCode_);fragmentCode_=nullptr;}
         if(device_){dkDeviceDestroy(device_);device_=nullptr;}
         chromeOffset_=stagingBytes_=0;timings_={};acquired_index_=-1;acquired_wait_us_=0;
+        for(auto& d:dirty_ring_)d=DirtyStep{};
+        dirty_head_=0;last_presented_gen_=0;
     }
     bool ready()const{return ready_;}
     // Called exclusively by the existing render owner request dispatcher.
@@ -209,7 +232,23 @@ private:
     StageCallback stage_callback_=nullptr;
     void trace(Stage s){if(stage_callback_)stage_callback_(s);}
     using Clock=std::chrono::steady_clock;
-    enum :uint32_t{kSlots=3,kCommandBytes=1048576,kGameBytes=j2me_present::game_w*j2me_present::game_h*4,kChromeBytes=j2me_present::output_w*j2me_present::output_h*4,kGainsBytes=48*64*4};
+    enum :uint32_t{kSlots=3,kDirtyHistory=8,kCommandBytes=1048576,kGameBytes=j2me_present::game_w*j2me_present::game_h*4,kChromeBytes=j2me_present::output_w*j2me_present::output_h*4,kGainsBytes=48*64*4};
+    struct DirtyStep{uint64_t from_gen=0,to_gen=0;uint16_t y0=0,y1=0;bool partial=false;};
+    bool try_dirty_union(uint64_t slot_gen,uint64_t target_gen,uint16_t& out_y0,uint16_t& out_y1)const{
+        if(slot_gen==0||slot_gen==target_gen)return false;
+        uint64_t cur=target_gen;
+        uint16_t min_y=uint16_t(j2me_present::output_h),max_y=0;
+        for(size_t step=0;step<kDirtyHistory;++step){
+            const size_t idx=(dirty_head_+kDirtyHistory-1-step)%kDirtyHistory;
+            const auto& d=dirty_ring_[idx];
+            if(!d.partial||d.to_gen!=cur||d.y0>=d.y1||d.y1>j2me_present::output_h)return false;
+            if(d.y0<min_y)min_y=d.y0;
+            if(d.y1>max_y)max_y=d.y1;
+            cur=d.from_gen;
+            if(cur==slot_gen){out_y0=min_y;out_y1=max_y;return out_y0<out_y1;}
+        }
+        return false;
+    }
     struct Slot{
         DkCmdBuf commands=nullptr;DkMemBlock commandMemory=nullptr,stagingMemory=nullptr,outputMemory=nullptr,inputMemory=nullptr;
         DkImage game={},chrome={},output={};DkFence fence={};uint8_t* staging=nullptr;bool pending=false;
@@ -262,7 +301,8 @@ private:
     }
     void linear(DkImageLayout& l,uint32_t w,uint32_t h){DkImageLayoutMaker m;dkImageLayoutMakerDefaults(&m,device_);m.flags=DkImageFlags_PitchLinear|DkImageFlags_Usage2DEngine;m.format=DkImageFormat_RGBA8_Unorm;m.dimensions[0]=w;m.dimensions[1]=h;m.pitchStride=w*4;dkImageLayoutInitialize(&l,&m);}
     bool fail(){close();return false;}
-    Slot slots_[kSlots];DkDevice device_=nullptr;DkQueue queue_=nullptr;DkSwapchain swapchain_=nullptr;
+    Slot slots_[kSlots];DirtyStep dirty_ring_[kDirtyHistory];size_t dirty_head_=0;uint64_t last_presented_gen_=0;
+    DkDevice device_=nullptr;DkQueue queue_=nullptr;DkSwapchain swapchain_=nullptr;
     SwitchM3GGpu m3gGpu_;
     DkMemBlock vertexCode_=nullptr,fragmentCode_=nullptr,gainsMemory_=nullptr;DkShader vertexShader_={},fragmentShader_={};
     uint32_t chromeOffset_=0,stagingBytes_=0;bool ready_=false;Timings timings_;

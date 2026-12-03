@@ -5,6 +5,7 @@
  * Build this unit plus puff.c; do not separately compile implementation .inc files.
  */
 #include "optimization_config.h"
+#include "input_window_rate.h"
 #include <cstdlib>
 #include "repaint_input_loop_shape.h"
 static int64_t repaint_input_probe_deadline=0;
@@ -111,6 +112,7 @@ static uint64_t repaint_input_probe_checked=0,repaint_input_probe_hits=0;
 #include <iostream>
 #include <setjmp.h>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -947,7 +949,8 @@ struct Monitor {
 // Runtime scheduling still uses the real clocks: game timing is unchanged.
 struct SaveClockAnchor { uint64_t exec_epoch = 0, anchor_epoch = 0; bool valid = false; int64_t ms = 0, us = 0; };
  VMS_EXEC_ACCESSOR(g_save_clock, SaveClockAnchor)
-static void dispatch_key(int code, bool release);
+static void dispatch_key(int code, bool release, int64_t sampled_us=0);
+static void input_window_reset();
 static void repaint_current(int synchronous_canvas = 0);
 static JavaThreadContext& current_context() { return VMS_EXEC(g_running_thread) ? *VMS_EXEC(g_running_thread) : VMS_EXEC(g_main_thread); }
 static void release_frame_monitor(Frame& fr);
@@ -1122,6 +1125,7 @@ static void speed_reset_frame_wait(JavaThreadContext& t) {
     bracketed_draw_sleep_cancel(t);
 }
 static void speed_reset_learning() {
+    input_window_reset();
     VMS_EXEC(g_exec_ctx).frozen_frame_sleep={};
     serial_worker_cancel();
     relay_cancel();
@@ -1568,12 +1572,21 @@ static int alloc_slot() {
     VMS_HEAP(g_interpreter_gc).allocated(VMS_HEAP(g_heap).size()-1,resver::g_epoch,VMS_HEAP(g_heap).size());
     return (int)VMS_HEAP(g_heap).size() - 1;
 }
+static inline int32_t resolve_array_elem_cls_fast(const std::string& desc) {
+    if (desc == "[Ljava/lang/Object;") return -2;
+    if (desc.size() > 3 && desc[0] == '[' && desc[1] == 'L' && desc.back() == ';') {
+        const auto it = VMS_CL(g_class_index).find(desc.substr(2, desc.size() - 3));
+        if (it != VMS_CL(g_class_index).end()) return int32_t(it->second);
+    }
+    return -1;
+}
 static int alloc_array(const std::string& descriptor, size_t length) {
     int ref = alloc_slot();
     Obj& o = VMS_HEAP(g_heap)[ref];
     if (!o.elems.reset(descriptor, length, &VMS_HEAP(g_primitive_buffers))) die("invalid array descriptor or length");
     o.is_array = true;
     o.is_object_array = (descriptor == "[Ljava/lang/Object;");
+    o.array_elem_cls = resolve_array_elem_cls_fast(descriptor);
     o.array_desc = descriptor;
     uint64_t bytes = o.elems.payload_bytes();
     VMS_HEAP(g_array_payload_live) += bytes;
@@ -1603,12 +1616,27 @@ static Method* method_at(uint32_t loc) {
 }
 static int graphics_intrinsic(Method* mm) {
     if (!mm || !mm->native || (mm->flags & 0x0028)) return 0;
-    if (VMS_CL(g_classes)[mm->class_id].name != "javax/microedition/lcdui/Graphics") return 0;
+    const std::string& cn = VMS_CL(g_classes)[mm->class_id].name;
+    if (cn == "com/nokia/mid/ui/DirectGraphics") {
+        if (mm->name == "setARGBColor" && mm->desc == "(I)V") return 26;
+        if (mm->name == "drawImage" && mm->desc == "(Ljavax/microedition/lcdui/Image;IIII)V") return 27;
+        if (mm->name == "drawPixels" && mm->desc == "([IZIIIIIIII)V") return 28;
+        return 0;
+    }
+    if (cn != "javax/microedition/lcdui/Graphics") return 0;
     if (mm->name == "drawImage" && mm->desc=="(Ljavax/microedition/lcdui/Image;III)V") return 1;
     if (mm->name == "drawRegion" && mm->desc=="(Ljavax/microedition/lcdui/Image;IIIIIIII)V") return 2;
     if (mm->name == "fillRect" && mm->desc=="(IIII)V") return 3;
     if (mm->name == "drawLine" && mm->desc=="(IIII)V") return 9;
     if (mm->name == "drawRGB" && mm->desc=="([IIIIIIIZ)V") return 17;
+    if (mm->name == "drawRect" && mm->desc=="(IIII)V") return 18;
+    if (mm->name == "fillTriangle" && mm->desc=="(IIIIII)V") return 19;
+    if (mm->name == "drawRoundRect" && mm->desc=="(IIIIII)V") return 20;
+    if (mm->name == "fillRoundRect" && mm->desc=="(IIIIII)V") return 21;
+    if (mm->name == "drawArc" && mm->desc=="(IIIIII)V") return 22;
+    if (mm->name == "fillArc" && mm->desc=="(IIIIII)V") return 23;
+    if (mm->name == "drawString" && mm->desc=="(Ljava/lang/String;III)V") return 24;
+    if (mm->name == "setFont" && mm->desc=="(Ljavax/microedition/lcdui/Font;)V") return 25;
     if(J2ME_OPT_GFX_STATE) {
         if(mm->name=="setColor" && mm->desc=="(I)V")return 4;
         if(mm->name=="setColor" && mm->desc=="(III)V")return 5;
@@ -1838,12 +1866,28 @@ static int gbk_cp(unsigned a, unsigned b) {
 }
 #include "string_encoding.h"
 #include "self_exit_hint.h"
-static int make_string(const std::string& s) {
-    std::string copy = s;
-    int cid = ensure_class("java/lang/String");
-    int ref = alloc_obj(cid);
+static int cached_string_class_id() {
+    static uint64_t cached_epoch = UINT64_MAX;
+    static int cached_cid = -1;
+    const auto& classes = VMS_CL(g_classes);
+    if (cached_epoch == resver::g_epoch && cached_cid >= 0 && size_t(cached_cid) < classes.size() &&
+        classes[size_t(cached_cid)].name == "java/lang/String") {
+        return cached_cid;
+    }
+    const int cid = ensure_class("java/lang/String");
+    cached_epoch = resver::g_epoch;
+    cached_cid = cid;
+    return cid;
+}
+static int make_string_sv(std::string_view s) {
+    std::string copy(s);
+    const int cid = cached_string_class_id();
+    const int ref = alloc_obj(cid);
     VMS_HEAP(g_heap)[ref].text = std::move(copy);
     return ref;
+}
+static int make_string(const std::string& s) {
+    return make_string_sv(s);
 }
 static int literal_string(const std::string& s, int candidate) {
     // Class loading can allocate, so never keep a borrowed source string.
@@ -1909,13 +1953,56 @@ static int copy_ascii_string_bytes(int self) {
 #endif
 #include "exception_trace.h"
 #include "p8_diag.h"
-static void throw_new(const std::string& cls, const std::string& msg) {
+static void throw_new(std::string_view cls, std::string_view msg) {
 #ifdef J2ME_TRACE_THROW
-    log_line("TRACE_THROW "+cls+" "+msg);
+    log_line("TRACE_THROW " + std::string(cls) + " " + std::string(msg));
 #endif
-    int cid = ensure_class(cls);
+    struct CachedExClass { const char* name; size_t len; int cid; int detail_slot; };
+    static uint64_t ex_cache_epoch = UINT64_MAX;
+    static CachedExClass ex_cache[] = {
+        {"java/lang/NullPointerException", 30, -1, -2},
+        {"java/lang/ArrayIndexOutOfBoundsException", 40, -1, -2},
+        {"java/lang/IndexOutOfBoundsException", 35, -1, -2},
+        {"java/lang/ClassCastException", 28, -1, -2},
+        {"java/lang/ArithmeticException", 29, -1, -2},
+        {"java/lang/IllegalArgumentException", 34, -1, -2},
+        {"java/lang/NumberFormatException", 31, -1, -2},
+        {"java/lang/NegativeArraySizeException", 36, -1, -2},
+        {"java/lang/ArrayStoreException", 29, -1, -2},
+        {"java/lang/StringIndexOutOfBoundsException", 41, -1, -2},
+    };
+    if (ex_cache_epoch != resver::g_epoch) {
+        ex_cache_epoch = resver::g_epoch;
+        for (auto& e : ex_cache) { e.cid = -1; e.detail_slot = -2; }
+    }
+    int cid = -1, detail_slot = -2;
+    if (cls.size() >= 28 && cls.size() <= 41 && cls.compare(0, 10, "java/lang/") == 0) {
+        const auto& classes = VMS_CL(g_classes);
+        for (auto& e : ex_cache) {
+            if (e.len != cls.size() || std::memcmp(e.name + 10, cls.data() + 10, cls.size() - 10) != 0) continue;
+            if (e.cid >= 0 && size_t(e.cid) < classes.size() && classes[size_t(e.cid)].name == cls && e.detail_slot != -2) {
+                cid = e.cid;
+                detail_slot = e.detail_slot;
+            } else {
+                cid = ensure_class(std::string(cls));
+                Field* f = find_field(cid, "detail", "Ljava/lang/String;");
+                detail_slot = f ? f->slot : -1;
+                e.cid = cid;
+                e.detail_slot = detail_slot;
+            }
+            break;
+        }
+    }
+    if (cid < 0) {
+        cid = ensure_class(std::string(cls));
+        Field* f = find_field(cid, "detail", "Ljava/lang/String;");
+        detail_slot = f ? f->slot : -1;
+    }
     int ref = alloc_obj(cid);
-    if (Field* f = find_field(cid, "detail", "Ljava/lang/String;")) VMS_HEAP(g_heap)[ref].fields[f->slot] = Value::of_ref(make_string(msg));
+    if (detail_slot >= 0) {
+        const int msg_ref = make_string_sv(msg);
+        VMS_HEAP(g_heap)[ref].fields[size_t(detail_slot)] = Value::of_ref(msg_ref);
+    }
     capture_exception_trace(ref);
     throw_ref(ref);
 }
@@ -2147,9 +2234,11 @@ static bool pixel_dimensions(int target, int& w, int& h) {
     w = VMS_HEAP(g_heap)[target].width; h = VMS_HEAP(g_heap)[target].height;
     return true;
 }
+namespace m3g_native_batch { static void flush_for_resource(int ref); }
 static std::vector<uint8_t>* pixels_of(int target, int& w, int& h) {
     if (!pixel_dimensions(target,w,h)) return nullptr;
     if (!target) return &VMS_RS(g_fb);
+    m3g_native_batch::flush_for_resource(target);
     // P2.5: the mutable image view is the image write barrier (short borrow; pixels and alpha).
     VMS_HEAP(g_heap)[target].image_content_version = resver::tick(); ++resver::g_stats.image_content;
     return &VMS_HEAP(g_heap)[target].pixels;
@@ -2273,7 +2362,8 @@ static void fill_rect(int gfx, int target, int64_t x, int64_t y, int w, int h, i
     auto surface=gfx_surface(gfx,target,*px,tw,th);
 
     if(surface.opacity!=255||surface.alpha) {
-        for(int64_t yy=b.top;yy<b.bottom;++yy)for(int64_t xx=b.left;xx<b.right;++xx)surface.put(xx,yy,uint32_t(rgb));
+        const auto sb=surface.bounds();
+        for(int64_t yy=b.top;yy<b.bottom;++yy) surface.fill_span(yy,b.left,b.right,uint32_t(rgb),sb);
         return;
     }
     uint8_t r=(rgb>>16)&255,g=(rgb>>8)&255,blue=rgb&255;
@@ -2335,6 +2425,7 @@ static void prepare_game_fonts() {
 static void draw_string(int gfx, int target, int x, int y, int color, const std::string& s) {
     int tw=0,th=0;auto* px=pixels_of(target,tw,th);if(!px)return;
     auto surface=gfx_surface(gfx,target,*px,tw,th);
+    const auto sb=surface.bounds();
     const MidpFont font=midp_font(gfx,true);
     const int h=font.pixels();int64_t cx=x;size_t i=0;
 
@@ -2382,13 +2473,13 @@ static void draw_string(int gfx, int target, int x, int y, int color, const std:
                 } else if((row+latin_row_bias)*16/h<16&&(bits_at((row+latin_row_bias)*16/h)&(0x8000>>(col*source_width/glyph_width))))coverage=255;
                 if(!coverage)continue;
                 surface.opacity=(opacity*coverage+127)/255;
-                surface.put(cx+inset+col+shift,int64_t(y)+row,uint32_t(color));
-                if(font.style&1)surface.put(cx+inset+col+shift+1,int64_t(y)+row,uint32_t(color));
+                surface.put_in_bounds(cx+inset+col+shift,int64_t(y)+row,uint32_t(color),sb);
+                if(font.style&1)surface.put_in_bounds(cx+inset+col+shift+1,int64_t(y)+row,uint32_t(color),sb);
             }
         }
         surface.opacity=opacity;
         // 0.2.108: underline uniformly 1px below the baseline row for every size.
-        if(font.style&4)for(int col=0;col<advance;++col)surface.put(cx+col,int64_t(y)+font.baseline()+1,uint32_t(color));
+        if(font.style&4)surface.fill_span(int64_t(y)+font.baseline()+1,cx,cx+advance,uint32_t(color),sb);
         cx+=advance;
     }
 }
@@ -2427,9 +2518,7 @@ static int gfx_query_intrinsic(int kind,int self,Method* method) {
             if(kind==10)result=difference(clip_on?gf->clip_x:0,gf?gf->tx:0);
             else if(kind==11)result=difference(clip_on?gf->clip_y:0,gf?gf->ty:0);
             else {
-                // The native width/height queries borrow pixels even with an
-                // explicit clip; retain that existing image-version barrier.
-                int w=0,h=0;pixels_of(target,w,h);
+                int w=0,h=0;pixel_dimensions(target,w,h);
                 result=kind==12?(clip_on?std::max(0,gf->clip_w):w):(clip_on?std::max(0,gf->clip_h):h);
             }
         }
@@ -2476,12 +2565,52 @@ static void gfx_intrinsic(int kind, Value* a) {
         }
         diag_native_leave(diagnostic);return;
     }
+    if(kind>=26 && kind<=28) {
+        const int self=a[0].ref;
+        int gfx=0;
+        if(Field* f=find_field(VMS_HEAP(g_heap)[self].cls,"g","Ljavax/microedition/lcdui/Graphics;"))
+            gfx=VMS_HEAP(g_heap)[self].fields[f->slot].ref;
+        if(kind==26) {
+            if(gfx){gfx_fast_set_color(gfx,a[1].i);gfx_opacity_set(gfx,uint32_t(a[1].i)>>24);}
+            return;
+        }
+        const GfxFastCache* gf=gfx_fast_of(gfx);
+        const int target=gf?gf->target:0;
+        const int tx=gf?gf->tx:0, ty=gf?gf->ty:0;
+        GraphicsGlobalScope global_sample(VMS_RS(g_graphics_profile),target!=0);
+        GraphicsProfileScope native_sample(VMS_RS(g_graphics_profile),1);
+        if(kind==27) {
+            const int img=a[1].ref, t=pixel_compat236::transform(a[5].i);
+            if(!img){throw_new("java/lang/NullPointerException","Nokia image");return;}
+            const int anchor=a[4].i, horizontal=anchor&13, vertical=anchor&50;
+            if(t<0||(anchor&&((anchor&~63)||(horizontal!=1&&horizontal!=4&&horizontal!=8)||(vertical!=2&&vertical!=16&&vertical!=32)))) {
+                throw_new("java/lang/IllegalArgumentException","Nokia transform or anchor");return;
+            }
+            const int w=VMS_HEAP(g_heap)[img].width, h=VMS_HEAP(g_heap)[img].height;
+            auto dg_coord=[](int x,int y){uint32_t bits=uint32_t(x)+uint32_t(y);int32_t result;std::memcpy(&result,&bits,4);return int(result);};
+            int x=dg_coord(a[2].i,tx), y=dg_coord(a[3].i,ty);
+            apply_anchor(anchor,x,y,t>=4?h:w,t>=4?w:h);
+            draw_region(gfx,target,img,0,0,w,h,t,x,y);
+            return;
+        }
+        const int arr=a[1].ref, w=a[7].i, h=a[8].i, format=a[10].i;
+        if(!arr){throw_new("java/lang/NullPointerException","Nokia pixels");return;}
+        if(w<0||h<0||pixel_compat236::transform(a[9].i)<0||(format!=888&&format!=8888&&format!=0x8888)) {
+            throw_new("java/lang/IllegalArgumentException","Nokia pixel format/shape");return;
+        }
+        if(!raster_primitives::array_range(VMS_HEAP(g_heap)[arr].elems.size(),a[3].i,a[4].i,w,h)) {
+            throw_new("java/lang/ArrayIndexOutOfBoundsException","Nokia pixel range");return;
+        }
+        blit_argb(gfx,target,tx,ty,arr,a[3].i,a[4].i,a[5].i,a[6].i,w,h,a[9].i,a[2].i!=0&&format!=888);
+        return;
+    }
     int self=a[0].ref;
     const GfxFastCache* gf=gfx_fast_of(self);
     const int target=gf?gf->target:0;
     GraphicsGlobalScope global_sample(VMS_RS(g_graphics_profile),target!=0);
     GraphicsProfileScope native_sample(VMS_RS(g_graphics_profile), (kind==6||kind==7)?2:(kind==1||kind==2)?1:0);
     auto coord=[](int x,int y){uint32_t bits=uint32_t(x)+uint32_t(y);int32_t result;std::memcpy(&result,&bits,4);return (int)result;};
+    if(kind==25) {midp_font_set(self,midp_font(a[1].ref),true);return;}
     if(kind==4) {gfx_fast_set_color(self,a[1].i&0xffffff);gfx_opacity_set(self,255);return;}
     if(kind==5) {
         if(a[1].i<0||a[1].i>255||a[2].i<0||a[2].i>255||a[3].i<0||a[3].i>255) {
@@ -2492,7 +2621,7 @@ static void gfx_intrinsic(int kind, Value* a) {
     int tx=gf?gf->tx:0, ty=gf?gf->ty:0;
     if(kind==8) {gfx_fast_set_translate(self,coord(tx,a[1].i),coord(ty,a[2].i));return;}
     if(kind==6 || kind==7) {
-        int tw=0,th=0;pixels_of(target,tw,th);
+        int tw=0,th=0;pixel_dimensions(target,tw,th);
         const int64_t x=coord(a[1].i,tx),y=coord(a[2].i,ty);
         auto b=raster_primitives::intersect({0,0,tw,th},{x,y,x+std::max(0,a[3].i),y+std::max(0,a[4].i)});
         if(kind==7)b=raster_primitives::intersect(b,gfx_bounds(self,tw,th));
@@ -2506,6 +2635,41 @@ static void gfx_intrinsic(int kind, Value* a) {
         int x=coord(a[1].i,tx), y=coord(a[2].i,ty);
         note_rect(x,y,a[3].i,a[4].i,color&0xffffff);
         { p86::Scope p86_scope(p86::FillRect,target!=0,uint64_t(std::max(0,a[3].i))*uint64_t(std::max(0,a[4].i))); fill_rect(self,target,x,y,a[3].i,a[4].i,color); }
+        return;
+    }
+    if(kind>=18 && kind<=23) {
+        const int color=gf?gf->color:0;
+        int tw=0,th=0;auto* px=pixels_of(target,tw,th);
+        if(kind==19) {
+            if(px) {
+                auto surface=gfx_surface(self,target,*px,tw,th);
+                raster_primitives::triangle(surface,coord(a[1].i,tx),coord(a[2].i,ty),coord(a[3].i,tx),coord(a[4].i,ty),coord(a[5].i,tx),coord(a[6].i,ty),uint32_t(color));
+            }
+            return;
+        }
+        const int x=coord(a[1].i,tx), y=coord(a[2].i,ty), w=a[3].i, h=a[4].i;
+        if(px) {
+            auto surface=gfx_surface(self,target,*px,tw,th);
+            const Field* stroke=find_field(VMS_HEAP(g_heap)[self].cls,"strokeStyle","I");
+            const bool is_dotted=stroke&&size_t(stroke->slot)<VMS_HEAP(g_heap)[self].fields.size()&&VMS_HEAP(g_heap)[self].fields[stroke->slot].i==1;
+            if(kind==18)raster_primitives::rect(surface,x,y,w,h,uint32_t(color),true,is_dotted);
+            else if(kind==22||kind==23)raster_primitives::arc(surface,x,y,w,h,a[5].i,a[6].i,uint32_t(color),kind==22,is_dotted);
+            else raster_primitives::round_rect(surface,x,y,w,h,a[5].i,a[6].i,uint32_t(color),kind==20,is_dotted);
+        }
+        note_rect(x,y,w,h,color&0xffffff);
+        return;
+    }
+    if(kind==24) {
+        const int color=gf?gf->color:0;
+        if(!a[1].ref){throw_new("java/lang/NullPointerException","string");return;}
+        if(!gfx_anchor_ok(a[4].i,true)){throw_new("java/lang/IllegalArgumentException","text anchor");return;}
+        const std::string& text=read_string(a[1].ref);
+        int x=coord(a[2].i,tx), y=coord(a[3].i,ty);
+        const MidpFont font=midp_font(self,true);
+        const int anchor=a[4].i;
+        apply_anchor(anchor&~64,x,y,text_width(text,font),font.height());
+        if(anchor&64)y=coord(y,int(0u-uint32_t(font.baseline())));
+        note_text(text);draw_string(self,target,x,y,color,text);
         return;
     }
     if(kind==17) {
@@ -2560,15 +2724,71 @@ static void draw_region(int gfx, int target, int image_ref, int sx, int sy, int 
             if(w<=0||h<=0||src.width<=0||src.height<=0||transform<0||transform>7||
                count>src.pixels.size()/3||(!src.alpha.empty()&&count>src.alpha.size()))return;
             auto surface=gfx_surface(gfx,target,*dst,tw,th);
+            const auto sb=surface.bounds();
             const int ow=transform>=4?h:w,oh=transform>=4?w:h;
-            auto b=raster_primitives::intersect(surface.bounds(),{dx,dy,int64_t(dx)+ow,int64_t(dy)+oh});
-            for(int64_t yy=b.top;yy<b.bottom;++yy)for(int64_t xx=b.left;xx<b.right;++xx) {
-                int u=0,v=0;pixel_compat236::inverse(transform,w,h,int(xx-dx),int(yy-dy),u,v);
-                const int64_t source_x=int64_t(u)+sx,source_y=int64_t(v)+sy;
-                if(source_x<0||source_y<0||source_x>=src.width||source_y>=src.height)continue;
-                size_t i=size_t(source_y)*src.width+size_t(source_x);
-                surface.opacity=src.alpha.empty()?255:src.alpha[i];
-                surface.put(xx,yy,(unsigned(src.pixels[i*3])<<16)|(unsigned(src.pixels[i*3+1])<<8)|src.pixels[i*3+2]);
+            auto b=raster_primitives::intersect(sb,{dx,dy,int64_t(dx)+ow,int64_t(dy)+oh});
+            if(b.left>=b.right||b.top>=b.bottom)return;
+            const uint8_t* const spx=src.pixels.data();
+            const uint8_t* const sa_ptr=src.alpha.empty()?nullptr:src.alpha.data();
+            uint8_t* const dpx=dst->data();
+            uint8_t* const da_ptr=surface.alpha?surface.alpha->data():nullptr;
+            const size_t da_sz=surface.alpha?surface.alpha->size():0;
+            const size_t dpx_sz=dst->size();
+            auto blend_px=[&](size_t di_px, size_t si_px) {
+                const unsigned sa=sa_ptr?sa_ptr[si_px]:255u;
+                if(!sa)return;
+                const size_t di3=di_px*3, si3=si_px*3;
+                if(di3+2>=dpx_sz)return;
+                const unsigned r=spx[si3], g=spx[si3+1], bl=spx[si3+2];
+                if(sa==255) {
+                    dpx[di3]=uint8_t(r);dpx[di3+1]=uint8_t(g);dpx[di3+2]=uint8_t(bl);
+                    if(da_ptr&&di_px<da_sz)da_ptr[di_px]=255;
+                    return;
+                }
+                const unsigned da=(da_ptr&&di_px<da_sz)?da_ptr[di_px]:255u;
+                if(da==255) {
+                    const unsigned inv=255u-sa;
+                    dpx[di3]=uint8_t(raster_primitives::div255_floor(r*sa+unsigned(dpx[di3])*inv+127u));
+                    dpx[di3+1]=uint8_t(raster_primitives::div255_floor(g*sa+unsigned(dpx[di3+1])*inv+127u));
+                    dpx[di3+2]=uint8_t(raster_primitives::div255_floor(bl*sa+unsigned(dpx[di3+2])*inv+127u));
+                } else if(da==0) {
+                    dpx[di3]=uint8_t(r);dpx[di3+1]=uint8_t(g);dpx[di3+2]=uint8_t(bl);
+                    if(da_ptr&&di_px<da_sz)da_ptr[di_px]=uint8_t(sa);
+                } else {
+                    const unsigned sw=sa*255u, dw=da*(255u-sa), denom=sw+dw, half=denom/2;
+                    dpx[di3]=uint8_t((r*sw+unsigned(dpx[di3])*dw+half)/denom);
+                    dpx[di3+1]=uint8_t((g*sw+unsigned(dpx[di3+1])*dw+half)/denom);
+                    dpx[di3+2]=uint8_t((bl*sw+unsigned(dpx[di3+2])*dw+half)/denom);
+                    da_ptr[di_px]=uint8_t(raster_primitives::div255_floor(denom+127u));
+                }
+            };
+            if(transform==0) {
+                for(int64_t yy=b.top;yy<b.bottom;++yy) {
+                    const int64_t source_y=(yy-dy)+sy;
+                    if(source_y<0||source_y>=src.height)continue;
+                    int64_t xx0=std::max(b.left, int64_t(dx)-sx);
+                    int64_t xx1=std::min(b.right, int64_t(dx)+src.width-sx);
+                    if(xx0>=xx1)continue;
+                    size_t si=size_t(source_y)*size_t(src.width)+size_t((xx0-dx)+sx);
+                    size_t di=size_t(yy)*size_t(tw)+size_t(xx0);
+                    if(!sa_ptr && (di+size_t(xx1-xx0))*3<=dpx_sz) {
+                        const size_t n=size_t(xx1-xx0);
+                        std::memcpy(dpx+di*3,spx+si*3,n*3);
+                        if(da_ptr&&di+n<=da_sz)std::memset(da_ptr+di,255,n);
+                    } else {
+                        for(int64_t xx=xx0;xx<xx1;++xx,++si,++di) blend_px(di,si);
+                    }
+                }
+            } else {
+                for(int64_t yy=b.top;yy<b.bottom;++yy) {
+                    const size_t drow=size_t(yy)*size_t(tw);
+                    for(int64_t xx=b.left;xx<b.right;++xx) {
+                        int u=0,v=0;pixel_compat236::inverse(transform,w,h,int(xx-dx),int(yy-dy),u,v);
+                        const int64_t source_x=int64_t(u)+sx,source_y=int64_t(v)+sy;
+                        if(source_x<0||source_y<0||source_x>=src.width||source_y>=src.height)continue;
+                        blend_px(drow+size_t(xx), size_t(source_y)*size_t(src.width)+size_t(source_x));
+                    }
+                }
             }
         } else raster_region::draw(src.pixels, src.alpha, src.width, src.height, *dst, tw, th,
                             sx, sy, w, h, transform, dx, dy, clip);
@@ -2594,20 +2814,25 @@ static void blit_argb(int gfx, int target, int tx, int ty, int array, int offset
     };
     if(mutable_argb_target236(target)) {
         auto surface=gfx_surface(gfx,target,*dst,tw,th);
+        const auto sb=surface.bounds();
+        const size_t esz=e.size();
         for(int64_t yy=b.top;yy<b.bottom;++yy)for(int64_t xx=b.left;xx<b.right;++xx) {
             int sx=0,sy=0;pixel_compat236::inverse(t,w,h,int(xx-ox),int(yy-oy),sx,sy);
             int64_t idx=int64_t(offset)+int64_t(sy)*scan+sx;
-            if(idx<0||uint64_t(idx)>=e.size())continue;
-            uint32_t c=uint32_t(e.get(size_t(idx)).i);surface.opacity=trans?c>>24:255;
-            surface.put(xx,yy,c);++written;
+            if(idx<0||uint64_t(idx)>=esz)continue;
+            uint32_t c=ints?uint32_t(ints[size_t(idx)]):uint32_t(e.get(size_t(idx)).i);
+            surface.opacity=trans?(c>>24):255u;
+            if(!surface.opacity){++written;continue;}
+            surface.put_in_bounds(xx,yy,c,sb);++written;
         }
     } else if(ints && manip==0 && (reinterpret_cast<uintptr_t>(ints)&3)==0) {
+        const size_t esz=e.size();
         if(!trans) {
             for(int64_t yy=b.top;yy<b.bottom;++yy) {
                 int64_t sy=yy-oy;
                 int64_t first=int64_t(offset)+sy*scan+(b.left-ox);
                 int n=int(b.right-b.left);
-                if(first<0||n<=0||uint64_t(first)+uint64_t(n)>e.size()) continue;
+                if(first<0||n<=0||uint64_t(first)+uint64_t(n)>esz) continue;
                 const int32_t* row=ints+first;
                 uint8_t* out=dst->data()+(size_t(yy)*size_t(tw)+size_t(b.left))*3;
                 for(int i=0;i<n;++i,out+=3) {
@@ -2621,20 +2846,21 @@ static void blit_argb(int gfx, int target, int tx, int ty, int array, int offset
             for(int64_t yy=b.top;yy<b.bottom;++yy) {
                 int64_t sy=yy-oy;
                 int64_t origin=int64_t(offset)+sy*scan-ox;
+                uint8_t* row_out=dst->data()+(size_t(yy)*size_t(tw))*3;
                 for(int64_t xx=b.left;xx<b.right;) {
                     int64_t idx=origin+xx;
-                    if(idx<0||uint64_t(idx)>=e.size()){++xx;continue;}
+                    if(idx<0||uint64_t(idx)>=esz){++xx;continue;}
                     uint32_t argb=uint32_t(ints[idx]);
                     unsigned a=argb>>24;
                     if(!a){++xx;continue;}
                     if(a==255) {
-                        int64_t run=xx;
+                        int64_t run=xx+1;
                         while(run<b.right) {
                             int64_t ri=origin+run;
-                            if(ri<0||uint64_t(ri)>=e.size()||(uint32_t(ints[ri])>>24)!=255) break;
+                            if(ri<0||uint64_t(ri)>=esz||(uint32_t(ints[ri])>>24)!=255) break;
                             ++run;
                         }
-                        uint8_t* out=dst->data()+(size_t(yy)*size_t(tw)+size_t(xx))*3;
+                        uint8_t* out=row_out+size_t(xx)*3;
                         for(int64_t k=xx;k<run;++k,out+=3) {
                             uint32_t c=uint32_t(ints[origin+k]);
                             out[0]=uint8_t(c>>16);out[1]=uint8_t(c>>8);out[2]=uint8_t(c);
@@ -2644,10 +2870,42 @@ static void blit_argb(int gfx, int target, int tx, int ty, int array, int offset
                         xx=run;
                         continue;
                     }
-                    uint32_t dst_rgb=uint32_t(get_px(*dst,tw,th,int(xx),int(yy)));
-                    store(xx,yy,raster_primitives::source_over(argb,dst_rgb,true));
+                    uint8_t* out=row_out+size_t(xx)*3;
+                    const unsigned inv=255u-a;
+                    const uint8_t rr=uint8_t(raster_primitives::div255_floor(((argb>>16)&255u)*a+unsigned(out[0])*inv));
+                    const uint8_t gg=uint8_t(raster_primitives::div255_floor(((argb>>8)&255u)*a+unsigned(out[1])*inv));
+                    const uint8_t bb=uint8_t(raster_primitives::div255_floor((argb&255u)*a+unsigned(out[2])*inv));
+                    out[0]=rr;out[1]=gg;out[2]=bb;
+                    if(!written)sample=(int(rr)<<16)|(int(gg)<<8)|int(bb);
+                    ++written;
                     ++xx;
                 }
+            }
+        }
+    } else if(ints && (reinterpret_cast<uintptr_t>(ints)&3)==0) {
+        const size_t esz=e.size();
+        for(int64_t yy=b.top;yy<b.bottom;++yy) {
+            uint8_t* out=dst->data()+(size_t(yy)*size_t(tw)+size_t(b.left))*3;
+            const int dy_i=int(yy-oy);
+            for(int64_t xx=b.left;xx<b.right;++xx,out+=3) {
+                int sx=0,sy=0;pixel_compat236::inverse(t,w,h,int(xx-ox),dy_i,sx,sy);
+                int64_t idx=int64_t(offset)+int64_t(sy)*scan+sx;
+                if(idx<0||uint64_t(idx)>=esz)continue;
+                uint32_t argb=uint32_t(ints[size_t(idx)]);
+                unsigned a=trans?(argb>>24):255u;
+                if(!a)continue;
+                if(a==255) {
+                    out[0]=uint8_t(argb>>16);out[1]=uint8_t(argb>>8);out[2]=uint8_t(argb);
+                    if(!written)sample=int(argb&0xffffff);
+                } else {
+                    const unsigned inv=255u-a;
+                    const uint8_t rr=uint8_t(raster_primitives::div255_floor(((argb>>16)&255u)*a+unsigned(out[0])*inv));
+                    const uint8_t gg=uint8_t(raster_primitives::div255_floor(((argb>>8)&255u)*a+unsigned(out[1])*inv));
+                    const uint8_t bb=uint8_t(raster_primitives::div255_floor((argb&255u)*a+unsigned(out[2])*inv));
+                    out[0]=rr;out[1]=gg;out[2]=bb;
+                    if(!written)sample=(int(rr)<<16)|(int(gg)<<8)|int(bb);
+                }
+                ++written;
             }
         }
     } else {
@@ -2664,12 +2922,13 @@ static void blit_argb(int gfx, int target, int tx, int ty, int array, int offset
 }
 static void read_argb(int target, int tx, int ty, int array, int offset, int scan, int x, int y, int w, int h) {
     if(array<=0||array>=(int)VMS_HEAP(g_heap).size()||w<=0||h<=0) return;
-    int tw=0,th=0;auto* src=pixels_of(target,tw,th);if(!src)return;
+    int tw=0,th=0;if(!pixel_dimensions(target,tw,th))return;
+    const auto& src=target?VMS_HEAP(g_heap)[target].pixels:VMS_RS(g_fb);
     auto& e=VMS_HEAP(g_heap)[array].elems;
     const int64_t left=int64_t(x)+tx,top=int64_t(y)+ty;
     const auto* alpha=target>0?&VMS_HEAP(g_heap)[target].alpha:nullptr;
     const uint64_t image_size=tw>0&&th>0?uint64_t(tw)*th:0;
-    if(left>=0&&top>=0&&left+w<=tw&&top+h<=th&&image_size<=src->size()/3&&
+    if(left>=0&&top>=0&&left+w<=tw&&top+h<=th&&image_size<=src.size()/3&&
        (!alpha||alpha->empty()||alpha->size()>=image_size)&&
        raster_primitives::array_range(e.size(),offset,scan,w,h)){
         // Validate both planes and the entire strided destination before
@@ -2680,7 +2939,7 @@ static void read_argb(int target, int tx, int ty, int array, int offset, int sca
             for(int yy=0;yy<h;++yy){
                 const size_t source_row=size_t(top+yy)*size_t(tw)+size_t(left);
                 const size_t output_row=size_t(int64_t(offset)+int64_t(yy)*scan);
-                const uint8_t* rgb=src->data()+3*source_row;
+                const uint8_t* rgb=src.data()+3*source_row;
                 uint8_t* dst=out+4*output_row;
                 for(int xx=0;xx<w;++xx,rgb+=3,dst+=4){
                     const uint32_t a=alpha_bytes?alpha_bytes[source_row+size_t(xx)]:255;
@@ -2696,7 +2955,7 @@ static void read_argb(int target, int tx, int ty, int array, int offset, int sca
         if(idx<0||uint64_t(idx)>=e.size())continue;
         int64_t sx=int64_t(x)+tx+xx,sy=int64_t(y)+ty+yy;
         if(sx<0||sy<0||sx>=tw||sy>=th)continue;
-        uint32_t pixel=uint32_t(get_px(*src,tw,th,int(sx),int(sy)));
+        uint32_t pixel=uint32_t(get_px(src,tw,th,int(sx),int(sy)));
         if(target>0&&size_t(target)<VMS_HEAP(g_heap).size()&&size_t(sy)*tw+size_t(sx)<VMS_HEAP(g_heap)[target].alpha.size())pixel=(pixel&0xffffff)|(uint32_t(VMS_HEAP(g_heap)[target].alpha[size_t(sy)*tw+size_t(sx)])<<24);
         int32_t value;std::memcpy(&value,&pixel,sizeof(value));
         e.set(size_t(idx),Value::of_i(value));
@@ -2708,7 +2967,7 @@ static void gfx_bind(int gid, int target, int color) {
     gfx_opacity_set(gid,255);
     int& tx_ref = (VMS_RS(g_gfx_tx)[gid] = 0);
     int& ty_ref = (VMS_RS(g_gfx_ty)[gid] = 0);
-    int w=0,h=0;pixels_of(target,w,h);
+    int w=0,h=0;pixel_dimensions(target,w,h);
     Clip& clip_ref = (VMS_RS(g_clip)[gid] = Clip{0,0,w,h,true});
     heap_raw_ensure();
     if (gid > 0 && size_t(gid) < g_heap_raw.size()) {
@@ -2817,8 +3076,8 @@ static void reset_game_keys(int canvas) {
     if (Value* held = game_canvas_state(canvas, "keyHeld")) *held = Value{};
     if (Value* latched = game_canvas_state(canvas, "keyLatched")) *latched = Value{};
 }
-#define J2ME_WAR_DOUBLETAP_VM
-#undef J2ME_WAR_DOUBLETAP_VM
+#include "input_window_rate.inc"
+#include "native_gesture_runtime.inc"
 static bool decode_png(const std::vector<uint8_t>& bytes,std::vector<uint8_t>& rgb,std::vector<uint8_t>& alpha,int& w,int& h,std::string& error){
     native_image::Diagnostics diagnostics;
     const bool ok=native_image::decode_png(bytes,rgb,alpha,w,h,error,diagnostics);
@@ -3008,7 +3267,8 @@ static void repaint_input_probe(int,const Method*);
 #include "runtime/media_events.inc"
 #include "runtime/midp_bridge.inc"
 
-static void place_args(std::vector<Value>& locals, const std::vector<Value>& a) {
+template<class Vec>
+static void place_args(Vec& locals, const std::vector<Value>& a) {
     int slot = 0;
     for (auto& v : a) {
         if (slot < (int)locals.size()) locals[slot] = v;
@@ -3016,6 +3276,77 @@ static void place_args(std::vector<Value>& locals, const std::vector<Value>& a) 
     }
 }
 #include "runtime/native_jit.inc"
+// V8's cached method calls check method_jit_entry on each use. Temporarily
+// withhold that shortcut for the few methods whose input branch must be
+// observed. The existing region compiler and its executable pages stay intact.
+struct InputMethodAdmission {
+    Method* method;
+    bool had_waits,linked;
+    uint32_t installation;
+};
+static std::vector<InputMethodAdmission> input_admission;
+static uint64_t input_admission_epoch=0,input_admission_generation=0;
+static uint64_t input_scan_plan=0,input_scan_jit=0,input_scan_generation=0;
+static bool native_gesture_compiled_ready() {
+    auto& engine=VMS_NATIVE(g_native_jit);
+    return !engine.enabled || !engine.available || (input_scan_plan==native_gesture::state.epoch &&
+        input_scan_jit==engine.epoch() && g_jit_region_epoch==engine.epoch() && input_scan_generation==g_read_leaf_jit_gen);
+}
+static void native_gesture_prepare_compiled() {
+    if(native_gesture_compiled_ready() || jit236::active_code_calls())return;
+    auto& engine=VMS_NATIVE(g_native_jit);
+    if(g_jit_region_epoch!=engine.epoch()){
+        jit_region_reset();
+    }
+    for(const auto& item:native_gesture::state.methods){
+        auto& rm=g_jit_regions[const_cast<Method*>(item.first)];
+        if(!rm.scanned)jit_region_scan(item.first,rm);
+    }
+    input_scan_plan=native_gesture::state.epoch;input_scan_jit=g_jit_region_epoch;
+    input_scan_generation=g_read_leaf_jit_gen;
+}
+static void native_gesture_invalidate_compiled(Method* m) {
+    auto& engine=VMS_NATIVE(g_native_jit);
+    if(!m || !engine.enabled || !engine.available || !native_gesture_compiled_ready())return;
+    if(input_admission_epoch!=g_jit_region_epoch || input_admission_generation!=g_read_leaf_jit_gen){
+        input_admission.clear();
+        input_admission_epoch=g_jit_region_epoch;input_admission_generation=g_read_leaf_jit_gen;
+    }
+    for(const auto& item:input_admission)if(item.method==m)return;
+    const auto found=g_jit_regions.find(m);
+    if(found==g_jit_regions.end())return;
+    auto& rm=found->second;
+    const auto entry=rm.at.find(0);
+    const uint32_t id=entry==rm.at.end()?0:entry->second.exe.id;
+    input_admission.push_back({m,rm.has_waits,m->method_jit_entry!=nullptr,id});
+    rm.has_waits=true;
+    m->method_jit_entry=nullptr;
+}
+static void native_gesture_restore_compiled() {
+    if(input_admission_epoch==VMS_NATIVE(g_native_jit).epoch() && input_admission_epoch==g_jit_region_epoch &&
+       input_admission_generation==g_read_leaf_jit_gen){
+        for(const auto& item:input_admission){
+            auto found=g_jit_regions.find(item.method);
+            if(found==g_jit_regions.end())continue;
+            auto& rm=found->second;rm.has_waits=item.had_waits;
+            const auto entry=rm.at.find(0);
+            if(entry==rm.at.end())continue;
+            auto& e=entry->second;
+            if((item.linked || item.installation!=e.exe.id) && jitr_method_jit_eligible(item.method,rm,e)){
+                item.method->method_jit_entry=&e;
+                item.method->method_jit_epoch=g_jit_region_epoch;
+            }
+        }
+    }
+    input_admission.clear();input_admission_epoch=input_admission_generation=0;
+}
+static void native_gesture_refresh_compiled() {
+    if(!native_gesture_active() || !VMS_NATIVE(g_native_jit).enabled ||
+       (!input_admission.empty() && input_admission_epoch==VMS_NATIVE(g_native_jit).epoch() &&
+        input_admission_generation==g_read_leaf_jit_gen))return;
+    for(const auto& item:native_gesture::state.methods)
+        native_gesture_invalidate_compiled(const_cast<Method*>(item.first));
+}
 #include "paint_hotspots241.h"
 #include "runtime/deterministic_cost.inc"
 static void gc_interpreter_safepoint();
@@ -3198,7 +3529,7 @@ static void gc_collect(const std::string& why) {
         if (vacant) continue;
         VMS_HEAP(g_array_payload_live) -= VMS_HEAP(g_heap)[i].elems.payload_bytes();
         VMS_HEAP(g_heap)[i].elems.recycle_dead_primitive(VMS_HEAP(g_primitive_buffers));
-        VMS_DIAG(g_exception_traces).erase(i);
+        if (!VMS_DIAG(g_exception_traces).empty()) VMS_DIAG(g_exception_traces).erase(i);
         { const uint32_t gen = VMS_HEAP(g_heap)[i].generation + 1; VMS_HEAP(g_heap)[i] = Obj{}; VMS_HEAP(g_heap)[i].generation = gen; ++resver::g_stats.generations; } // P2.5: freed slot gets a new generation
         VMS_EXEC(g_monitors).erase(i);
         VMS_RS(g_offscreen).erase(i);
@@ -3413,6 +3744,7 @@ static void thread_resume() {
 }
 static void thread_pump() { thread_resume(); }
 static void stop_thread(int p1_reason=2, const char* wait_end="suite_reset") {
+    input_window_reset();
     if(wait_trace_on) {
         wait_trace_end(VMS_EXEC(g_main_thread),"cancel",wait_end);
         for(auto& t:VMS_EXEC(g_threads))wait_trace_end(t,"cancel",wait_end);
@@ -3644,7 +3976,9 @@ static void report_optimization_window(int64_t elapsed_us,const RuntimeProfileWi
     log_line("JITREGION schema=1 overlap_deferred="+std::to_string(g_jit_region_stats.overlap_deferred)+" overlap_hits="+std::to_string(g_jit_region_stats.overlap_hits)+" overlap_reopened="+std::to_string(g_jit_region_stats.overlap_reopened)+" overlap_pressure_bytes="+std::to_string(JitOverlapPressureBytes)+" retired_short="+std::to_string(g_jit_region_stats.retired_short)+" retired_invoke="+std::to_string(g_jit_region_stats.retired_invoke)+" skip_marked="+std::to_string(g_jit_region_stats.skip_marked)+" full_skipped="+std::to_string(g_jit_region_stats.full_skipped)+" compiled="+std::to_string(g_jit_region_stats.compiled)+" rejected="+std::to_string(g_jit_region_stats.rejected)+" banned_wait="+std::to_string(g_jit_region_stats.banned_wait)+" entries="+std::to_string(g_jit_region_stats.entries)+" zero_progress="+std::to_string(g_jit_region_stats.zero)+" ops="+std::to_string(g_jit_region_stats.ops)+" code_bytes="+std::to_string(g_jit_region_stats.bytes)+" budget_bytes="+std::to_string(JitRegionMaxBytes)+" resident_regions="+std::to_string(g_jit_region_stats.resident)+" max_regions="+std::to_string(JitRegionMax)+" ic_sites="+std::to_string(g_jit_region_t3.ic_sites)+" cast_sites="+std::to_string(g_jit_region_t3.cast_sites)+" stack_entries="+std::to_string(g_jit_region_t3.stack_entries)+" recompiles="+std::to_string(g_jit_region_t3.recompiles)+" gfx_ok="+std::to_string(g_jitr_gfx_ok)+" gfx_bail_cls="+std::to_string(g_jitr_gfx_bail_cls)+" gfx_bail_slots="+std::to_string(g_jitr_gfx_bail_slots)+" bail=interpreter_same_pc"+
         " stale_id="+std::to_string(g_jit_region_stats.stale_id)+" stale_exit="+std::to_string(g_jit_region_stats.stale_exit)+" stale_recompiles="+std::to_string(g_jit_region_stats.stale_recompiles)+
         " leaf_stale="+std::to_string(js.stale)+" leaf_stale_reinstalls="+std::to_string(js.stale_reinstalls)+" jitstale_lines="+std::to_string(g_jitstale_lines)+
-        " jitstale_shown="+std::to_string(g_jitstale_limit.shown)+" jitstale_suppressed="+std::to_string(g_jitstale_limit.suppressed)+" jitstale_summaries="+std::to_string(g_jitstale_limit.summaries)+" stale_fatal="+std::to_string(g_jit_region_stats.stale_fatal));
+        " jitstale_shown="+std::to_string(g_jitstale_limit.shown)+" jitstale_suppressed="+std::to_string(g_jitstale_limit.suppressed)+" jitstale_summaries="+std::to_string(g_jitstale_limit.summaries)+" stale_fatal="+std::to_string(g_jit_region_stats.stale_fatal)+
+        " readleaf_compiled="+std::to_string(g_jit_region_stats.read_leaf_compiled)+" readleaf_runs="+std::to_string(g_jit_region_stats.read_leaf_runs)+
+        " method_jit_calls="+std::to_string(g_jit_region_stats.method_jit_calls)+" method_jit_deopts="+std::to_string(g_jit_region_stats.method_jit_deopts));
     log_line("JITLOOP schema=1 backedge_handoffs="+std::to_string(g_jit_region_stats.backedge_handoffs)+" scope=suite_lifetime same_pc_entry=1 safepoints=preserved");
     {const auto& pool=jit236::code_pool_stats();log_line("JITPOOL block_bytes="+std::to_string(jit236::CodeBlockBytes)+" dedicated_block_bytes="+std::to_string(jit236::CodeDedicatedBytes)+" max_slice_bytes="+std::to_string(jit236::CodeMaxSliceBytes)+" blocks="+std::to_string(pool.blocks)+" peak_blocks="+std::to_string(pool.peak_blocks)+" slices="+std::to_string(pool.slices)+" committed_bytes="+std::to_string(pool.reserved_bytes)+" peak_committed_bytes="+std::to_string(pool.peak_reserved_bytes)+" used_bytes="+std::to_string(pool.used_bytes)+" cap_bytes="+std::to_string(jit236::CodePoolMaxBytes)+
         " quarantined_pages="+std::to_string(pool.quarantined_pages)+" quarantine_releases="+std::to_string(pool.quarantine_releases)+" fresh_installs="+std::to_string(pool.fresh_installs)+
@@ -3897,12 +4231,11 @@ static void diag_audio_sample(const j2me_audio::SwitchAudioSink& sink){
     g_device_diag.audio.publish(s); // Caller owns the sink, including on its worker.
 }
 static void p7_audio_report_failure() {
+    if (!p7audio::g_enabled) return;
     const int64_t rc=p7audio::g_failure_rc.exchange(0);
     if(rc) {const auto message="AUDIO output failure op="+std::string(p7audio::g_failure_op.load()?p7audio::g_failure_op.load():"?")+" result="+std::to_string(rc)+" thread=worker";log_line(message);g_device_diag.flight.note(paint_clock_us(),"audio_failure",message.c_str());diag_fault("AUDIO_OUTPUT_FAILURE",message.c_str(),false);}
 }
-static void p7_audio_submit_pump(bool frame) {
-    j2me_audio::Engine& engine=VMS_PLAT(g_audio);              // fences the previous job
-    j2me_audio::SwitchAudioSink& sink=VMS_PLAT(g_audio_sink);
+static void p7_audio_submit_pump(j2me_audio::Engine& engine, j2me_audio::SwitchAudioSink& sink, bool frame) {
     p7_audio_snapshot_if_needed(j2me_audio::SwitchAudioSink::BufferCount*j2me_audio::SwitchAudioSink::BufferFrames); // max one pump renders
     if(p7audio::q_idle){ ++p7audio::g_idle_pumps; Result rc=sink.pumpThrottled(engine,frame); // idle: same inline pump as switch-off, no handoff
         diag_audio_sample(sink);
@@ -3910,6 +4243,20 @@ static void p7_audio_submit_pump(bool frame) {
     p7audio::submit([&engine,&sink,frame]{ Result rc=sink.pumpThrottled(engine,frame);
         diag_audio_sample(sink);
         if(R_FAILED(rc)){ p7audio::g_failure_op.store(sink.errorOperation()); p7audio::g_failure_rc.store(int64_t(rc)); } });
+}
+static void audio_pump_switch(bool frame) {
+    P7_SCOPE(AudioOut);
+    auto& sink=VMS_PLAT(g_audio_sink); // Fence before observing a worker fault or advancing the engine.
+    p7_audio_report_failure();
+    auto& engine=VMS_PLAT(g_audio);
+    const bool available=sink.available();
+    if (available && p7audio::g_enabled) {
+        p7_audio_submit_pump(engine,sink,frame);
+        return;
+    }
+    const Result rc=sink.pumpThrottled(engine,frame);
+    if (available) diag_audio_sample(sink);
+    if (R_FAILED(rc)) log_line("AUDIO output failure op="+std::string(sink.errorOperation())+" result="+std::to_string(rc));
 }
 #endif
 namespace j2me_vmstate { namespace acc { static inline j2me_audio::Engine& platform_g_audio_unfenced() noexcept; } }
@@ -3972,13 +4319,7 @@ static void audio_pump(){const auto phase=diag_phase_enter(runtime_diag::Phase::
 static void audio_pump_impl() {
     if(r4::state.active)return;
 #ifdef __SWITCH__
-    P7_SCOPE(AudioOut); // desktop has no audio output; its per-slice pump is not timed (mixing is, in Engine::render)
-    if (VMS_PLAT(g_audio_sink).available()) {
-        if (p7audio::g_enabled) { p7_audio_report_failure(); p7_audio_submit_pump(false); return; }
-        auto& sink=VMS_PLAT(g_audio_sink);Result rc=sink.pumpThrottled(VMS_PLAT(g_audio));
-        diag_audio_sample(sink); // Inline owner; no additional accessor/fence.
-        if (R_FAILED(rc)) log_line("AUDIO output failure op="+std::string(VMS_PLAT(g_audio_sink).errorOperation())+" result="+std::to_string(rc));
-    }
+    audio_pump_switch(false);
 #else
     VMS_PLAT_LOCAL(previous, audio_pump_previous, static int64_t previous=0;)
     int64_t now=paint_clock_us();
@@ -3996,37 +4337,31 @@ static void audio_pump_frame_impl() {
     if(r4::state.active)return;
     P23_HOOK(p23_service(1));
 #ifdef __SWITCH__
-    P7_SCOPE(AudioOut);
-    if (!VMS_PLAT(g_audio_sink).available()) return;
-    if (p7audio::g_enabled) { p7_audio_report_failure(); p7_audio_submit_pump(true); return; }
-    auto& sink=VMS_PLAT(g_audio_sink);Result rc = sink.pumpThrottled(VMS_PLAT(g_audio),true);
-    diag_audio_sample(sink);
-    if (R_FAILED(rc)) log_line("AUDIO output failure op="+std::string(VMS_PLAT(g_audio_sink).errorOperation())+" result="+std::to_string(rc));
+    audio_pump_switch(true);
 #endif
 }
 static void audio_suspend(bool paused) {
     if(r4::state.active){VMS_PLAT(g_audio).pause(paused);return;}
 #ifdef __SWITCH__
-    if(VMS_PLAT(g_audio_sink).available()) {
-        Result rc=VMS_PLAT(g_audio_sink).suspend(VMS_PLAT(g_audio),paused);
-        if(R_FAILED(rc))log_line("AUDIO lifecycle failure op="+std::string(VMS_PLAT(g_audio_sink).errorOperation())+" result="+std::to_string(rc));
-    }
-    else VMS_PLAT(g_audio).pause(paused);
+    auto& sink=VMS_PLAT(g_audio_sink);
+    p7_audio_report_failure();
+    const Result rc=sink.suspend(VMS_PLAT(g_audio),paused);
+    if(R_FAILED(rc))log_line("AUDIO lifecycle failure op="+std::string(sink.errorOperation())+" result="+std::to_string(rc));
 #else
     VMS_PLAT(g_audio).pause(paused);
 #endif
 }
 static void audio_reset() {
 #ifdef __SWITCH__
-    if(VMS_PLAT(g_audio_sink).available()) {
-        Result rc=VMS_PLAT(g_audio_sink).reset(VMS_PLAT(g_audio));
-        if(R_FAILED(rc))log_line("AUDIO reset failure op="+std::string(VMS_PLAT(g_audio_sink).errorOperation())+" result="+std::to_string(rc));
-    }
+    auto& sink=VMS_PLAT(g_audio_sink);
+    p7_audio_report_failure();
+    const Result rc=sink.reset(VMS_PLAT(g_audio));
+    if(R_FAILED(rc))log_line("AUDIO reset failure op="+std::string(sink.errorOperation())+" result="+std::to_string(rc));
 #endif
     VMS_PLAT(g_audio).reset(); VMS_PLAT(g_tones).clear();
     VMS_PLAT(g_audio_event_window)=0;VMS_PLAT(g_audio_event_count)=0;VMS_PLAT(g_audio_event_suppressed)=0;
 #ifdef __SWITCH__
-    VMS_PLAT(g_audio_sink).takeStats();
+    sink.takeStats();
 #endif
 }
 // A renderer may hold the same acquired surface across several scheduler
@@ -4209,6 +4544,7 @@ static bool p1_pending_work(){
 template<class Schedule,class Sleep>
 static p1::Work p1_host_work_turn(bool gpu,bool heartbeat,Schedule schedule,Sleep sleep){
     CityHostSpan city_host("host_work");
+    native_gesture_poll();
     const bool runnable=game_runnable(),pending=p1_pending_work();
     p1::Turn t{gpu,VMS_RS(g_fb_dirty),heartbeat,runnable,pending,host_frame_ready242(),speed_group_incomplete(),VMS_EXEC(g_last_slice_us),
         (!VMS_RS(g_fb_dirty)&&!heartbeat&&!runnable&&!pending)?idle_sleep_ms():0};
@@ -4392,7 +4728,6 @@ static void host_freeze236(bool freeze) {
         if(freeze&&!host_render_lifecycle::barrier())return;
         startup_event(freeze?startup_compat::EventKind::HostFreeze:startup_compat::EventKind::HostUnfreeze);
         if(freeze){
-            if(!host_render_lifecycle::barrier())return;
             r.inputs.clear();release_game_keys();
             VMS_PLAT(g_host_freeze_started236)=paint_clock_us();
             if(!VMS_EXEC(g_game_clock_inherited)){VMS_EXEC(g_game_clock).start(paint_clock_us(),now_ms());VMS_EXEC(g_game_clock_inherited)=true;}
@@ -5677,7 +6012,8 @@ static int adapt_key(int code) {
     }
     return code;
 }
-static void dispatch_key(int code, bool release) {
+static void dispatch_key(int code, bool release,int64_t sampled_us) {
+    if(!sampled_us)sampled_us=paint_clock_us();
     if(!startup_runtime().delivering_input)p123_note_key_request(code,release);
     if(startup_queue_input(code,release))return;
     {char line[144];std::snprintf(line,sizeof(line),"code=%d release=%d canvas=%d paused=%d lifecycle=%d",code,int(release),VMS_RS(g_current),int(VMS_PLAT(g_host_paused)),int(VMS_EXEC(g_midlet_state)));const auto now=paint_clock_us();g_device_diag.flight.note(now,"input",line);g_device_diag.owner.input_us=now;g_device_diag.owner.key=code;g_device_diag.owner.release=release;g_device_diag.live.publish(g_device_diag.owner);}
@@ -5751,7 +6087,8 @@ static void dispatch_key(int code, bool release) {
     // Do not drop the clock on a key. A tiled map repeats the same text and
     // image count, so the static test fired while walking and pulled 60 down to 30.
     CityKeySpan city_key(code,send,release,VMS_RS(g_current),m,VMS_EXEC(g_fast_ops)+VMS_EXEC(g_slow_ops));
-    run_event_callback(m, {Value::of_ref(VMS_RS(g_current)), Value::of_i(send)}, CallbackKind::Key);
+    NativeGestureKeyEvent gesture(target,send,release,sampled_us);
+    run_event_callback(m, {Value::of_ref(target), Value::of_i(send)}, CallbackKind::Key);
     city_key.end();
     if (!release && VMS_RS(g_current) && !type_compatible(VMS_RS(g_current),"javax/microedition/lcdui/Canvas"))VMS_RS(g_repaint)=true;
     if (!release && !VMS_EXEC(g_thread_live)) repaint_current();

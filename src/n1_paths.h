@@ -46,17 +46,16 @@ inline MenuListing list_for_menu(const std::string& root) {
     MenuListing result;
     const auto directory = root + "/games";
     const auto before = menu_scan_policy::directory_stamp(directory);
-    size_t named = 0;
+    auto stamp = before;
     const bool complete = menu_directory::entries(directory, [&](const char* name, bool regular) {
-        if (!menu_scan_policy::is_jar_name(name)) return;
-        ++named;
-        if (regular) result.games.push_back({name, directory + "/" + name});
+        if (menu_scan_policy::collect_entry(stamp, name, regular))
+            result.games.push_back({name, directory + "/" + name});
     });
     if (!complete) { result.games.clear(); return result; }
     result.complete = true;
     const auto after = menu_scan_policy::directory_stamp(directory);
     if (before.ok && after.ok && before.mtime == after.mtime)
-        result.stamp = {true, after.mtime, named};
+        result.stamp = stamp;
     result.page_assets = result.games.size() > eager_pack_limit;
     if (!result.page_assets) {
         // The small legacy pack is trusted only with a fresh size and mtime.

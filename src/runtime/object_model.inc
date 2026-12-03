@@ -16,6 +16,7 @@ struct Obj {
     bool is_array = false;
     bool is_object_array = false; // Derived fast flag for "[Ljava/lang/Object;"
     int cls = -1;
+    int32_t array_elem_cls = -1; // Derived cache: -2=Object[], >=0 exact element class_id, -1=unresolved/other; never serialized
     std::vector<Value> fields;
     Value* fast_fields = nullptr;
     uint32_t fast_fields_len = 0;
@@ -36,7 +37,7 @@ struct Obj {
     Obj() = default;
     Obj(const Obj& o)
         : indexed_key(o.indexed_key), is_array(o.is_array), is_object_array(o.is_object_array),
-          cls(o.cls), fields(o.fields), fast_fields(fields.data()), fast_fields_len(uint32_t(fields.size())),
+          cls(o.cls), array_elem_cls(o.array_elem_cls), fields(o.fields), fast_fields(fields.data()), fast_fields_len(uint32_t(fields.size())),
           elems(o.elems), text(o.text), array_desc(o.array_desc), pixels(o.pixels), alpha(o.alpha),
           width(o.width), height(o.height), generation(o.generation),
           image_layout_version(o.image_layout_version), image_content_version(o.image_content_version),
@@ -44,7 +45,7 @@ struct Obj {
     Obj& operator=(const Obj& o) {
         if (this != &o) {
             indexed_key = o.indexed_key; is_array = o.is_array; is_object_array = o.is_object_array;
-            cls = o.cls; fields = o.fields; sync_fields_fast();
+            cls = o.cls; array_elem_cls = o.array_elem_cls; fields = o.fields; sync_fields_fast();
             elems = o.elems; text = o.text; array_desc = o.array_desc; pixels = o.pixels; alpha = o.alpha;
             width = o.width; height = o.height; generation = o.generation;
             image_layout_version = o.image_layout_version; image_content_version = o.image_content_version;
@@ -54,7 +55,7 @@ struct Obj {
     }
     Obj(Obj&& o) noexcept
         : indexed_key(o.indexed_key), is_array(o.is_array), is_object_array(o.is_object_array),
-          cls(o.cls), fields(std::move(o.fields)), fast_fields(fields.data()), fast_fields_len(uint32_t(fields.size())),
+          cls(o.cls), array_elem_cls(o.array_elem_cls), fields(std::move(o.fields)), fast_fields(fields.data()), fast_fields_len(uint32_t(fields.size())),
           elems(std::move(o.elems)), text(std::move(o.text)), array_desc(std::move(o.array_desc)),
           pixels(std::move(o.pixels)), alpha(std::move(o.alpha)),
           width(o.width), height(o.height), generation(o.generation),
@@ -65,7 +66,7 @@ struct Obj {
     Obj& operator=(Obj&& o) noexcept {
         if (this != &o) {
             indexed_key = o.indexed_key; is_array = o.is_array; is_object_array = o.is_object_array;
-            cls = o.cls; fields = std::move(o.fields); sync_fields_fast();
+            cls = o.cls; array_elem_cls = o.array_elem_cls; fields = std::move(o.fields); sync_fields_fast();
             elems = std::move(o.elems); text = std::move(o.text); array_desc = std::move(o.array_desc);
             pixels = std::move(o.pixels); alpha = std::move(o.alpha);
             width = o.width; height = o.height; generation = o.generation;
@@ -151,6 +152,7 @@ struct GuardedYieldSite {
 };
 #endif
 struct Method {
+    uint64_t native_gesture_epoch=0; // Derived from loaded code, never a Java field.
 #if J2ME_OPT_PALETTE_LOOKUP60
     struct PaletteLookup {
         struct Slot { int owner=-1, index=-1; } source, output, table;
@@ -212,14 +214,22 @@ struct Method {
         int32_t gfx_vclass = -1;
         int32_t cond_cls = -1, cond_slot = -1;
         uint32_t query_loc = 0;
-        int8_t src_param[10] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
-        int32_t src_const[10] = {};
+        int8_t src_param[12] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1}; // >=0 param, -1 const, -2 getstatic, -3 null
+        int32_t src_const[12] = {};
+        int32_t src_static_cls[12] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
     } static_gfx_plan;
     uint8_t early_void_kind = 0; // 0=unchecked, 1=eligible, 2=rejected
+    uint8_t write_leaf_kind = 0; // 0=unchecked, 1=eligible, 2=rejected; never serialized
     uint8_t m3g_batch_hook = 0; // 0=unchecked, 1=none, 2..=trusted M3G batch hook
     uint16_t early_void_ok = 0, early_void_fail = 0;
     uint8_t cached_argc = 255;
+    uint8_t read_leaf_jit_state = 0; // 0=cold/unchecked, 1=compiled, 2=rejected; never serialized
+    uint64_t read_leaf_jit_epoch = 0;
+    void* read_leaf_jit_ptr = nullptr; // non-owning pointer into g_read_leaf_jits (valid iff epoch matches)
+    void* method_jit_entry = nullptr;  // V8.3: non-owning pointer into g_jit_regions[m].at[0] (valid iff epoch matches)
+    uint64_t method_jit_epoch = 0;
     uint64_t read_leaf_calls=0,read_leaf_fallbacks=0;
+    uint64_t write_leaf_calls=0,write_leaf_fallbacks=0;
     jit236::Site jit_site; // nonserialized, epoch-checked native code cache ticket
     std::vector<uint8_t> jitr_skip; uint64_t jitr_skip_epoch = 0; // 1 permanent, 2 waiting for resource progress; never serialized
     uint64_t jitr_resource_generation = 0;
@@ -235,6 +245,7 @@ struct LiteralCache {
     std::unordered_map<std::string, int> refs;
 };
 struct Class {
+    uint8_t native_gesture_reported=0; // One diagnostic per outcome for this loaded Canvas.
 #if J2ME_OPT_DEADLINE_YIELD60
     bool deadline_console_api=false;
 #endif
@@ -304,6 +315,9 @@ struct Class {
 };
  VMS_HEAP_ACCESSOR(g_frame_buffer_pool, FrameBufferPool<Value>)
 struct Frame {
+    uint64_t native_gesture_edge=0;
+    int native_gesture_branch=-1;
+    uint8_t native_gesture_role=0;
     int int_scratch_site=-1; // A restored frame must establish fresh private ownership.
     ResourceKey int_scratch_ref;
     uint64_t startup_activation=0; // transient constructor ticket, never serialized
@@ -316,7 +330,12 @@ struct Frame {
     CooperativePollObservation cooperative_poll; // transient; restore starts with no evidence
     CooperativePollObservation pure_poll; // idle-loop evidence must not erase an earned frame wait
     std::shared_ptr<PureCfgFrameState> pure_cfg; // lazy, transient; no values/roots retained
-    std::vector<Value> locals, stack;
+#if J2ME_OPT_FRAME_POOL
+    using ValueVec = std::vector<Value>;
+#else
+    using ValueVec = SmallValueVec<Value, 16>;
+#endif
+    ValueVec locals, stack;
     int pc = 0, op_pc = 0;
     int sync_monitor = 0, init_class = -1;
     bool sync_acquired = false, entry_checked = false, return_object = false, init_super_pending = false;
@@ -328,6 +347,9 @@ struct Frame {
     Frame(Frame&&) noexcept = default;
     Frame& operator=(Frame&&) noexcept = default;
 #if J2ME_OPT_FRAME_POOL
-    ~Frame() { VMS_HEAP(g_frame_buffer_pool).release(locals); VMS_HEAP(g_frame_buffer_pool).release(stack); }
+    ~Frame() {
+        if (locals.capacity()) VMS_HEAP(g_frame_buffer_pool).release(locals);
+        if (stack.capacity()) VMS_HEAP(g_frame_buffer_pool).release(stack);
+    }
 #endif
 };

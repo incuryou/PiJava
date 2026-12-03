@@ -3,7 +3,7 @@
 #include "host_menu.h"
 
 namespace chapter_ui {
-enum class Action { Up,Down,PreviousPage,NextPage,Confirm,Back };
+enum class Action { Up,Down,PreviousPage,NextPage,First,Last,Confirm,Back };
 enum class Event { None,Prepare,Import };
 struct Entry { std::string label,path; };
 struct State {
@@ -24,6 +24,8 @@ struct State {
         else if(action==Action::Confirm)return confirming?Event::Import:Event::Prepare;
         else if(!confirming){
             if(action==Action::Up||action==Action::Down)selected=menu_actions::move(selected,action==Action::Down?1:-1,int(sources.size()));
+            else if(action==Action::First)selected=0;
+            else if(action==Action::Last)selected=sources.empty()?0:int(sources.size())-1;
             else selected=menu_actions::page(selected,action==Action::NextPage?1:-1,int(sources.size()),rows);
             note.clear();
         }

@@ -1,5 +1,6 @@
 #pragma once
 #include "host_menu.h"
+#include "host_midlet_choices.h"
 #include "compat_start_date.h"
 #include "startup_advice.h"
 
@@ -9,6 +10,8 @@ struct Confirmation {
     bool open=false;
     bool choosing_mode=false;
     std::string path,label,identity,reason;
+    std::vector<host_midlet::Choice> applications;
+    int application=0;
     startup_advice::Mode advice=startup_advice::Mode::None;
     bool begin(const std::string& selected_path,const std::string& selected_label) {
         cancel();if(selected_path.empty())return false;
@@ -18,7 +21,13 @@ struct Confirmation {
                    const std::string& sha,startup_advice::Mode mode) {
         if(begin(selected_path,selected_label)){identity=sha;advice=mode;choosing_mode=true;}
     }
-    void cancel(){open=false;choosing_mode=false;path.clear();label.clear();identity.clear();reason.clear();advice=startup_advice::Mode::None;}
+    void cancel(){open=false;choosing_mode=false;path.clear();label.clear();identity.clear();reason.clear();advice=startup_advice::Mode::None;applications.clear();application=0;}
+    void move_application(int direction) {
+        if(applications.size()>1)application=menu_actions::move(application,direction,int(applications.size()));
+    }
+    const host_midlet::Choice* selected_application() const {
+        return applications.size()>1?&applications[application]:nullptr;
+    }
     bool consume(std::string& selected_path,std::string& selected_label) {
         if(!open)return false;
         selected_path=path;selected_label=label;cancel();return true;
@@ -43,6 +52,21 @@ inline void render_confirmation(uint32_t* frame,size_t pitch,const Confirmation&
     }
     text(236,194,"兼容启动（本次）",warning,28,808);
     text(236,248,intent.label,ink,24,808);
+    if(intent.applications.size()>1){
+        constexpr int rows=4;
+        const int first=intent.application/rows*rows;
+        for(int row=0;row<rows && first+row<int(intent.applications.size());++row){
+            const int index=first+row,y=290+row*43;
+            const auto& app=intent.applications[index];
+            const bool selected=index==intent.application;
+            rect(frame,pitch,232,y,816,38,color(selected?0xffe7ed:0xf2f4f7));
+            text(246,y+8,std::to_string(app.number)+"  "+app.label,selected?warning:ink,21,786);
+        }
+        text(236,475,"本次应用兼容设置。启动回调未返回时，可能无法安全退出。",warning,20,808);
+        text(236,508,"不修改游戏文件。应用仍可能写入本套件的正常存档。",muted,20,808);
+        text(236,550,"上下 选择应用    A 确认启动    B 取消",ink,23,808);
+        return;
+    }
     text(236,306,intent.advice==startup_advice::Mode::Fixed?
         std::string("本次自动使用  ")+compat_start_date::label+"（北京时间）":
         "模拟器会自动应用本次启动所需的兼容设置。",ink,23,808);

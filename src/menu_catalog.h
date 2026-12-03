@@ -8,11 +8,17 @@
 #include "game_names.h"
 
 namespace menu_catalog {
+template<class Map>
+inline auto reserve_index(Map& map, size_t n, int) -> decltype(map.reserve(n), void()) { map.reserve(n); }
+template<class Map>
+inline void reserve_index(Map&, size_t, long) {}
+
 struct State {
     game_names::Cache names;
     std::vector<std::string> details;
     std::vector<uint8_t> saved_known;
     bool dirty = true, name_pending = false;
+    bool preserve_cache = false, indices_dirty = false;
     int selected = -1;
     int previous_page = -1, page_direction = 1;
     std::string title(const std::string& path,const std::string& fallback)const {
@@ -23,12 +29,19 @@ struct State {
     template<class Entries>
     void rebuild(const Entries& items, std::vector<std::string>& labels,
                  std::vector<std::string>& paths, std::vector<uint8_t>& saved) {
+        const bool keep = preserve_cache;
+        preserve_cache = false;
         labels.clear(); paths.clear();
         labels.reserve(items.size()); paths.reserve(items.size());
         for (const auto& item : items) { labels.push_back(item.label); paths.push_back(item.path); }
-        details.assign(items.size(), {}); saved.assign(items.size(), 0);
+        if (details.size() == items.size()) {
+            for (auto& d : details) if (!d.empty()) d.clear();
+        } else {
+            details.assign(items.size(), {});
+        }
+        saved.assign(items.size(), 0);
         saved_known.assign(items.size(), 0);
-        names = game_names::Cache{}; // A rescan may replace a JAR at the same path.
+        if (!keep) names = game_names::Cache{}; // A rescan may replace a JAR at the same path.
         selected = previous_page = -1;page_direction = 1;name_pending = false;dirty = false;
     }
     template<class Service,class Entries>

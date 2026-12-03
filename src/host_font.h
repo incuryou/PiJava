@@ -11,9 +11,10 @@
 #include <cstdint>
 #include <limits>
 #include <list>
-#include <map>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -65,7 +66,10 @@ public:
         if (face.ascent <= face.descent) return false;
         faces_.push_back(face);
         cache_.clear();
+        glyph_lru_.clear();
         cache_bytes_ = 0;
+        layouts_.clear();
+        layout_lru_.clear();
         return true;
     }
     bool ready() const { return !faces_.empty(); }
@@ -112,35 +116,76 @@ public:
         return true;
     }
 
-    // Menu-history A2: fixed 12-degree oblique. Shares cached glyph bitmaps;
-    // regular text and game fonts never use this painting path.
-    bool draw_oblique(uint32_t* frame,size_t pitch,int x,int y,
-                      const std::string& utf8,uint32_t rgba,int height,int maxwidth,
-                      int screenw=1280,int screenh=720,int overhang=0){
-        if(!ready())return false;
-        if(!valid_target(frame,pitch,height,maxwidth,screenw,screenh))return true;
-        const auto layout=make_layout(utf8,height);
-        const float scale=stbtt_ScaleForMappingEmToPixels(&faces_[0].info,float(height));
-        const int64_t baseline=int64_t(y)+std::lround(faces_[0].ascent*scale);
+    // Menu-history A2: fixed 12-degree oblique. Uses cached layouts and lazily
+    // pre-shears per-glyph oblique bitmaps (exact match to 12-degree shear).
+    bool draw_oblique(uint32_t* frame, size_t pitch, int x, int y,
+                      const std::string& utf8, uint32_t rgba, int height, int maxwidth,
+                      int screenw = 1280, int screenh = 720, int overhang = 0) {
+        if (!ready()) return false;
+        if (!valid_target(frame, pitch, height, maxwidth, screenw, screenh)) return true;
+        const Layout& layout = cached_layout(utf8, height);
+        const float scale = stbtt_ScaleForMappingEmToPixels(&faces_[0].info, float(height));
+        const int64_t baseline_off = std::lround(faces_[0].ascent * scale);
+        const int64_t baseline = int64_t(y) + baseline_off;
         // Callers with a reserved text gutter may explicitly retain slanted
         // edge pixels. Default remains the strict caller clip.
-        overhang=std::max(0,std::min(4,overhang));
-        const int64_t clip_left=std::max<int64_t>(0,int64_t(x)-overhang),clip_right=std::min<int64_t>(screenw,int64_t(x)+maxwidth+overhang);
-        const unsigned opacity=rgba>>24;
-        for(const auto& p:layout.glyphs){
-            const auto& g=*p.glyph;const int64_t left=int64_t(x)+p.x+g.x,top=baseline+g.y;
-            for(int gy=0;gy<g.height;++gy){
-                const int64_t yy=top+gy;if(yy<0||yy>=screenh)continue;
-                const double shift=(double(y)+height*11.0/14.0-double(yy))*0.21255656167;
-                const int64_t first=std::max<int64_t>(clip_left,left+int64_t(std::floor(shift))-1);
-                const int64_t end=std::min<int64_t>(clip_right,left+g.width+int64_t(std::ceil(shift))+1);
-                for(int64_t xx=first;xx<end;++xx){
-                    const double sample=double(xx-left)-shift;const int sx=int(std::floor(sample));const double f=sample-sx;
-                    const unsigned a0=sx>=0&&sx<g.width?g.pixels[size_t(gy)*g.width+sx]:0;
-                    const unsigned a1=sx+1>=0&&sx+1<g.width?g.pixels[size_t(gy)*g.width+sx+1]:0;
-                    const unsigned a=unsigned(std::lround((a0*(1-f)+a1*f)*opacity/255.0));if(!a)continue;
-                    auto& dst=frame[size_t(yy)*pitch+size_t(xx)];uint32_t out=0xff000000u;
-                    for(unsigned bit=0;bit<24;bit+=8){const unsigned src=(rgba>>bit)&255,old=(dst>>bit)&255;out|=((src*a+old*(255-a)+127)/255)<<bit;}dst=out;
+        overhang = std::max(0, std::min(4, overhang));
+        const int64_t clip_left = std::max<int64_t>(0, int64_t(x) - overhang);
+        const int64_t clip_right = std::min<int64_t>(screenw, int64_t(x) + maxwidth + overhang);
+        if (clip_left >= clip_right) return true;
+        const unsigned opacity = rgba >> 24;
+        if (!opacity) return true;
+        if (opacity == 255u) {
+            const uint32_t opaque_rgba = rgba | 0xff000000u;
+            for (const auto& p : layout.glyphs) {
+                Glyph& g = *p.glyph;
+                if (g.width <= 0 || g.height <= 0) continue;
+                ensure_oblique(g, height, baseline_off);
+                const int64_t left = int64_t(x) + p.x + g.x + g.oblique_dx;
+                const int64_t top = baseline + g.y;
+                const int64_t x0 = std::max<int64_t>(0, clip_left - left);
+                const int64_t end_x = std::min<int64_t>(g.oblique_w, clip_right - left);
+                const int64_t start_y = std::max<int64_t>(0, -top);
+                const int64_t end_y = std::min<int64_t>(g.height, int64_t(screenh) - top);
+                if (x0 >= end_x || start_y >= end_y) continue;
+                for (int64_t gy = start_y; gy < end_y; ++gy) {
+                    const unsigned char* src_row = g.oblique_pixels.data() + size_t(gy) * size_t(g.oblique_w);
+                    uint32_t* dst_row = frame + size_t(top + gy) * pitch + size_t(left);
+                    for (int64_t gx = x0; gx < end_x; ++gx) {
+                        const unsigned a = src_row[gx];
+                        if (!a) continue;
+                        if (a == 255u) dst_row[gx] = opaque_rgba;
+                        else dst_row[gx] = blend_pixel(dst_row[gx], rgba, a);
+                    }
+                }
+            }
+            return true;
+        }
+        // Semi-transparent oblique fallback: hoist per-row shear math out of xx loop.
+        const double opacity_scale = double(opacity) / 255.0;
+        for (const auto& p : layout.glyphs) {
+            const auto& g = *p.glyph;
+            if (g.width <= 0 || g.height <= 0) continue;
+            const int64_t left = int64_t(x) + p.x + g.x, top = baseline + g.y;
+            for (int gy = 0; gy < g.height; ++gy) {
+                const int64_t yy = top + gy;
+                if (yy < 0 || yy >= screenh) continue;
+                const double shift = (double(y) + height * 11.0 / 14.0 - double(yy)) * 0.21255656167;
+                const int64_t first = std::max<int64_t>(clip_left, left + int64_t(std::floor(shift)) - 1);
+                const int64_t end = std::min<int64_t>(clip_right, left + g.width + int64_t(std::ceil(shift)) + 1);
+                if (first >= end) continue;
+                const unsigned char* src_row = g.pixels.data() + size_t(gy) * size_t(g.width);
+                uint32_t* dst_row = frame + size_t(yy) * pitch;
+                for (int64_t xx = first; xx < end; ++xx) {
+                    const double sample = double(xx - left) - shift;
+                    const int sx = int(std::floor(sample));
+                    const double f = sample - sx;
+                    const unsigned a0 = sx >= 0 && sx < g.width ? src_row[sx] : 0u;
+                    const unsigned a1 = sx + 1 >= 0 && sx + 1 < g.width ? src_row[sx + 1] : 0u;
+                    if (!a0 && !a1) continue;
+                    const unsigned a = unsigned(std::lround((a0 * (1.0 - f) + a1 * f) * opacity_scale));
+                    if (!a) continue;
+                    dst_row[xx] = blend_pixel(dst_row[xx], rgba, a);
                 }
             }
         }
@@ -154,7 +199,7 @@ public:
                        int maxwidth, int screenw = 1280, int screenh = 720) {
         if (!ready()) return false;
         if (!valid_target(frame, pitch, height, maxwidth, screenw, screenh)) return true;
-        const Layout layout = make_layout(utf8, height);
+        const Layout& layout = cached_layout(utf8, height);
         if (!layout.ink) return true;
         const int64_t x = std::llround(double(center_x) -
                                       (double(layout.left) + layout.right) / 2.0);
@@ -185,11 +230,10 @@ public:
         return true;
     }
 
-
     static constexpr size_t layout_cache_rows = 10;
     static constexpr size_t layout_cache_per_row = 8;
-    static constexpr size_t layout_cache_pages = 2;
-    static constexpr size_t layout_cache_chrome = 64;
+    static constexpr size_t layout_cache_pages = 4;
+    static constexpr size_t layout_cache_chrome = 192;
     static constexpr size_t max_layout_cache =
         layout_cache_rows * layout_cache_per_row * layout_cache_pages + layout_cache_chrome;
     size_t layout_cache_size() const { return layouts_.size(); }
@@ -201,10 +245,16 @@ private:
     struct Face { stbtt_fontinfo info{}; int ascent = 0, descent = 0, linegap = 0; };
     struct Key {
         size_t face; int glyph, height;
-        bool operator<(const Key& b) const {
-            if (face != b.face) return face < b.face;
-            if (glyph != b.glyph) return glyph < b.glyph;
-            return height < b.height;
+        bool operator==(const Key& b) const {
+            return face == b.face && glyph == b.glyph && height == b.height;
+        }
+    };
+    struct KeyHash {
+        size_t operator()(const Key& k) const noexcept {
+            size_t h = k.face * 0x9e3779b97f4a7c15ull;
+            h ^= size_t(uint32_t(k.glyph)) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= size_t(uint32_t(k.height)) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            return h;
         }
     };
     struct Glyph {
@@ -212,6 +262,12 @@ private:
         int left = 0, top = 0, right = -1, bottom = -1;
         float advance = 0;
         std::vector<unsigned char> pixels;
+        // Lazily populated 12-degree pre-sheared alpha bitmap (opacity=255).
+        bool oblique_ready = false;
+        int oblique_dx = 0, oblique_w = 0;
+        int oblique_height = 0;
+        int64_t oblique_baseline_off = 0;
+        std::vector<unsigned char> oblique_pixels;
     };
     struct Placement { int64_t x; std::shared_ptr<Glyph> glyph; };
     struct Layout {
@@ -220,39 +276,104 @@ private:
         int64_t left = 0, top = 0, right = 0, bottom = 0;
         double advance = 0;
     };
+    struct LayoutEntry {
+        int height = 0;
+        std::string text;
+        Layout layout;
+    };
+    struct LayoutKeyRef {
+        int height = 0;
+        std::string_view text;
+        bool operator==(const LayoutKeyRef& o) const noexcept {
+            return height == o.height && text == o.text;
+        }
+    };
+    struct LayoutKeyHash {
+        size_t operator()(const LayoutKeyRef& k) const noexcept {
+            size_t h = std::hash<std::string_view>{}(k.text);
+            h ^= size_t(uint32_t(k.height)) * 0x9e3779b9u + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
     std::vector<Face> faces_;
-    std::map<Key, std::shared_ptr<Glyph>> cache_;
+    // Declaration order ensures hash indices destroy before their owning lists.
+    using GlyphNode = std::pair<Key, std::shared_ptr<Glyph>>;
+    std::list<GlyphNode> glyph_lru_;
+    std::unordered_map<Key, std::list<GlyphNode>::iterator, KeyHash> cache_;
     size_t cache_bytes_ = 0;
-    // Layout entries: see public max_layout_cache. Eviction is LRU.
-    std::map<std::pair<int, std::string>, Layout> layouts_;
-    std::list<std::pair<int, std::string>> layout_lru_;
-    std::map<std::pair<int, std::string>, std::list<std::pair<int, std::string>>::iterator> layout_place_;
+
+    // Layout entries: O(1) zero-copy lookup via string_view into stable list nodes.
+    std::list<LayoutEntry> layout_lru_;
+    std::unordered_map<LayoutKeyRef, std::list<LayoutEntry>::iterator, LayoutKeyHash> layouts_;
     size_t layout_hits_ = 0, layout_misses_ = 0;
+
+    static inline uint32_t blend_pixel(uint32_t dst, uint32_t rgba, unsigned a) {
+        if (a >= 255u) return rgba | 0xff000000u;
+        const unsigned inv = 255u - a;
+        const unsigned r = (((rgba & 255u) * a + (dst & 255u) * inv + 128u) * 257u) >> 16;
+        const unsigned g = ((((rgba >> 8) & 255u) * a + ((dst >> 8) & 255u) * inv + 128u) * 257u) >> 16;
+        const unsigned b = ((((rgba >> 16) & 255u) * a + ((dst >> 16) & 255u) * inv + 128u) * 257u) >> 16;
+        return 0xff000000u | r | (g << 8) | (b << 16);
+    }
+
+    static void ensure_oblique(Glyph& g, int height, int64_t baseline_off) {
+        if (g.oblique_ready && g.oblique_height == height && g.oblique_baseline_off == baseline_off)
+            return;
+        int min_dx = INT_MAX, max_dx = INT_MIN;
+        for (int gy = 0; gy < g.height; ++gy) {
+            const double shift = (height * 11.0 / 14.0 - double(baseline_off + g.y + gy)) * 0.21255656167;
+            const int rfirst = int(std::floor(shift)) - 1;
+            const int rend = g.width + int(std::ceil(shift)) + 1;
+            if (rfirst < min_dx) min_dx = rfirst;
+            if (rend > max_dx) max_dx = rend;
+        }
+        g.oblique_dx = min_dx;
+        g.oblique_w = std::max(0, max_dx - min_dx);
+        g.oblique_height = height;
+        g.oblique_baseline_off = baseline_off;
+        g.oblique_pixels.assign(size_t(g.height) * size_t(g.oblique_w), 0);
+        for (int gy = 0; gy < g.height; ++gy) {
+            const double shift = (height * 11.0 / 14.0 - double(baseline_off + g.y + gy)) * 0.21255656167;
+            const int rfirst = int(std::floor(shift)) - 1;
+            const int rend = g.width + int(std::ceil(shift)) + 1;
+            const unsigned char* src_row = g.pixels.data() + size_t(gy) * size_t(g.width);
+            unsigned char* out_row = g.oblique_pixels.data() + size_t(gy) * size_t(g.oblique_w);
+            for (int rel_x = rfirst; rel_x < rend; ++rel_x) {
+                const double sample = double(rel_x) - shift;
+                const int sx = int(std::floor(sample));
+                const double f = sample - sx;
+                const unsigned a0 = sx >= 0 && sx < g.width ? src_row[sx] : 0u;
+                const unsigned a1 = sx + 1 >= 0 && sx + 1 < g.width ? src_row[sx + 1] : 0u;
+                if (!a0 && !a1) continue;
+                const unsigned a = unsigned(std::lround(a0 * (1.0 - f) + a1 * f));
+                out_row[rel_x - min_dx] = static_cast<unsigned char>(std::min(255u, a));
+            }
+        }
+        g.oblique_ready = true;
+    }
 
     void evict_layout() {
         if (layout_lru_.empty()) return;
-        const auto key = layout_lru_.front();
+        const auto& victim = layout_lru_.front();
+        layouts_.erase(LayoutKeyRef{victim.height, victim.text});
         layout_lru_.pop_front();
-        layout_place_.erase(key);
-        layouts_.erase(key);
     }
 
     const Layout& cached_layout(const std::string& s, int height) {
-        const std::pair<int, std::string> key{height, s};
-        const auto found = layouts_.find(key);
+        const LayoutKeyRef lookup{height, s};
+        const auto found = layouts_.find(lookup);
         if (found != layouts_.end()) {
-            const auto place = layout_place_.find(key);
-            if (place != layout_place_.end())
-                layout_lru_.splice(layout_lru_.end(), layout_lru_, place->second);
+            layout_lru_.splice(layout_lru_.end(), layout_lru_, found->second);
             ++layout_hits_;
-            return found->second;
+            return found->second->layout;
         }
         ++layout_misses_;
         while (layouts_.size() >= max_layout_cache) evict_layout();
-        const auto inserted = layouts_.emplace(key, make_layout(s, height)).first;
-        layout_lru_.push_back(key);
-        layout_place_[key] = std::prev(layout_lru_.end());
-        return inserted->second;
+        layout_lru_.push_back(LayoutEntry{height, s, make_layout(s, height)});
+        auto it = std::prev(layout_lru_.end());
+        layouts_.emplace(LayoutKeyRef{it->height, it->text}, it);
+        return it->layout;
     }
 
     static uint32_t be32(const unsigned char* p) {
@@ -293,7 +414,10 @@ private:
     }
     std::shared_ptr<Glyph> bitmap(const Key& key) {
         const auto found = cache_.find(key);
-        if (found != cache_.end()) return found->second;
+        if (found != cache_.end()) {
+            glyph_lru_.splice(glyph_lru_.end(), glyph_lru_, found->second);
+            return found->second->second;
+        }
         auto g = std::make_shared<Glyph>();
         const auto* info = &faces_[key.face].info;
         const float scale = stbtt_ScaleForMappingEmToPixels(info, float(key.height));
@@ -309,20 +433,30 @@ private:
             stbtt_MakeGlyphBitmap(info, g->pixels.data(), g->width, g->height,
                                  g->width, scale, scale, key.glyph);
             bool ink = false;
-            for (int y = 0; y < g->height; ++y) for (int x = 0; x < g->width; ++x) {
-                if (!g->pixels[size_t(y) * g->width + x]) continue;
-                if (!ink) { g->left = g->right = x; g->top = g->bottom = y; ink = true; }
-                else { g->left = std::min(g->left, x); g->right = std::max(g->right, x);
-                       g->top = std::min(g->top, y); g->bottom = std::max(g->bottom, y); }
+            for (int y = 0; y < g->height; ++y) {
+                const unsigned char* row = g->pixels.data() + size_t(y) * size_t(g->width);
+                for (int x = 0; x < g->width; ++x) {
+                    if (!row[x]) continue;
+                    if (!ink) { g->left = g->right = x; g->top = g->bottom = y; ink = true; }
+                    else {
+                        if (x < g->left) g->left = x;
+                        if (x > g->right) g->right = x;
+                        if (y < g->top) g->top = y;
+                        if (y > g->bottom) g->bottom = y;
+                    }
+                }
             }
         } else { g->width = g->height = 0; }
-        while (!cache_.empty() && (cache_.size() >= max_cache_glyphs ||
+        while (!glyph_lru_.empty() && (cache_.size() >= max_cache_glyphs ||
                cache_bytes_ + g->pixels.size() > max_cache_bytes)) {
-            cache_bytes_ -= cache_.begin()->second->pixels.size();
-            cache_.erase(cache_.begin());
+            const auto& victim = glyph_lru_.front();
+            cache_bytes_ -= victim.second->pixels.size();
+            cache_.erase(victim.first);
+            glyph_lru_.pop_front();
         }
         cache_bytes_ += g->pixels.size();
-        cache_.emplace(key, g);
+        glyph_lru_.emplace_back(key, g);
+        cache_.emplace(key, std::prev(glyph_lru_.end()));
         return g;
     }
     Layout make_layout(const std::string& s, int height) {
@@ -363,6 +497,8 @@ private:
         if (clip_left >= clip_right) return;
         const unsigned alpha = rgba >> 24;
         if (!alpha) return;
+        const uint32_t opaque_rgba = rgba | 0xff000000u;
+        const bool full_alpha = (alpha == 255u);
         for (const auto& p : layout.glyphs) {
             const Glyph& g = *p.glyph;
             const int64_t left = x + p.x + g.x, top = baseline + g.y;
@@ -370,17 +506,26 @@ private:
             const int64_t end_x = std::min<int64_t>(g.width, clip_right - left);
             const int64_t start_y = std::max<int64_t>(0, -top);
             const int64_t end_y = std::min<int64_t>(g.height, int64_t(screenh) - top);
-            if (int64_t(x0) >= end_x || start_y >= end_y) continue;
-            for (int64_t gy = start_y; gy < end_y; ++gy) for (int64_t gx = x0; gx < end_x; ++gx) {
-                const unsigned a = (g.pixels[size_t(gy) * g.width + size_t(gx)] * alpha + 127) / 255;
-                if (!a) continue;
-                uint32_t& dst = frame[size_t(top + gy) * pitch + size_t(left + gx)];
-                uint32_t out = 0xff000000u;
-                for (unsigned shift = 0; shift < 24; shift += 8) {
-                    const unsigned src = (rgba >> shift) & 255, old = (dst >> shift) & 255;
-                    out |= ((src * a + old * (255 - a) + 127) / 255) << shift;
+            if (x0 >= end_x || start_y >= end_y) continue;
+            for (int64_t gy = start_y; gy < end_y; ++gy) {
+                const unsigned char* src_row = g.pixels.data() + size_t(gy) * size_t(g.width);
+                uint32_t* dst_row = frame + size_t(top + gy) * pitch + size_t(left);
+                if (full_alpha) {
+                    for (int64_t gx = x0; gx < end_x; ++gx) {
+                        const unsigned a = src_row[gx];
+                        if (!a) continue;
+                        if (a == 255u) dst_row[gx] = opaque_rgba;
+                        else dst_row[gx] = blend_pixel(dst_row[gx], rgba, a);
+                    }
+                } else {
+                    for (int64_t gx = x0; gx < end_x; ++gx) {
+                        const unsigned px = src_row[gx];
+                        if (!px) continue;
+                        const unsigned a = ((px * alpha + 128u) * 257u) >> 16;
+                        if (!a) continue;
+                        dst_row[gx] = blend_pixel(dst_row[gx], rgba, a);
+                    }
                 }
-                dst = out;
             }
         }
     }

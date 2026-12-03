@@ -35,8 +35,34 @@ private:
     Clock clock_ = steadyMicros;
     uint64_t lastPumpUs_ = 0;
     bool pumpClockValid_ = false;
+    uint64_t silentPumpUs_ = 0, silentFrameRemainder_ = 0;
+    bool silentClockValid_ = false;
     static uint64_t elapsed(uint64_t begin, uint64_t end) {
         return end >= begin ? end - begin : 0;
+    }
+
+    // The mixer still owns media position and END delivery after audout fails.
+    // One clock serves both VM pump entry points. Limit catch-up like the
+    // desktop mixer and carry fractional samples across frequent pumps.
+    void pumpSilent(Engine& engine) {
+        if (engine.idle()) {
+            silentClockValid_ = false;
+            return;
+        }
+        const uint64_t now = clock_();
+        if (!silentClockValid_ || now < silentPumpUs_) {
+            silentPumpUs_ = now;
+            silentFrameRemainder_ = 0;
+            silentClockValid_ = true;
+            return;
+        }
+        constexpr uint64_t MaxElapsedUs = 200000;
+        constexpr uint64_t MicrosPerSecond = 1000000;
+        const uint64_t elapsedUs = std::min(now - silentPumpUs_, MaxElapsedUs);
+        const uint64_t samples = elapsedUs * Engine::SampleRate + silentFrameRemainder_;
+        silentPumpUs_ = now;
+        silentFrameRemainder_ = samples % MicrosPerSecond;
+        if (const size_t frames = size_t(samples / MicrosPerSecond)) engine.render(nullptr, frames);
     }
 
     // Closing IAudioOut returns ownership even when a stop/flush IPC failed.
@@ -45,6 +71,7 @@ private:
         if (initialized_) audoutExit();
         initialized_ = running_ = false;
         pumpClockValid_ = false;
+        silentClockValid_ = false;
         for (auto& b : blocks_) {
             std::free(b.descriptor.buffer);
             b = Block{};
@@ -160,6 +187,7 @@ public:
         lastError_ = 0;
         operation_ = "none";
         suspended_ = false;
+        silentClockValid_ = false;
         Result rc = audoutInitialize();
         if (R_FAILED(rc)) return fail(rc, "audoutInitialize");
         initialized_ = true;
@@ -207,7 +235,8 @@ public:
     // Lifecycle operations invalidate pumpClockValid_. Clock rollback forces
     // a real collection; raw pump()/pumpFrame() remain available for callers.
     Result pumpThrottled(Engine& engine, bool frame = false) {
-        if(!initialized_ || suspended_)return 0;
+        if (!initialized_) { pumpSilent(engine); return 0; }
+        if (suspended_) return 0;
         ++stats_.throttled_calls;
         if(J2ME_OPT_AUDIO_POLL && pumpClockValid_ && running_ && queuedBuffers()>=2) {
             const uint64_t now=clock_();
@@ -219,6 +248,7 @@ public:
     }
     Result suspend(Engine& engine, bool value) {
         engine.pause(value);
+        silentClockValid_ = false;
         if (suspended_ == value) return 0;
         suspended_ = value;
         if (!initialized_) return 0;
@@ -227,6 +257,7 @@ public:
     // Drop all players and old queued PCM when changing/resetting a VM suite.
     Result reset(Engine& engine) {
         engine.reset();
+        silentClockValid_ = false;
         engine.pause(suspended_);
         if (!initialized_) return 0;
         Result rc = clearQueue();

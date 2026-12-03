@@ -71,7 +71,19 @@ inline bool read_settings_file(const std::string& path, Settings& out, bool& mis
     if (version4) {
         const auto start = extra.rfind("\nspeed=");
         if (start == std::string::npos) return false;
-        const auto value = extra.substr(start + 7);
+        const auto end = extra.find('\n',start+7);
+        if(end==std::string::npos)return false;
+        // An intermediate V4 writer appended input settings. Preserve the V8
+        // display/speed fields when opening that file; these lines have no effect.
+        for(size_t p=end+1;p<extra.size();){
+            const auto next=extra.find('\n',p);
+            if(next==std::string::npos)return false;
+            const auto line=extra.substr(p,next-p);
+            if(line!="double_tap_assist=off" && line!="double_tap_assist=directions" &&
+               line!="double_tap_assist=all" && line!="hold_pace_guard=on" && line!="hold_pace_guard=off")return false;
+            p=next+1;
+        }
+        const auto value = extra.substr(start + 7,end-start-6);
         if (value == "0\n") speed = 0;
         else if (value == "30\n") speed = 30;
         else if (value == "60\n") speed = 60;

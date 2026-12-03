@@ -65,7 +65,7 @@ public class Form extends Screen {
             if (items[i] instanceof CustomItem) {
                 CustomItem item = (CustomItem)items[i]; item.layout(Math.max(1, getWidth() - 24));
                 item.contentY = y + item.labelHeight(); y += item.labelHeight() + item.contentHeight + 4;
-            } else y += 24;
+            } else y += rowHeight(items[i]);
         }
     }
     private void reveal(int y, int height) {
@@ -128,12 +128,28 @@ public class Form extends Screen {
             item.setVisible(isShown() && intersectsViewport(item.contentY - item.labelHeight(), item.labelHeight() + item.contentHeight));
         }
     }
+    private static int imageLabelHeight(ImageItem item) {
+        String label = item.getLabel();
+        return label == null || label.length() == 0 ? 0 : Font.getDefaultFont().getHeight() + 2;
+    }
+    private static int rowHeight(Item item) {
+        if (item instanceof CustomItem) {
+            CustomItem custom = (CustomItem)item;
+            return custom.labelHeight() + custom.contentHeight + 4;
+        }
+        if (item instanceof ImageItem) {
+            ImageItem imageItem = (ImageItem)item;
+            Image image = imageItem.getImage();
+            if (image != null) return Math.max(24, imageLabelHeight(imageItem) + image.getHeight() + 4);
+        }
+        return 24;
+    }
     private void paintCustomForm(Graphics g) {
         layoutCustom();
         int y = 0;
         for (int i = 0; i < count; i++) {
             Item item = items[i];
-            int height = item instanceof CustomItem ? ((CustomItem)item).labelHeight() + ((CustomItem)item).contentHeight + 4 : 24;
+            int height = rowHeight(item);
             if (i == focus) {
                 if (item instanceof CustomItem) {
                     CustomItem custom = (CustomItem)item;
@@ -147,7 +163,7 @@ public class Form extends Screen {
         y = 0;
         for (int i = 0; i < count; i++) {
             Item item = items[i];
-            int height = item instanceof CustomItem ? ((CustomItem)item).labelHeight() + ((CustomItem)item).contentHeight + 4 : 24;
+            int height = rowHeight(item);
             int row = 46 + y - top;
             if (row + height > 44 && row < getHeight() - 32) {
                 if (i == focus) { g.setColor(0x1E3A34); g.fillRect(8, row - 2, getWidth() - 16, height); }
@@ -163,6 +179,24 @@ public class Form extends Screen {
         g.setClip(0, 0, getWidth(), getHeight());
     }
     private void paintItem(Graphics g, Item item, int y) {
+        if (item instanceof ImageItem) {
+            ImageItem imageItem = (ImageItem)item;
+            Image image = imageItem.getImage();
+            if (image != null) {
+                int cx = g.getClipX(), cy = g.getClipY(), cw = g.getClipWidth(), ch = g.getClipHeight();
+                int available = Math.max(1, getWidth() - 24);
+                g.clipRect(12, 44, available, viewportHeight() + 2);
+                int labelHeight = imageLabelHeight(imageItem);
+                if (labelHeight > 0) g.drawString(imageItem.getLabel(), 12, y, Graphics.TOP | Graphics.LEFT);
+                int x = 12;
+                int horizontal = imageItem.getLayout() & Item.LAYOUT_CENTER;
+                if (horizontal == Item.LAYOUT_RIGHT) x += available - image.getWidth();
+                else if (horizontal == Item.LAYOUT_CENTER) x += (available - image.getWidth()) / 2;
+                g.drawImage(image, x, y + labelHeight, Graphics.TOP | Graphics.LEFT);
+                g.setClip(cx, cy, cw, ch);
+                return;
+            }
+        }
         Font previous = g.getFont();
         if (item instanceof StringItem) g.setFont(((StringItem)item).getFont());
         g.drawString(item.labelText(), 12, y, Graphics.TOP | Graphics.LEFT);
@@ -171,14 +205,29 @@ public class Form extends Screen {
     public void paint(Graphics g) {
         paintFrame(g, "FORM");
         if (hasCustomItems()) { paintCustomForm(g); paintCommands(g); return; }
-        int visible = (getHeight() - 78) / 24; if (visible < 1) visible = 1;
+        int viewport = Math.max(24, viewportHeight());
+        // Ordinary Forms keep top in item units, including older snapshots.
         if (focus < top) top = focus;
-        if (focus >= top + visible) top = focus - visible + 1;
-        for (int i = top; i < count && i < top + visible; i++) {
-            int y = 46 + (i - top) * 24;
-            if (i == focus) { g.setColor(0x1E3A34); g.fillRect(8, y - 2, getWidth() - 16, 24); }
+        if (focus < count) {
+            int first = focus;
+            int room = viewport - rowHeight(items[first]);
+            while (first > top && room > 0) {
+                int height = rowHeight(items[first - 1]);
+                if (height > room) break;
+                room -= height;
+                first--;
+            }
+            top = first;
+        }
+        int y = 46, bottom = y + viewport;
+        for (int i = top; i < count && y < bottom; i++) {
+            Item item = items[i];
+            int height = rowHeight(item);
+            if (i != top && y + height > bottom && !(item instanceof ImageItem && ((ImageItem)item).getImage() != null)) break;
+            if (i == focus) { g.setColor(0x1E3A34); g.fillRect(8, y - 2, getWidth() - 16, Math.min(height, bottom - y + 2)); }
             g.setColor(i == focus ? 0xF4E2B0 : 0xF2F2F2);
-            paintItem(g, items[i], y);
+            paintItem(g, item, y);
+            y += height;
         }
         paintCommands(g);
     }

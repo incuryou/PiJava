@@ -12,7 +12,8 @@ static void layout_class(int id) {
     c.statics.assign(sslot, Value{});
     for (const auto& f : c.fields) if (f.is_static && (f.desc == "J" || f.desc == "D")) c.statics[f.slot] = Value::of_l(0);
 }
-static int load_class_bytes(const std::string& name, const std::vector<uint8_t>& data);
+enum class ClassLoadMode { Required, Optional, Snapshot };
+static int load_class_bytes(const std::string& name, const std::vector<uint8_t>& data, ClassLoadMode mode);
 // M4: reject filesystem classpath traversal only. JAR map lookup is unchanged.
 static bool classpath_fs_unsafe(const std::string& name) {
     if (name.empty()) return true;
@@ -30,22 +31,26 @@ static bool classpath_fs_unsafe(const std::string& name) {
         i = j + 1;
     }
 }
-static int load_class_file(const std::string& name, bool fatal) {
-    if (VMS_CL(g_class_index).count(name)) return VMS_CL(g_class_index)[name];
+static int load_class_file(const std::string& name, ClassLoadMode mode) {
+    const auto loaded = VMS_CL(g_class_index).find(name);
+    if (loaded != VMS_CL(g_class_index).end()) {
+        if (mode == ClassLoadMode::Snapshot && VMS_CL(g_classes)[loaded->second].instance_fields < 0) return -1;
+        return loaded->second;
+    }
     // Keep an owned reference while parsing: a failed binding may invalidate the store.
-    if(auto sealed=m3g_gpu_bridge::sealed_class_bytes(name))return load_class_bytes(name,*sealed);
+    if(auto sealed=m3g_gpu_bridge::sealed_class_bytes(name))return load_class_bytes(name,*sealed,mode);
     if (!classpath_fs_unsafe(name)) {
         for (const auto& dir : VMS_CL(g_classpath)) {
             std::ifstream in(dir + "/" + name + ".class", std::ios::binary);
             if (!in) continue;
             std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), {});
-            return load_class_bytes(name, data);
+            return load_class_bytes(name, data, mode);
         }
     }
     auto it = VMS_CL(g_jar_files).find(name + ".class");
-    if (it != VMS_CL(g_jar_files).end()) return load_class_bytes(name, it->second);
+    if (it != VMS_CL(g_jar_files).end()) return load_class_bytes(name, it->second, mode);
     const bool damaged = p125_known_bad(name + ".class", "class");
-    if (!fatal) return -1;
+    if (mode != ClassLoadMode::Required) return -1;
     if (damaged) die("class entry damaged: " + name + ".class (ZIP CRC mismatch, entry excluded)");
     std::string have;
     int shown = 0;
@@ -57,39 +62,57 @@ static int load_class_file(const std::string& name, bool fatal) {
     die("class not found: " + name + " jar=[" + have + "]");
     return -1;
 }
+static int load_class_file(const std::string& name, bool fatal) {
+    return load_class_file(name, fatal ? ClassLoadMode::Required : ClassLoadMode::Optional);
+}
 static int ensure_class(const std::string& name) { return load_class_file(name); }
-static int load_class_bytes(const std::string& name, const std::vector<uint8_t>& data) {
-    if (VMS_CL(g_class_index).count(name)) return VMS_CL(g_class_index)[name];
-    if (data.size() < 10 || ru32(data.data()) != 0xCAFEBABE) die("bad class " + name);
+static int load_class_bytes(const std::string& name, const std::vector<uint8_t>& data, ClassLoadMode mode) {
+    const bool snapshot = mode == ClassLoadMode::Snapshot;
+    auto fail = [&](const std::string& error) {
+        if (!snapshot) die(error);
+        return -1;
+    };
+    auto truncated = [&]() { return fail("truncated " + name); };
+    if (data.size() < 10 || ru32(data.data()) != 0xCAFEBABE) return fail("bad class " + name);
     size_t p = 8;
-    auto need = [&](size_t n) { if (p + n > data.size()) die("truncated " + name); };
-    auto u1 = [&]() { need(1); return data[p++]; };
-    auto u2 = [&]() { need(2); uint16_t v = ru16(&data[p]); p += 2; return v; };
-    auto u4 = [&]() { need(4); uint32_t v = ru32(&data[p]); p += 4; return v; };
+    bool valid = true;
+    auto take = [&](size_t n) -> const uint8_t* {
+        if (!valid || n > data.size() - p) { valid = false; return nullptr; }
+        const auto* bytes = data.data() + p;
+        p += n;
+        return bytes;
+    };
+    auto u1 = [&]() { const auto* bytes = take(1); return bytes ? *bytes : uint8_t(0); };
+    auto u2 = [&]() { const auto* bytes = take(2); return bytes ? ru16(bytes) : uint16_t(0); };
+    auto u4 = [&]() { const auto* bytes = take(4); return bytes ? ru32(bytes) : uint32_t(0); };
     int cp_count = u2();
     std::vector<CpEntry> cp(cp_count);
     for (int i = 1; i < cp_count; ++i) {
         CpEntry e; e.tag = u1();
+        if (!valid) return truncated();
         switch (e.tag) {
         case 7: case 8: case 16: case 19: case 20: e.a = u2(); break;
         case 3: case 4: e.a = (int32_t)u4(); break;
-        case 5: case 6: e.l = ((int64_t)u4() << 32) | u4(); break;
+        case 5: case 6: e.l = int64_t(uint64_t(u4()) << 32); e.l |= u4(); break;
         case 9: case 10: case 11: case 12: case 17: case 18: e.a = u2(); e.b = u2(); break;
         case 15: u1(); e.a = u2(); break;
         case 1: {
-            int len = u2(); need(len);
+            const int len = u2();
+            const auto* bytes = take(len);
+            if (!bytes) return truncated();
             // CONSTANT_Utf8 uses modified UTF-8: normalize its encoded NUL to
             // the same internal byte used by char[] and decoded byte[] strings.
             e.utf.reserve(len);
             for (int n = 0; n < len; ++n) {
-                if (data[p+n] == 0xc0 && n+1 < len && data[p+n+1] == 0x80) {
+                if (bytes[n] == 0xc0 && n+1 < len && bytes[n+1] == 0x80) {
                     e.utf.push_back('\0'); ++n;
-                } else e.utf.push_back((char)data[p+n]);
+                } else e.utf.push_back((char)bytes[n]);
             }
-            p += len; break;
+            break;
         }
-        default: die("cp tag " + std::to_string(e.tag) + " in " + name);
+        default: return fail("cp tag " + std::to_string(e.tag) + " in " + name);
         }
+        if (!valid) return truncated();
         cp[i] = e;
         if (e.tag == 5 || e.tag == 6) ++i;
     }
@@ -98,43 +121,58 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
     int ifc = u2();
     std::vector<int> iface_cp(ifc);
     for (int i = 0; i < ifc; ++i) iface_cp[i] = u2();
-    auto cp_ok = [&](int i) { return i > 0 && (size_t)i < cp.size(); };
-    auto cp_ent = [&](int i) -> const CpEntry& {
-        if (!cp_ok(i)) die("truncated " + name);
-        return cp[i];
+    const CpEntry empty{};
+    auto entry = [&](const std::vector<CpEntry>& pool, int i) -> const CpEntry& {
+        if (i <= 0 || size_t(i) >= pool.size()) { valid = false; return empty; }
+        return pool[i];
     };
-    auto cp_utf_at = [&](int i) -> const std::string& { return cp_ent(i).utf; };
-    auto cp_class_utf = [&](int class_idx) -> const std::string& { return cp_utf_at(cp_ent(class_idx).a); };
-    std::string this_name = cp_class_utf(this_idx);
+    auto class_name = [&](const std::vector<CpEntry>& pool, int i) -> const std::string& {
+        return entry(pool, entry(pool, i).a).utf;
+    };
+    std::string this_name = class_name(cp, this_idx);
+    if (!valid) return truncated();
     int id = (int)VMS_CL(g_classes).size();
     VMS_CL(g_classes).push_back(Class{});
     VMS_CL(g_class_index)[this_name] = id;
     VMS_CL(g_class_index)[name] = id;
     VMS_CL(g_classes)[id].name = this_name; VMS_CL(g_classes)[id].flags = class_flags;
     VMS_CL(g_classes)[id].cp = std::move(cp);
+    // Preflight can discard incomplete private metadata, and rejects cycles
+    // through a class whose superclass/interface layout is still being loaded.
+    if (snapshot) VMS_CL(g_classes)[id].instance_fields = -1;
     auto& pool = VMS_CL(g_classes)[id].cp;
-    auto pool_ok = [&](int i) { return i > 0 && (size_t)i < pool.size(); };
-    auto pool_ent = [&](int i) -> const CpEntry& {
-        if (!pool_ok(i)) die("truncated " + name);
-        return pool[i];
+    auto pool_utf = [&](int i) -> const std::string& { return entry(pool, i).utf; };
+    auto load_dependency = [&](int i) {
+        const auto& dependency = class_name(pool, i);
+        if (!valid) return truncated();
+        return load_class_file(dependency, snapshot ? ClassLoadMode::Snapshot : ClassLoadMode::Required);
     };
-    auto pool_utf = [&](int i) -> const std::string& { return pool_ent(i).utf; };
-    auto pool_class_utf = [&](int class_idx) -> const std::string& { return pool_utf(pool_ent(class_idx).a); };
-    if (super_idx) VMS_CL(g_classes)[id].super_id = ensure_class(pool_class_utf(super_idx));
-    for (int ix : iface_cp) VMS_CL(g_classes)[id].interfaces.push_back(ensure_class(pool_class_utf(ix)));
+    if (super_idx) {
+        const int super = load_dependency(super_idx);
+        if (super < 0) return -1;
+        VMS_CL(g_classes)[id].super_id = super;
+    }
+    for (int ix : iface_cp) {
+        const int interface_id = load_dependency(ix);
+        if (interface_id < 0) return -1;
+        VMS_CL(g_classes)[id].interfaces.push_back(interface_id);
+    }
     int fc = u2();
     for (int i = 0; i < fc; ++i) {
         Field f; f.flags = u2(); f.name = pool_utf(u2()); f.desc = pool_utf(u2());
         int ac = u2();
         for (int a = 0; a < ac; ++a) {
-            int ni = u2(); uint32_t len = u4();
-            size_t attr_end = (len > data.size() - p) ? data.size() : p + len;
-            if (pool_utf(ni) == "ConstantValue" && len >= 2) {
-                if (p + 2 > data.size()) die("truncated " + name);
+            const auto& attribute = pool_utf(u2());
+            const uint32_t len = u4();
+            if (!valid) return truncated();
+            const size_t attr_end = p + std::min<size_t>(len, data.size() - p);
+            if (attribute == "ConstantValue" && len >= 2) {
+                if (attr_end - p < 2) return truncated();
                 f.const_idx = ru16(&data[p]);
             }
             p = attr_end;
         }
+        if (!valid) return truncated();
         VMS_CL(g_classes)[id].fields.push_back(f);
     }
     int mc = u2();
@@ -143,21 +181,22 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
         m.native = (m.flags & 0x0100) != 0; m.class_id = id;
         int ac = u2();
         for (int a = 0; a < ac; ++a) {
-            int ni = u2(); uint32_t len = u4();
-            size_t attr_end = (len > data.size() - p) ? data.size() : p + len;
-            if (pool_utf(ni) == "Code" && len >= 8) {
-                if (p + 8 > data.size()) die("truncated " + name);
+            const auto& attribute = pool_utf(u2());
+            const uint32_t len = u4();
+            if (!valid) return truncated();
+            const size_t attr_end = p + std::min<size_t>(len, data.size() - p);
+            if (attribute == "Code" && len >= 8) {
+                if (attr_end - p < 8) return truncated();
                 size_t q = p;
                 m.max_stack = ru16(&data[q]);
                 m.max_locals = ru16(&data[q + 2]);
                 uint32_t clen = ru32(&data[q + 4]);
-                if (q + 8 > data.size() || clen > data.size() - (q + 8) || q + 8 + (size_t)clen > p + (size_t)len)
-                    die("truncated " + name);
+                if (clen > attr_end - (q + 8)) return truncated();
                 m.code.assign(data.begin() + q + 8, data.begin() + q + 8 + clen);
                 size_t hq = q + 8 + clen;
-                if (hq + 2 <= p + len) {
+                if (attr_end - hq >= 2) {
                     int elen = ru16(&data[hq]); hq += 2;
-                    for (int e = 0; e < elen && hq + 8 <= p + len; ++e) {
+                    for (int e = 0; e < elen && attr_end - hq >= 8; ++e) {
                         Handler h;
                         h.start = ru16(&data[hq]); h.end = ru16(&data[hq + 2]);
                         h.pc = ru16(&data[hq + 4]); h.catch_cp = ru16(&data[hq + 6]);
@@ -167,8 +206,10 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
             }
             p = attr_end;
         }
+        if (!valid) return truncated();
         VMS_CL(g_classes)[id].methods.push_back(std::move(m));
     }
+    if (!valid) return truncated();
     layout_class(id);
     bind_library_layout(id, data);
 #if J2ME_OPT_DEADLINE_YIELD60
@@ -190,7 +231,18 @@ static int load_class_bytes(const std::string& name, const std::vector<uint8_t>&
         const CpEntry& e = c.cp[f.const_idx];
         if (e.tag == 3 || e.tag == 4) c.statics[f.slot] = Value::of_i(e.a);
         else if (e.tag == 5 || e.tag == 6) c.statics[f.slot] = Value::of_l(e.l);
-        else if (e.tag == 8) c.statics[f.slot] = Value::of_ref(literal_string(cp_utf(c, e.a)));
+        else if (e.tag == 8) {
+            if (snapshot) {
+                // The saved heap and statics supply the actual literal when
+                // applied. Only verify the dependencies needed to load it.
+                if (e.a <= 0 || size_t(e.a) >= c.cp.size() || c.cp[e.a].tag != 1) return -1;
+                const int roots = load_class_file(kLiteralRootsClass, mode);
+                if (roots < 0 || load_class_file("java/lang/String", mode) < 0) return -1;
+                const Field* field = find_field(roots, "roots", "[Ljava/lang/String;");
+                if (!field || !field->is_static) return -1;
+            } else c.statics[f.slot] = Value::of_ref(literal_string(cp_utf(c, e.a)));
+        }
     }
+    if(native_gesture::state.certified>=0)native_gesture_reset();
     return id;
 }

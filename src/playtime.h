@@ -160,6 +160,17 @@ public:
   if(!host_menu::save_record(directory_+"/"+id+".time",text))return false;
   c.dirty=false;c.value.retry=false;c.stamp.reset();return ok;
  }
+ // Build an immutable atomic-write snapshot for Core 2 async persistence without
+ // blocking the Main thread on SD I/O (e.g. pressing L3). Leaves dirty=true if
+ // mapping itself still needs sync or caller will confirm on lifecycle finish.
+ bool snapshot_record_for_async(const std::string& id,std::string& out_path,std::string& out_text){
+  if(!mapping_ok_||mapping_dirty_||!identity_ok(id))return false;
+  auto found=records_.find(id);if(found==records_.end()||!found->second.value.available)return false;
+  const auto& r=found->second.value;
+  out_path=directory_+"/"+id+".time";
+  out_text="PJT1\n"+std::to_string(r.played?1:0)+" "+std::to_string(r.last_utc)+" "+std::to_string(r.elapsed_ms)+"\n";
+  return true;
+ }
 };
 class Session {
  Store& store_;std::string id_;bool running_=false;int64_t last_=0,last_save_=0;
@@ -178,6 +189,20 @@ public:
    if(now>=last_save_&&uint64_t(now)-uint64_t(last_save_)>=30000){wall(r,utc);last_save_=now;return store_.flush(id_);}
   }else if(running_){running_=false;wall(r,utc);c.dirty=true;return store_.flush(id_);}
   return true;
+ }
+ // Memory-only suspend for zero-stall L3 entry: pauses timer in RAM and builds
+ // an immutable .time snapshot for async P1 persistence. Returns false if the
+ // caller should fall back to synchronous update(false, ...).
+ bool suspend_async(int64_t now,int64_t utc,std::string& out_path,std::string& out_text){
+  if(id_.empty())return true;
+  auto found=store_.records_.find(id_);
+  if(found==store_.records_.end())return false;
+  auto& c=found->second;auto& r=c.value;
+  if(running_){
+   if(now>=last_){const uint64_t delta=uint64_t(now)-uint64_t(last_);r.elapsed_ms+=std::min(delta,max_elapsed_ms-r.elapsed_ms);if(delta)c.dirty=true;}
+   last_=now;running_=false;wall(r,utc);c.dirty=true;
+  }
+  return store_.snapshot_record_for_async(id_,out_path,out_text);
  }
  bool finish(int64_t now,int64_t utc){if(id_.empty())return true;bool ok=update(false,now,utc);ok=store_.flush(id_)&&ok;id_.clear();running_=false;return ok;}
  bool pending()const{return !id_.empty();}

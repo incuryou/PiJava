@@ -234,13 +234,29 @@ inline int name_cycle_offset(int text_width,int box_width,int64_t ms){
 // Draw a five-point yellow star independently of shared-font glyph coverage.
 inline void favorite_star(uint32_t* frame,size_t pitch,int cx,int cy,int diameter=24){
     if(!frame||pitch<size_t(width))return;
-    std::array<float,10> xs{},ys{};
-    for(int i=0;i<10;++i){float a=float(i)*0.62831853f-1.57079633f,r=diameter*(i%2?0.225f:0.5f);xs[i]=cx+std::cos(a)*r;ys[i]=cy+std::sin(a)*r;}
-    for(int y=std::max(0,cy-diameter/2);y<std::min(height,cy+diameter/2+1);++y)
-        for(int x=std::max(0,cx-diameter/2);x<std::min(width,cx+diameter/2+1);++x){
-            bool inside=false;for(int i=0,j=9;i<10;j=i++)if((ys[i]>y+0.5f)!=(ys[j]>y+0.5f)&&x+0.5f<(xs[j]-xs[i])*(y+0.5f-ys[i])/(ys[j]-ys[i])+xs[i])inside=!inside;
-            if(inside)frame[size_t(y)*pitch+x]=color(0xf4c542);
+    const uint32_t gold=color(0xf4c542);
+    static const auto trig=[](){
+        std::array<std::pair<float,float>,10> t{};
+        for(int i=0;i<10;++i){const float a=float(i)*0.62831853f-1.57079633f;t[size_t(i)]={std::cos(a),std::sin(a)};}
+        return t;
+    }();
+    std::array<float,10> xs{},ys{},inv_dy{};
+    for(int i=0;i<10;++i){const float r=diameter*(i%2?0.225f:0.5f);xs[size_t(i)]=cx+trig[size_t(i)].first*r;ys[size_t(i)]=cy+trig[size_t(i)].second*r;}
+    for(int i=0,j=9;i<10;j=i++)inv_dy[size_t(i)]=(ys[size_t(j)]!=ys[size_t(i)])?(xs[size_t(j)]-xs[size_t(i)])/(ys[size_t(j)]-ys[size_t(i)]):0.f;
+    const int y0=std::max(0,cy-diameter/2),y1=std::min(height,cy+diameter/2+1);
+    const int x0=std::max(0,cx-diameter/2),x1=std::min(width,cx+diameter/2+1);
+    for(int y=y0;y<y1;++y){
+        const float py=float(y)+0.5f;
+        float cross[10];int nc=0;
+        for(int i=0,j=9;i<10;j=i++)if((ys[size_t(i)]>py)!=(ys[size_t(j)]>py))cross[nc++]=(py-ys[size_t(i)])*inv_dy[size_t(i)]+xs[size_t(i)];
+        if(!nc)continue;
+        uint32_t* row=frame+size_t(y)*pitch;
+        for(int x=x0;x<x1;++x){
+            const float px=float(x)+0.5f;
+            bool inside=false;for(int k=0;k<nc;++k)if(px<cross[k])inside=!inside;
+            if(inside)row[size_t(x)]=gold;
         }
+    }
 }
 
 // All lists use one header-derived anchor, never their own row digit count.
@@ -294,12 +310,20 @@ inline void game_icon(uint32_t* frame,size_t pitch,int x,int y,const game_icons:
         for(int row=0;row<2;++row)for(int col=0;col<2;++col)rect(frame,pitch,x+(side-16)/2+col*9,y+(side-16)/2+row*9,7,7,color(0xb0b0b0));
         return;
     }
-    for(int row=0;row<side;++row)for(int col=0;col<side;++col){
-        const int xx=x+col,yy=y+row;if(xx<0||xx>=width||yy<0||yy>=height)continue;
-        const uint32_t sample=icon->pixels[size_t(row)*side+col];const unsigned a=sample>>24;if(!a)continue;
-        auto& dest=frame[size_t(yy)*pitch+xx];uint32_t mixed=0xff000000u;
-        for(int shift=0;shift<24;shift+=8)mixed|=((((sample>>shift)&255)*a+((dest>>shift)&255)*(255-a)+127)/255)<<shift;
-        dest=mixed;
+    const int r0=std::max(0,-y),r1=std::min(side,height-y);
+    const int c0=std::max(0,-x),c1=std::min(side,width-x);
+    for(int row=r0;row<r1;++row){
+        const uint32_t* src_row=icon->pixels.data()+size_t(row)*side;
+        uint32_t* dst_row=frame+size_t(y+row)*pitch+size_t(x);
+        for(int col=c0;col<c1;++col){
+            const uint32_t sample=src_row[col];const unsigned a=sample>>24;if(!a)continue;
+            if(a==255u){dst_row[col]=sample|0xff000000u;continue;}
+            const uint32_t dest=dst_row[col];const unsigned inv=255u-a;
+            const unsigned r=(((sample&255u)*a+(dest&255u)*inv+128u)*257u)>>16;
+            const unsigned g=((((sample>>8)&255u)*a+((dest>>8)&255u)*inv+128u)*257u)>>16;
+            const unsigned b=((((sample>>16)&255u)*a+((dest>>16)&255u)*inv+128u)*257u)>>16;
+            dst_row[col]=0xff000000u|r|(g<<8)|(b<<16);
+        }
     }
 }
 
@@ -345,14 +369,15 @@ inline void render_menu(uint32_t* frame, size_t pitch,
                            int px, int max_width) {
         if (text && !s.empty()) text(x, y, s, c, px, max_width);
     };
-    std::map<std::pair<int, std::string>, int> width_cache;
+    struct WidthEntry { int px; std::string s; int adv; };
+    std::vector<WidthEntry> width_cache;
+    width_cache.reserve(32);
     const auto measure = [&](const std::string& s, int px) {
-        const std::pair<int, std::string> key{px, s};
-        const auto found = width_cache.find(key);
-        if (found != width_cache.end()) return found->second;
+        for (const auto& e : width_cache)
+            if (e.px == px && e.s == s) return e.adv;
         int adv = advance ? advance(s, px) : text_advance(s, px);
         if (adv < 0) adv = 0;
-        width_cache.emplace(key, adv);
+        width_cache.push_back({px, s, adv});
         return adv;
     };
     // Draws s inside [x, x+box) scrolled by the time-based offset. Hard-clips
@@ -393,16 +418,69 @@ inline void render_menu(uint32_t* frame, size_t pitch,
         dst = mixed;
     };
     const auto rounded = [&](int x, int y, int w, int h, float radius, uint32_t c) {
+        if (w <= 0 || h <= 0) return;
+        const int x0 = std::max(0, x), x1 = std::min(width, x + w);
+        const int y0 = std::max(0, y), y1 = std::min(height, y + h);
+        if (x0 >= x1 || y0 >= y1) return;
         const float cx = float(x) + float(w) * 0.5f;
         const float cy = float(y) + float(h) * 0.5f;
         const float inner_x = float(w) * 0.5f - radius;
         const float inner_y = float(h) * 0.5f - radius;
-        for (int yy = y; yy < y + h; ++yy) {
-            for (int xx = x; xx < x + w; ++xx) {
-                const float dx = std::max(0.0f, std::fabs(float(xx) + 0.5f - cx) - inner_x);
+        const float r_in = std::max(0.0f, radius - 0.51f);
+        const float r_out = radius + 0.51f;
+        const float r_in_sq = r_in * r_in;
+        const float r_out_sq = r_out * r_out;
+        if (inner_x >= 0.0f && inner_y >= 0.0f) {
+            const int r_int = std::max(0, int(std::ceil(radius)));
+            const int mid_y0 = std::min(y1, std::max(y0, y + r_int));
+            const int mid_y1 = std::max(mid_y0, std::min(y1, y + h - r_int));
+            const int mid_x0 = std::min(x1, std::max(x0, x + r_int));
+            const int mid_x1 = std::max(mid_x0, std::min(x1, x + w - r_int));
+            for (int yy = mid_y0; yy < mid_y1; ++yy) {
+                uint32_t* row_ptr = frame + size_t(yy) * pitch;
+                std::fill(row_ptr + size_t(x0), row_ptr + size_t(x1), c);
+            }
+            const auto paint_band_row = [&](int yy) {
                 const float dy = std::max(0.0f, std::fabs(float(yy) + 0.5f - cy) - inner_y);
-                const float coverage = std::min(1.0f, radius + 0.5f - std::sqrt(dx * dx + dy * dy));
-                pixel(xx, yy, c, coverage);
+                const float dy2 = dy * dy;
+                uint32_t* row_ptr = frame + size_t(yy) * pitch;
+                if (mid_x0 < mid_x1) {
+                    if (dy <= r_in) std::fill(row_ptr + size_t(mid_x0), row_ptr + size_t(mid_x1), c);
+                    else {
+                        const float cov = std::min(1.0f, radius + 0.5f - dy);
+                        for (int xx = mid_x0; xx < mid_x1; ++xx) pixel(xx, yy, c, cov);
+                    }
+                }
+                const auto corner_span = [&](int sx, int ex) {
+                    for (int xx = sx; xx < ex; ++xx) {
+                        const float dx = std::max(0.0f, std::fabs(float(xx) + 0.5f - cx) - inner_x);
+                        const float d2 = dx * dx + dy2;
+                        if (d2 <= r_in_sq) row_ptr[size_t(xx)] = c;
+                        else if (d2 < r_out_sq) {
+                            const float coverage = std::min(1.0f, radius + 0.5f - std::sqrt(d2));
+                            pixel(xx, yy, c, coverage);
+                        }
+                    }
+                };
+                corner_span(x0, mid_x0);
+                corner_span(mid_x1, x1);
+            };
+            for (int yy = y0; yy < mid_y0; ++yy) paint_band_row(yy);
+            for (int yy = mid_y1; yy < y1; ++yy) paint_band_row(yy);
+            return;
+        }
+        for (int yy = y0; yy < y1; ++yy) {
+            const float dy = std::max(0.0f, std::fabs(float(yy) + 0.5f - cy) - inner_y);
+            const float dy2 = dy * dy;
+            uint32_t* row_ptr = frame + size_t(yy) * pitch;
+            for (int xx = x0; xx < x1; ++xx) {
+                const float dx = std::max(0.0f, std::fabs(float(xx) + 0.5f - cx) - inner_x);
+                const float d2 = dx * dx + dy2;
+                if (d2 <= r_in_sq) row_ptr[size_t(xx)] = c;
+                else if (d2 < r_out_sq) {
+                    const float coverage = std::min(1.0f, radius + 0.5f - std::sqrt(d2));
+                    pixel(xx, yy, c, coverage);
+                }
             }
         }
     };
@@ -591,6 +669,364 @@ inline void render_menu(uint32_t* frame, size_t pitch,
     rounded(1092, 645, 140, 55, 27.5f, accent);
     switch_key(1125, 672, 'A');
     label(1151, 660, "开始", on_accent, 24, 65);
+}
+
+// Fast retained-layer patch for main-menu marquee ticks: repaints ONLY
+// overflowing game-name boxes and/or the bottom detail line on top of an
+// already-rendered main-menu canvas, returning the tight dirty Y band.
+// Pixel output is bit-for-bit identical to a full render_menu() call.
+inline bool render_menu_scroll_patch(uint32_t* frame, size_t pitch,
+                                     const std::vector<std::string>& labels, int sel,
+                                     Focus focus, const std::string& status,
+                                     const Text& text,
+                                     const CenteredText& centered,
+                                     const std::vector<uint8_t>& saved,
+                                     const std::function<int(const std::string&, int)>& advance,
+                                     const std::vector<std::string>& details,
+                                     int64_t scroll_ms,
+                                     const std::vector<uint8_t>& favorites,
+                                     bool favorites_tab,
+                                     int favorite_count,
+                                     int total_count,
+                                     const std::function<int(const std::string&, int)>& ink_right,
+                                     const ClipText& clip_text,
+                                     uint16_t& dirty_y0, uint16_t& dirty_y1) {
+    dirty_y0 = 0; dirty_y1 = 0;
+    if (!frame || pitch < size_t(width) || !text || !clip_text || labels.empty()) return false;
+    const uint32_t background = color(0xf3f3f3);
+    const uint32_t selected_bg = color(0xf4dddd);
+    const uint32_t foreground = color(0x262626);
+    const uint32_t secondary = color(0x696969);
+    const auto measure = [&](const std::string& s, int px) {
+        int adv = advance ? advance(s, px) : text_advance(s, px);
+        return adv < 0 ? 0 : adv;
+    };
+    const int favorite_total = favorite_count >= 0 ? favorite_count :
+        favorites_tab ? int(labels.size()) :
+        int(std::count_if(favorites.begin(), favorites.end(), [](uint8_t v){ return v != 0; }));
+    const int all_total = total_count >= 0 ? total_count : int(labels.size());
+    const auto header = library_header_layout(favorite_total, all_total, advance);
+    const int tab_px = header.tab_px;
+    const auto header_ink_right = [&](const std::string& s){ return ink_right ? ink_right(s, tab_px) : measure(s, tab_px); };
+    const int header_origin = centered ? int(std::lround(62 + measure(header.tabs[0], tab_px) / 2 - (header_ink_right(header.tabs[0]) - 1) * 0.5)) : 62;
+    const size_t count = labels.size();
+    const size_t selected_index = std::min<size_t>(sel < 0 ? 0 : size_t(sel), count - 1);
+    const size_t first = (selected_index / visible_rows) * visible_rows;
+    auto columns = game_columns(count, advance, header_origin + header_ink_right("收藏"));
+    int widest_number = 0;
+    const size_t number_digits = std::to_string(std::max(size_t(1), count)).size();
+    const auto number_extent = [&](const std::string& s){ return ink_right ? ink_right(s, row_number_px) : measure(s, row_number_px); };
+    for (char digit = '0'; digit <= '9'; ++digit) {
+        const std::string probe = std::string(number_digits, digit) + ".";
+        widest_number = std::max(widest_number, number_extent(probe));
+    }
+    const int char_gap = std::max(1, number_extent("0"));
+    reserve_row_marker(columns, widest_number, char_gap);
+    int min_y = height, max_y = 0;
+    const auto include_band = [&](int y0, int y1) {
+        if (y0 < min_y) min_y = std::max(0, y0);
+        if (y1 > max_y) max_y = std::min(height, y1);
+    };
+    constexpr int badge = 28, gap = 8, star = 24;
+    for (int row = 0; row < visible_rows && first + size_t(row) < count; ++row) {
+        const size_t index = first + size_t(row);
+        const bool mark = index < saved.size() && saved[index];
+        const bool favorite = !favorites_tab && index < favorites.size() && favorites[index];
+        const int name_x = columns.title_x;
+        const int name_limit = std::max(1, 648 - name_x - (mark ? badge + gap : 0) - (favorite ? star + gap : 0));
+        const int w = measure(labels[index], 24);
+        if (w <= name_limit) continue;
+        const int y = 91 + row * 50;
+        const uint32_t bg = (index == selected_index && focus == Focus::Games) ? selected_bg : background;
+        rect(frame, pitch, name_x, y, name_limit, 46, bg);
+        const int off = name_cycle_offset(w, name_limit, scroll_ms);
+        if (off <= 0) {
+            text(name_x, y + 11, labels[index], foreground, 24, name_limit);
+        } else {
+            clip_text(name_x - off, y + 11, labels[index], foreground, 24, name_x, name_x + name_limit);
+            const int next = name_x - off + w + 56;
+            if (next < name_x + name_limit)
+                clip_text(next, y + 11, labels[index], foreground, 24, name_x, name_x + name_limit);
+        }
+        include_band(y, y + 46);
+    }
+    if (status.empty()) {
+        const std::string& detail = (selected_index < details.size() && !details[selected_index].empty())
+            ? details[selected_index] : labels[selected_index];
+        const int dw = measure(detail, 20);
+        if (dw > status_width) {
+            rect(frame, pitch, 48, 588, status_width, 35, background);
+            const int off = scroll_offset(dw, status_width, scroll_ms);
+            if (off <= 0) text(48, 593, detail, secondary, 20, status_width);
+            else clip_text(48 - off, 593, detail, secondary, 20, 48, 48 + status_width);
+            include_band(588, 623);
+        }
+    }
+    if (min_y >= max_y) return false;
+    dirty_y0 = uint16_t(min_y);
+    dirty_y1 = uint16_t(max_y);
+    return true;
+}
+
+// Fast retained-layer patch for same-page row selection changes on the main
+// menu: repaints ONLY the old row, the new row, the bottom detail/status line,
+// and (only when favorite state differs) the top-bar favorite caption.
+// Skips full-screen clear, untouched rows, right option pane, and footer.
+// Pixel output is bit-for-bit identical to a full render_menu() call.
+inline bool render_menu_selection_patch(uint32_t* frame, size_t pitch,
+                                        const std::vector<std::string>& labels,
+                                        int prev_sel, int sel,
+                                        Focus focus, const std::string& status,
+                                        const Text& text,
+                                        const CenteredText& centered,
+                                        const std::vector<uint8_t>& saved,
+                                        const std::function<int(const std::string&, int)>& advance,
+                                        const std::vector<std::string>& details,
+                                        bool status_error,
+                                        bool status_neutral,
+                                        const std::vector<uint8_t>& favorites,
+                                        bool favorites_tab,
+                                        int favorite_count,
+                                        int total_count,
+                                        const std::function<game_icons::Ptr(size_t)>& icon,
+                                        const std::function<int(const std::string&, int)>& ink_right,
+                                        const std::vector<playtime_display::Info>& history,
+                                        const Text& history_text,
+                                        const std::function<int(const std::string&, int)>& history_advance,
+                                        uint16_t& dirty_y0, uint16_t& dirty_y1) {
+    dirty_y0 = 0; dirty_y1 = 0;
+    if (!frame || pitch < size_t(width) || !text || labels.empty() || focus != Focus::Games) return false;
+    const size_t count = labels.size();
+    if (prev_sel < 0 || size_t(prev_sel) >= count || sel < 0 || size_t(sel) >= count || prev_sel == sel) return false;
+    const size_t prev_index = size_t(prev_sel);
+    const size_t selected_index = size_t(sel);
+    const size_t first = (selected_index / visible_rows) * visible_rows;
+    if ((prev_index / visible_rows) * visible_rows != first) return false;
+
+    const uint32_t background = color(0xf3f3f3);
+    const uint32_t selected = color(0xf4dddd);
+    const uint32_t foreground = color(0x262626);
+    const uint32_t secondary = color(0x696969);
+    const uint32_t accent = color(0xd91526);
+    const uint32_t on_accent = color(0xffffff);
+    const auto label = [&](int x, int y, const std::string& s, uint32_t c, int px, int max_width) {
+        if (text && !s.empty()) text(x, y, s, c, px, max_width);
+    };
+    struct WidthEntry { int px; std::string s; int adv; };
+    std::vector<WidthEntry> width_cache;
+    width_cache.reserve(24);
+    const auto measure = [&](const std::string& s, int px) {
+        for (const auto& e : width_cache)
+            if (e.px == px && e.s == s) return e.adv;
+        int adv = advance ? advance(s, px) : text_advance(s, px);
+        if (adv < 0) adv = 0;
+        width_cache.push_back({px, s, adv});
+        return adv;
+    };
+    const auto pixel = [&](int x, int y, uint32_t c, float coverage) {
+        if (x < 0 || x >= width || y < 0 || y >= height || coverage <= 0) return;
+        uint32_t& dst = frame[size_t(y) * pitch + size_t(x)];
+        if (coverage >= 1) { dst = c; return; }
+        uint32_t mixed = 0xff000000u;
+        for (int shift = 0; shift < 24; shift += 8) {
+            const float from = float((dst >> shift) & 255u);
+            const float to = float((c >> shift) & 255u);
+            mixed |= uint32_t(from + (to - from) * coverage + 0.5f) << shift;
+        }
+        dst = mixed;
+    };
+    const auto rounded = [&](int x, int y, int w, int h, float radius, uint32_t c) {
+        if (w <= 0 || h <= 0) return;
+        const int x0 = std::max(0, x), x1 = std::min(width, x + w);
+        const int y0 = std::max(0, y), y1 = std::min(height, y + h);
+        if (x0 >= x1 || y0 >= y1) return;
+        const float cx = float(x) + float(w) * 0.5f;
+        const float cy = float(y) + float(h) * 0.5f;
+        const float inner_x = float(w) * 0.5f - radius;
+        const float inner_y = float(h) * 0.5f - radius;
+        const float r_in = std::max(0.0f, radius - 0.51f);
+        const float r_out = radius + 0.51f;
+        const float r_in_sq = r_in * r_in;
+        const float r_out_sq = r_out * r_out;
+        if (inner_x >= 0.0f && inner_y >= 0.0f) {
+            const int r_int = std::max(0, int(std::ceil(radius)));
+            const int mid_y0 = std::min(y1, std::max(y0, y + r_int));
+            const int mid_y1 = std::max(mid_y0, std::min(y1, y + h - r_int));
+            const int mid_x0 = std::min(x1, std::max(x0, x + r_int));
+            const int mid_x1 = std::max(mid_x0, std::min(x1, x + w - r_int));
+            for (int yy = mid_y0; yy < mid_y1; ++yy) {
+                uint32_t* row_ptr = frame + size_t(yy) * pitch;
+                std::fill(row_ptr + size_t(x0), row_ptr + size_t(x1), c);
+            }
+            const auto paint_band_row = [&](int yy) {
+                const float dy = std::max(0.0f, std::fabs(float(yy) + 0.5f - cy) - inner_y);
+                const float dy2 = dy * dy;
+                uint32_t* row_ptr = frame + size_t(yy) * pitch;
+                if (mid_x0 < mid_x1) {
+                    if (dy <= r_in) std::fill(row_ptr + size_t(mid_x0), row_ptr + size_t(mid_x1), c);
+                    else {
+                        const float cov = std::min(1.0f, radius + 0.5f - dy);
+                        for (int xx = mid_x0; xx < mid_x1; ++xx) pixel(xx, yy, c, cov);
+                    }
+                }
+                const auto corner_span = [&](int sx, int ex) {
+                    for (int xx = sx; xx < ex; ++xx) {
+                        const float dx = std::max(0.0f, std::fabs(float(xx) + 0.5f - cx) - inner_x);
+                        const float d2 = dx * dx + dy2;
+                        if (d2 <= r_in_sq) row_ptr[size_t(xx)] = c;
+                        else if (d2 < r_out_sq) {
+                            const float coverage = std::min(1.0f, radius + 0.5f - std::sqrt(d2));
+                            pixel(xx, yy, c, coverage);
+                        }
+                    }
+                };
+                corner_span(x0, mid_x0);
+                corner_span(mid_x1, x1);
+            };
+            for (int yy = y0; yy < mid_y0; ++yy) paint_band_row(yy);
+            for (int yy = mid_y1; yy < y1; ++yy) paint_band_row(yy);
+            return;
+        }
+        for (int yy = y0; yy < y1; ++yy) {
+            const float dy = std::max(0.0f, std::fabs(float(yy) + 0.5f - cy) - inner_y);
+            const float dy2 = dy * dy;
+            uint32_t* row_ptr = frame + size_t(yy) * pitch;
+            for (int xx = x0; xx < x1; ++xx) {
+                const float dx = std::max(0.0f, std::fabs(float(xx) + 0.5f - cx) - inner_x);
+                const float d2 = dx * dx + dy2;
+                if (d2 <= r_in_sq) row_ptr[size_t(xx)] = c;
+                else if (d2 < r_out_sq) {
+                    const float coverage = std::min(1.0f, radius + 0.5f - std::sqrt(d2));
+                    pixel(xx, yy, c, coverage);
+                }
+            }
+        }
+    };
+
+    constexpr int header_center_y = 57;
+    const int favorite_total = favorite_count >= 0 ? favorite_count :
+        favorites_tab ? int(labels.size()) :
+        int(std::count_if(favorites.begin(), favorites.end(), [](uint8_t v){ return v != 0; }));
+    const int all_total = total_count >= 0 ? total_count : int(labels.size());
+    const auto header = library_header_layout(favorite_total, all_total, advance);
+    const int tab_px = header.tab_px;
+    const auto header_ink_right = [&](const std::string& s){ return ink_right ? ink_right(s, tab_px) : measure(s, tab_px); };
+    const int header_origin = centered ? int(std::lround(62 + measure(header.tabs[0], tab_px) / 2 - (header_ink_right(header.tabs[0]) - 1) * 0.5)) : 62;
+    auto columns = game_columns(count, advance, header_origin + header_ink_right("收藏"));
+    int widest_number = 0;
+    const size_t number_digits = std::to_string(std::max(size_t(1), count)).size();
+    const auto number_extent = [&](const std::string& s){ return ink_right ? ink_right(s, row_number_px) : measure(s, row_number_px); };
+    for (char digit = '0'; digit <= '9'; ++digit) {
+        const std::string probe = std::string(number_digits, digit) + ".";
+        widest_number = std::max(widest_number, number_extent(probe));
+    }
+    const int char_gap = std::max(1, number_extent("0"));
+    reserve_row_marker(columns, widest_number, char_gap);
+    const int marker_leftmost = row_marker_x(columns.number_right, widest_number, char_gap);
+    int highlight_x = row_marker_highlight_x, highlight_w = row_marker_highlight_w;
+    row_highlight_rect(marker_leftmost, highlight_x, highlight_w);
+
+    int min_y = height, max_y = 0;
+    const auto include_band = [&](int y0, int y1) {
+        if (y0 < min_y) min_y = std::max(0, y0);
+        if (y1 > max_y) max_y = std::min(height, y1);
+    };
+
+    const bool prev_fav = favorites_tab || (prev_index < favorites.size() && favorites[prev_index]);
+    const bool next_fav = favorites_tab || (selected_index < favorites.size() && favorites[selected_index]);
+    if (prev_fav != next_fav) {
+        const int cap_x = std::max(0, header.minus_caption_x - 2);
+        const int cap_w = std::max(1, std::min(912, header.minus_caption_x + 114) - cap_x);
+        const int64_t c0 = g_compose_split_on ? compose_now_us() : 0;
+        rect(frame, pitch, cap_x, 40, cap_w, 34, background);
+        if (g_compose_split_on) g_compose_split.clear_us += compose_now_us() - c0;
+        const std::string favorite_action = next_fav ? "取消收藏" : "收藏游戏";
+        const int64_t t0 = g_compose_split_on ? compose_now_us() : 0;
+        if (centered) centered(header.minus_caption_x + measure(favorite_action, 18) / 2, header_center_y, favorite_action, secondary, 18, 110);
+        else label(header.minus_caption_x, header_center_y - 9, favorite_action, secondary, 18, 110);
+        if (g_compose_split_on) g_compose_split.text_us += compose_now_us() - t0;
+        include_band(40, 74);
+    }
+
+    const int row_clear_w = std::max(highlight_w, 888 - highlight_x);
+    const auto history_width = [&](const std::string& s){ return history_advance ? history_advance(s, 14) : measure(s, 14); };
+    const auto history_label = [&](int x, int yy, const std::string& s, int w) {
+        if (history_text) history_text(x, yy, s, secondary, 14, w);
+        else label(x, yy, s, secondary, 14, w);
+    };
+    const auto repaint_row = [&](size_t index) {
+        const int row = int(index - first);
+        const int y = 91 + row * 50;
+        const int64_t c0 = g_compose_split_on ? compose_now_us() : 0;
+        rect(frame, pitch, highlight_x, y, row_clear_w, 46, background);
+        if (g_compose_split_on) g_compose_split.clear_us += compose_now_us() - c0;
+        const std::string number = std::to_string(index + 1) + ".";
+        const int number_width = std::max(1, number_extent(number));
+        if (index == selected_index) {
+            rounded(highlight_x, y, highlight_w, 46, 12.0f, selected);
+            const int marker_x = row_marker_x(columns.number_right, number_width, char_gap);
+            rounded(marker_x, y + 19, row_marker_size, row_marker_size, 4.0f, accent);
+        }
+        const playtime_display::Info info = index < history.size() ? history[index] : playtime_display::Info{};
+        const int64_t oblique_started = g_compose_split_on ? compose_now_us() : 0;
+        const std::string recent = info.recent.size() <= 64 ? info.recent : "记录不可用";
+        const std::string total = info.duration.size() <= 64 ? info.duration : "—";
+        const int rw = history_width(recent);
+        std::vector<std::pair<std::string, int>> pieces; size_t begin = 0;
+        while (begin < total.size()) {
+            const auto unit = total.find_first_of("hm", begin);
+            if (unit == std::string::npos) { pieces.push_back({total.substr(begin), pieces.empty() ? 0 : 6}); break; }
+            if (unit > begin) pieces.push_back({total.substr(begin, unit - begin), pieces.empty() ? 0 : 6});
+            pieces.push_back({total.substr(unit, 1), 2}); begin = unit + 1;
+        }
+        int tw = 0; for (const auto& p : pieces) tw += p.second + history_width(p.first);
+        int tx = 758 - tw / 2;
+        for (const auto& p : pieces) { tx += p.second; const int w = history_width(p.first); history_label(tx, y + 3, p.first, w); tx += w; }
+        history_label(758 - rw / 2, y + 25, recent, rw);
+        if (g_compose_split_on) g_compose_split.oblique_us += compose_now_us() - oblique_started;
+        const bool mark = index < saved.size() && saved[index];
+        const bool favorite = !favorites_tab && index < favorites.size() && favorites[index];
+        constexpr int badge = 28, gap = 8, star = 24;
+        const int64_t rows_started = g_compose_split_on ? compose_now_us() : 0;
+        label(columns.number_right - number_width, y + 11, number, foreground, 24, number_width);
+        if (g_compose_split_on) g_compose_split.rows_us += compose_now_us() - rows_started;
+        const int64_t icons_started = g_compose_split_on ? compose_now_us() : 0;
+        game_icon(frame, pitch, columns.icon_x, y + (46 - game_icons::side) / 2, icon ? icon(index) : game_icons::Ptr{});
+        if (g_compose_split_on) g_compose_split.icons_us += compose_now_us() - icons_started;
+        const int name_x = columns.title_x;
+        const int name_limit = std::max(1, 648 - name_x - (mark ? badge + gap : 0) - (favorite ? star + gap : 0));
+        const int64_t text_started = g_compose_split_on ? compose_now_us() : 0;
+        label(name_x, y + 11, labels[index], foreground, 24, name_limit);
+        if (g_compose_split_on) g_compose_split.text_us += compose_now_us() - text_started;
+        int tail = name_x + std::min(measure(labels[index], 24), name_limit) + gap;
+        if (favorite) { favorite_star(frame, pitch, tail + star / 2, y + 23, star); tail += star + gap; }
+        if (mark) {
+            rounded(tail, y + 9, badge, 28, 8.0f, accent);
+            label(tail + 6, y + 15, "存", on_accent, 16, badge - 8);
+        }
+        include_band(y, y + 46);
+    };
+    repaint_row(prev_index);
+    repaint_row(selected_index);
+
+    const int64_t c1 = g_compose_split_on ? compose_now_us() : 0;
+    rect(frame, pitch, 48, 588, status_width + 4, 35, background);
+    if (g_compose_split_on) g_compose_split.clear_us += compose_now_us() - c1;
+    const int64_t t1 = g_compose_split_on ? compose_now_us() : 0;
+    if (!status.empty()) {
+        label(48, 593, status, color(status_error ? 0xc81e41 : status_neutral ? 0x718094 : 0x208351), status_px, status_width);
+    } else {
+        const std::string& detail = (selected_index < details.size() && !details[selected_index].empty())
+            ? details[selected_index] : labels[selected_index];
+        label(48, 593, detail, secondary, 20, status_width);
+    }
+    if (g_compose_split_on) g_compose_split.text_us += compose_now_us() - t1;
+    include_band(588, 623);
+
+    if (min_y >= max_y) return false;
+    dirty_y0 = uint16_t(min_y);
+    dirty_y1 = uint16_t(max_y);
+    return true;
 }
 
 inline void render_delete(uint32_t* frame,size_t pitch,const menu_actions::Deletion& deletion,

@@ -160,7 +160,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         if (name == "fillInStackTrace") { capture_exception_trace(self); ret_ref(self); return; }
         if (name == "traceText") {
             auto it = VMS_DIAG(g_exception_traces).find(self);
-            ret_ref(make_string(it == VMS_DIAG(g_exception_traces).end() ? "" : it->second)); return;
+            ret_ref(make_string(it == VMS_DIAG(g_exception_traces).end() ? std::string() : it->second.str())); return;
         }
     }
     if (native_match(NativeClassId::C8,"java/io/ConsoleOutputStream")) {
@@ -297,7 +297,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             }
             blit_argb(self,target,tx,ty,array,arg(2).i,arg(3).i,arg(4).i,arg(5).i,arg(6).i,arg(7).i,0,arg(8).i!=0);
         } else if(name=="setClip"||name=="clipRect") {
-            pixels_of(target,tw,th);
+            pixel_dimensions(target,tw,th);
             int64_t x=coord(arg(1).i,tx),y=coord(arg(2).i,ty);
             auto b=raster_primitives::intersect({0,0,tw,th},{x,y,x+std::max(0,arg(3).i),y+std::max(0,arg(4).i)});
             if(name=="clipRect")b=raster_primitives::intersect(b,gfx_bounds(self,tw,th));
@@ -309,7 +309,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             const bool clip_on=gf&&gf->clip_on;
             if(name=="getClipX")ret_i(coord(clip_on?gf->clip_x:0,int_bits(0-uint32_t(tx))));
             else if(name=="getClipY")ret_i(coord(clip_on?gf->clip_y:0,int_bits(0-uint32_t(ty))));
-            else {pixels_of(target,tw,th);ret_i(name=="getClipWidth"?(clip_on?std::max(0,gf->clip_w):tw):(clip_on?std::max(0,gf->clip_h):th));}
+            else {pixel_dimensions(target,tw,th);ret_i(name=="getClipWidth"?(clip_on?std::max(0,gf->clip_w):tw):(clip_on?std::max(0,gf->clip_h):th));}
         }
         else if(name=="translate"){gfx_fast_set_translate(self,coord(tx,arg(1).i),coord(ty,arg(2).i));}
         else if(name=="getTranslateX")ret_i(tx);
@@ -321,9 +321,10 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         int self = arg(0).ref, gfx = 0;
         if (Field* f = find_field(VMS_HEAP(g_heap)[self].cls, "g", "Ljavax/microedition/lcdui/Graphics;"))
             gfx = VMS_HEAP(g_heap)[self].fields[f->slot].ref;
-        int target = VMS_RS(g_gfx_target).count(gfx) ? VMS_RS(g_gfx_target)[gfx] : 0;
-        int tx = VMS_RS(g_gfx_tx).count(gfx) ? VMS_RS(g_gfx_tx)[gfx] : 0;
-        int ty = VMS_RS(g_gfx_ty).count(gfx) ? VMS_RS(g_gfx_ty)[gfx] : 0;
+        const GfxFastCache* gf = gfx_fast_of(gfx);
+        int target = gf ? gf->target : 0;
+        int tx = gf ? gf->tx : 0;
+        int ty = gf ? gf->ty : 0;
         if (name == "setARGBColor") { if (gfx) {gfx_fast_set_color(gfx, arg(1).i);gfx_opacity_set(gfx,uint32_t(arg(1).i)>>24);} }
         else if(name=="getAlphaComponent")ret_i(gfx_opacity(gfx));
         else if(name=="drawTriangle"||name=="fillTriangle"||name=="drawPolygon"||name=="fillPolygon") {
@@ -354,19 +355,26 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             } else if(points.size()>=3) {
                 // Even-odd scan conversion supports concave polygons. Work is
                 // bounded by visible height, never by untrusted coordinates.
-                auto bounds=surface.bounds();std::vector<long double> intersections;intersections.reserve(points.size());
-                for(int64_t yy=bounds.top;yy<bounds.bottom;++yy) {
-                    intersections.clear();long double cy=static_cast<long double>(yy)+0.5L;
+                auto bounds=surface.bounds();
+                int64_t py_min=points[0].second, py_max=points[0].second;
+                for(size_t i=1;i<points.size();++i){
+                    if(points[i].second<py_min)py_min=points[i].second;
+                    if(points[i].second>py_max)py_max=points[i].second;
+                }
+                const int64_t y_lo=std::max(bounds.top,py_min), y_hi=std::min(bounds.bottom,py_max+1);
+                std::vector<double> intersections;intersections.reserve(points.size());
+                for(int64_t yy=y_lo;yy<y_hi;++yy) {
+                    intersections.clear();double cy=static_cast<double>(yy)+0.5;
                     for(size_t i=0;i<points.size();++i) {
                         auto a=points[i],b=points[(i+1)%points.size()];if(a.second>b.second)std::swap(a,b);
                         if(cy<a.second||cy>=b.second||a.second==b.second)continue;
-                        intersections.push_back(a.first+(cy-a.second)*static_cast<long double>(b.first-a.first)/(b.second-a.second));
+                        intersections.push_back(double(a.first)+(cy-double(a.second))*double(b.first-a.first)/double(b.second-a.second));
                     }
                     std::sort(intersections.begin(),intersections.end());
                     for(size_t i=1;i<intersections.size();i+=2) {
-                        int64_t left=std::max(bounds.left,int64_t(std::ceil(intersections[i-1]-0.5L)));
-                        int64_t right=std::min(bounds.right,int64_t(std::ceil(intersections[i]-0.5L)));
-                        for(int64_t xx=left;xx<right;++xx)surface.put(xx,yy,color);
+                        int64_t left=std::max(bounds.left,int64_t(std::ceil(intersections[i-1]-0.5)));
+                        int64_t right=std::min(bounds.right,int64_t(std::ceil(intersections[i]-0.5)));
+                        if(left<right)surface.fill_span(yy,left,right,color,bounds);
                     }
                 }
             }
@@ -398,7 +406,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             const int base=m->desc.find("[IZ")!=std::string::npos?3:2;
             int arr=arg(1).ref,w=arg(base+4).i,h=arg(base+5).i,format=arg(base+6).i;
             if(!arr){throw_new("java/lang/NullPointerException","Nokia pixels");return;}
-            int tw=0,th=0;pixels_of(target,tw,th);
+            int tw=0,th=0;pixel_dimensions(target,tw,th);
             int64_t x=int64_t(arg(base+2).i)+tx,y=int64_t(arg(base+3).i)+ty;
             if(w<0||h<0||x<0||y<0||x+w>tw||y+h>th||(format!=888&&format!=8888&&format!=0x8888)){
                 throw_new("java/lang/IllegalArgumentException","Nokia getPixels bounds/format");return;
@@ -529,6 +537,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             ret_ref(VMS_RS(g_display));
         } else if (name == "setCurrent0") {
             if(VMS_RS(g_current)!=arg(1).ref) {
+                input_window_reset();
                 VMS_EXEC(g_main_thread).serial_midlet_clock={};
                 serial_worker_cancel();
                 // Release a certified gate while its drawing owner still owns

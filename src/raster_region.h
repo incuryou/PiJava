@@ -9,6 +9,8 @@
 namespace raster_region {
 struct Clip { bool on = false; int x = 0, y = 0, w = 0, h = 0; };
 
+inline uint32_t div255_exact(uint32_t v) { return (v + 1u + (v >> 8)) >> 8; }
+
 // Clip in source traversal coordinates so self-blits keep their original read/write
 // order. All rectangle arithmetic is widened before addition/subtraction.
 template<int Transform, bool Alpha>
@@ -16,6 +18,9 @@ inline void pixels(const std::vector<uint8_t>& src, const std::vector<uint8_t>& 
                    int sw, std::vector<uint8_t>& dst, int dw, int sx, int sy,
                    int w, int h, int dx, int dy, int64_t xx0, int64_t xx1,
                    int64_t yy0, int64_t yy1) {
+    const uint8_t* const sp = src.data();
+    const uint8_t* const ap = Alpha ? alpha.data() : nullptr;
+    uint8_t* const dp = dst.data();
     const int64_t xstep = Transform < 4 ? ((Transform == 2 || Transform == 3) ? -3 : 3)
         : ((Transform == 6 || Transform == 7) ? -int64_t(dw) * 3 : int64_t(dw) * 3);
     for (int64_t yy = yy0; yy < yy1; ++yy) {
@@ -32,37 +37,71 @@ inline void pixels(const std::vector<uint8_t>& src, const std::vector<uint8_t>& 
         size_t ai = si / 3;
         if constexpr (Transform == 0 && Alpha) {
             for (int64_t xx = xx0; xx < xx1; ) {
-                unsigned a = alpha[ai];
-                if (a == 0) { ++xx; si += 3; ++ai; di += 3; continue; }
+                unsigned a = ap[ai];
+                if (a == 0) {
+                    int64_t run = xx + 1;
+                    size_t ra = ai + 1;
+                    while (run < xx1 && ap[ra] == 0) { ++run; ++ra; }
+                    const size_t skip = size_t(run - xx);
+                    si += skip * 3; ai = ra; di += int64_t(skip) * 3; xx = run;
+                    continue;
+                }
                 if (a != 255) {
-                    for (int channel = 0; channel < 3; ++channel) {
-                        unsigned value = src[si + channel] * a + dst[size_t(di) + channel] * (255 - a);
-                        dst[size_t(di) + channel] = uint8_t(value / 255);
-                    }
+                    const unsigned inv = 255u - a;
+                    uint8_t* const d = dp + size_t(di);
+                    const uint8_t* const s = sp + si;
+                    d[0] = uint8_t(div255_exact(s[0] * a + d[0] * inv));
+                    d[1] = uint8_t(div255_exact(s[1] * a + d[1] * inv));
+                    d[2] = uint8_t(div255_exact(s[2] * a + d[2] * inv));
                     ++xx; si += 3; ++ai; di += 3; continue;
                 }
                 int64_t run = xx + 1;
                 size_t ra = ai + 1;
-                while (run < xx1 && alpha[ra] == 255) { ++run; ++ra; }
-                std::memcpy(&dst[size_t(di)], &src[si], size_t(run - xx) * 3);
-                si += size_t(run - xx) * 3;
-                ai = ra;
-                di += int64_t(run - xx) * 3;
-                xx = run;
+                while (run < xx1 && ap[ra] == 255) { ++run; ++ra; }
+                const size_t n = size_t(run - xx);
+                std::memcpy(dp + size_t(di), sp + si, n * 3);
+                si += n * 3; ai = ra; di += int64_t(n) * 3; xx = run;
+            }
+            continue;
+        }
+        if constexpr ((Transform == 2 || Transform == 3) && Alpha) {
+            for (int64_t xx = xx0; xx < xx1; ) {
+                unsigned a = ap[ai];
+                if (a == 0) {
+                    int64_t run = xx + 1;
+                    size_t ra = ai + 1;
+                    while (run < xx1 && ap[ra] == 0) { ++run; ++ra; }
+                    const size_t skip = size_t(run - xx);
+                    si += skip * 3; ai = ra; di -= int64_t(skip) * 3; xx = run;
+                    continue;
+                }
+                uint8_t* const d = dp + size_t(di);
+                const uint8_t* const s = sp + si;
+                if (a == 255) {
+                    d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+                } else {
+                    const unsigned inv = 255u - a;
+                    d[0] = uint8_t(div255_exact(s[0] * a + d[0] * inv));
+                    d[1] = uint8_t(div255_exact(s[1] * a + d[1] * inv));
+                    d[2] = uint8_t(div255_exact(s[2] * a + d[2] * inv));
+                }
+                ++xx; si += 3; ++ai; di -= 3;
             }
             continue;
         }
         for (int64_t xx = xx0; xx < xx1; ++xx, si += 3, ++ai, di += xstep) {
             unsigned a = 255;
-            if constexpr (Alpha) a = alpha[ai];
+            if constexpr (Alpha) a = ap[ai];
             if (a == 0) continue;
+            uint8_t* const d = dp + size_t(di);
+            const uint8_t* const s = sp + si;
             if (a == 255) {
-                dst[size_t(di)] = src[si]; dst[size_t(di) + 1] = src[si + 1]; dst[size_t(di) + 2] = src[si + 2];
+                d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
             } else {
-                for (int channel = 0; channel < 3; ++channel) {
-                    unsigned value = src[si + channel] * a + dst[size_t(di) + channel] * (255 - a);
-                    dst[size_t(di) + channel] = uint8_t(value / 255);
-                }
+                const unsigned inv = 255u - a;
+                d[0] = uint8_t(div255_exact(s[0] * a + d[0] * inv));
+                d[1] = uint8_t(div255_exact(s[1] * a + d[1] * inv));
+                d[2] = uint8_t(div255_exact(s[2] * a + d[2] * inv));
             }
         }
     }
@@ -191,9 +230,15 @@ inline void alpha_row(const uint8_t* src, const uint8_t* alpha, uint8_t* dst, si
             if (a) std::memcpy(dst, src, run*3);
             x += run; src += run*3; dst += run*3;
         } else {
-            for (int c = 0; c < 3; ++c) {
-                const unsigned value = src[c]*a + dst[c]*(255-a);
-                dst[c] = uint8_t(FullyVisible ? (value >> 8) : (value / 255));
+            const unsigned inv = 255u - a;
+            if constexpr (FullyVisible) {
+                dst[0] = uint8_t((src[0] * a + dst[0] * inv) >> 8);
+                dst[1] = uint8_t((src[1] * a + dst[1] * inv) >> 8);
+                dst[2] = uint8_t((src[2] * a + dst[2] * inv) >> 8);
+            } else {
+                dst[0] = uint8_t(div255_exact(src[0] * a + dst[0] * inv));
+                dst[1] = uint8_t(div255_exact(src[1] * a + dst[1] * inv));
+                dst[2] = uint8_t(div255_exact(src[2] * a + dst[2] * inv));
             }
             ++x; src += 3; dst += 3;
         }

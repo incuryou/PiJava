@@ -6,11 +6,12 @@
 #include <utility>
 #include <vector>
 #include "optimization_config.h"
+#include "small_value_vec.h"
 
 // Storage only: empty cached vectors are never Java objects/GC roots/snapshots.
 // Power-of-two capacity bins and bitmaps avoid linear scans on every invocation.
 // Metadata is fixed-size; both retained bytes and buffer count have hard bounds.
-template<class T, size_t Slots = 32, size_t Budget = 256 * 1024>
+template<class T, size_t Slots = 64, size_t Budget = 256 * 1024>
 class FrameBufferPool {
     static_assert(Slots > 0 && Slots <= 64, "fixed slot bitmap supports 1..64 slots");
     std::array<std::vector<T>, Slots> buffers_{};
@@ -67,6 +68,15 @@ public:
         ++discarded;
 #endif
         std::vector<T>().swap(buffer);
+    }
+    template<size_t N>
+    void acquire(SmallValueVec<T, N>& output, size_t needed) {
+        output.clear();
+        if (needed > output.capacity()) output.reserve(needed);
+    }
+    template<size_t N>
+    void release(SmallValueVec<T, N>& buffer) noexcept {
+        buffer.clear();
     }
     size_t retained_bytes() const { return retained_; }
     static constexpr size_t byte_budget() { return Budget; }

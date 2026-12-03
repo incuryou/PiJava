@@ -142,6 +142,20 @@ static uint8_t jitr_m3g_native_id(const Class& owner, const Method& m, uint8_t a
     return M3GN_NONE;
 }
 static int32_t* g_jitr_slots = nullptr; static unsigned g_jitr_locals = 0; static Frame* g_jitr_frame = nullptr;
+static Method* g_jitr_method = nullptr;
+struct JitrDeoptFrame {
+    Method* method = nullptr;
+    int pc = 0, op_pc = 0;
+    std::vector<Value> locals;
+    std::vector<Value> stack;
+};
+static bool g_jitr_deopt_pending = false;
+static uint32_t g_jitr_deopt_ops = 0;
+static unsigned g_jitr_deopt_caller_base_depth = 0;
+static int g_jitr_deopt_caller_next_pc = 0;
+static std::vector<JitrDeoptFrame> g_jitr_deopt_frames;
+static unsigned g_jitr_method_depth = 0;
+static unsigned g_rl_eager_depth = 0;
 static uint64_t jitr_h_m3g_native(int32_t packed_ad, int32_t cls_or_cid, int32_t id_pack) {
     const unsigned argc = uint32_t(packed_ad) & 0xffu;
     const unsigned depth = (uint32_t(packed_ad) >> 8) & 0xffffu;
@@ -289,6 +303,7 @@ static const jitr::RuntimeLayout* jitr_init_layout() {
     ly.off_cast_stride = uint16_t(sizeof(JitCastSite));
     ly.off_cast_ok_cls = uint16_t(reinterpret_cast<uintptr_t>(&csample.ok_cls) - reinterpret_cast<uintptr_t>(&csample));
     ly.off_cast_no_cls = uint16_t(reinterpret_cast<uintptr_t>(&csample.no_cls) - reinterpret_cast<uintptr_t>(&csample));
+    ly.off_array_elem_cls = off(&sample.array_elem_cls);
     ly.sizeof_value = uint16_t(sizeof(Value));
     ly.enabled = true;
     return &ly;
@@ -322,20 +337,59 @@ static uint64_t jitr_h_putstatic(int32_t depth, int32_t cls, int32_t slot) {
 static uint64_t jitr_h_aastore(int32_t ref, int32_t idx, int32_t val_ref) {
     if (ref <= 0 || size_t(ref) >= g_heap_raw.size() || idx < 0 || val_ref < 0) return jitr::Bail;
     Obj& a = *g_heap_raw[size_t(ref)];
-    if (!a.is_array || !a.is_object_array || a.elems.kind() != 'R' || size_t(idx) >= a.elems.size()) return jitr::Bail;
+    if (!a.is_array || a.elems.kind() != 'R' || size_t(idx) >= a.elems.size()) return jitr::Bail;
+    if (a.array_elem_cls == -1) a.array_elem_cls = resolve_array_elem_cls_fast(a.array_desc);
     if (val_ref != 0) {
         if (size_t(val_ref) >= g_heap_raw.size()) return jitr::Bail;
-        const Obj& vo = *g_heap_raw[size_t(val_ref)];
-        if (a.array_desc != "[Ljava/lang/Object;") {
+        if (a.array_elem_cls != -2) {
+            const Obj& vo = *g_heap_raw[size_t(val_ref)];
             if (vo.is_array || vo.cls < 0 || size_t(vo.cls) >= VMS_CL(g_classes).size()) return jitr::Bail;
-            const std::string& cn = VMS_CL(g_classes)[size_t(vo.cls)].name;
-            if (a.array_desc.size() != cn.size() + 3u || a.array_desc[0] != '[' || a.array_desc[1] != 'L' ||
-                a.array_desc.back() != ';' || std::memcmp(a.array_desc.data() + 2, cn.data(), cn.size()) != 0)
-                return jitr::Bail;
+            if (a.array_elem_cls < 0) return jitr::Bail;
+            if (vo.cls != a.array_elem_cls && !class_assignable(vo.cls, a.array_elem_cls)) return jitr::Bail;
         }
     }
     a.elems.set_ref_fast(size_t(idx), val_ref);
     return 0;
+}
+static std::vector<std::string> g_jitr_anew_descs;
+static uint64_t jitr_h_anewarray(int32_t count, int32_t desc_idx, int32_t) {
+    if (count < 0 || count > 4096) return jitr::Bail;
+    if (VMS_HEAP(g_free).empty() && VMS_HEAP(g_heap).size() >= size_t(Value::max_reference)) return jitr::Bail;
+    // Preserve interpreter GC safepoints: bail before allocation if GC budget is near threshold.
+    if (VMS_HEAP(g_alloc_since) >= 8192 || VMS_HEAP(g_array_alloc_since_gc) + uint64_t(count) * 4u >= 4u * 1024u * 1024u)
+        return jitr::Bail;
+    std::string prim_desc;
+    const std::string* desc = nullptr;
+    if (desc_idx < 0) {
+        const int atype = -desc_idx;
+        if (atype < 4 || atype > 11) return jitr::Bail;
+        static const char types[] = "ZCFDBSIJ";
+        prim_desc.push_back('[');
+        prim_desc.push_back(types[atype - 4]);
+        desc = &prim_desc;
+    } else {
+        if (size_t(desc_idx) >= g_jitr_anew_descs.size()) return jitr::Bail;
+        desc = &g_jitr_anew_descs[size_t(desc_idx)];
+    }
+    const int ref = alloc_array(*desc, size_t(count));
+    heap_raw_ensure();
+    g_jitr_rt.heap_data = reinterpret_cast<const void* const*>(g_heap_raw.data());
+    g_jitr_rt.heap_size = g_heap_raw.size();
+    return jitr::pack(0, ref);
+}
+static uint64_t jitr_h_newobj(int32_t cid, int32_t, int32_t) {
+    if (cid < 0 || size_t(cid) >= VMS_CL(g_classes).size()) return jitr::Bail;
+    const Class& c = VMS_CL(g_classes)[size_t(cid)];
+    if (c.init_state != 2 || (c.flags & (0x0200 | 0x0400))) return jitr::Bail;
+    if (VMS_HEAP(g_free).empty() && VMS_HEAP(g_heap).size() >= size_t(Value::max_reference)) return jitr::Bail;
+    // Preserve interpreter GC safepoints: bail before allocation if GC threshold is near.
+    if (VMS_HEAP(g_alloc_since) >= 8192 || VMS_HEAP(g_array_alloc_since_gc) >= 4u * 1024u * 1024u)
+        return jitr::Bail;
+    const int ref = alloc_obj(cid);
+    heap_raw_ensure();
+    g_jitr_rt.heap_data = reinterpret_cast<const void* const*>(g_heap_raw.data());
+    g_jitr_rt.heap_size = g_heap_raw.size();
+    return jitr::pack(0, ref);
 }
 static uint64_t jitr_h_int_scratch(int32_t n_arg, int32_t site_idx, int32_t local_ref) {
     if (!g_jitr_frame || !g_jitr_frame->method || site_idx < 0 || size_t(site_idx) >= g_jitr_frame->method->int_scratch_sites.size()) return jitr::Bail;
@@ -377,40 +431,70 @@ static uint64_t jitr_h_icsetter(int32_t packed, int32_t cls, int32_t slots_packe
     if (argc == 2) { Value v2; v2.i = sp[4]; v2.ref = sp[5]; o.fast_fields[s2] = v2; }
     return 0;
 }
+static inline bool jitr_ic_cls_match(int32_t obj_cls, int32_t packed_cls) {
+    if (packed_cls < 0) return true;
+    const int32_t c1 = packed_cls & 0xffff;
+    const int32_t c2 = ((packed_cls >> 16) & 0xffff) - 1;
+    return obj_cls == c1 || (c2 >= 0 && obj_cls == c2);
+}
 static uint64_t jitr_h_icchk(int32_t ref, int32_t cls, int32_t) {
     if (ref <= 0 || size_t(ref) >= g_heap_raw.size()) return jitr::Bail;
     const auto& o = *g_heap_raw[size_t(ref)]; if (o.is_array || o.cls < 0) return jitr::Bail;
-    if (cls >= 0 && o.cls != cls) return jitr::Bail;   // cls < 0: invokespecial — any concrete class
+    if (!jitr_ic_cls_match(o.cls, cls)) return jitr::Bail;   // cls < 0: invokespecial — any concrete class
     return 0;
 }
 static uint64_t jitr_h_icget(int32_t ref, int32_t cls, int32_t slot) {
     if (ref <= 0 || size_t(ref) >= g_heap_raw.size() || slot < 0) return jitr::Bail;
     const auto& o = *g_heap_raw[size_t(ref)];
-    if (o.is_array || o.cls < 0 || (cls >= 0 && o.cls != cls) || uint32_t(slot) >= o.fast_fields_len) return jitr::Bail;
+    if (o.is_array || o.cls < 0 || !jitr_ic_cls_match(o.cls, cls) || uint32_t(slot) >= o.fast_fields_len) return jitr::Bail;
     const Value& v = o.fast_fields[size_t(slot)];
     if (v.is_long || v.l != 0 || v.ref < 0) return jitr::Bail;
     return jitr::pack(v.i, v.ref);
 }
 static bool classify_read_leaf(const Method& m);
 static bool classify_static_read_leaf(const Method& m);
+static bool classify_extended_read_leaf(const Method& m, bool allow_static, int depth = 0);
+static uint64_t g_read_leaf_jit_gen = 1;
+static bool jitr_run_compiled_read_leaf_direct(Method* m, const int32_t* src_pairs, unsigned count,
+                                               unsigned budget, uint64_t& out_packed, uint32_t& out_ops);
 static bool classify_switch_field_leaf(const Method& m);
 static bool prepare_switch_field_cache(Method& m);
 static bool is_reference_test_leaf(const Method& m);
 static bool execute_read_leaf(Method* m, const Value* args, int count, unsigned budget, Value& result, unsigned& executed);
 static bool classify_early_void_leaf(const Method& m);
 static bool execute_early_void_leaf(Method* m, const Value* args, int count, unsigned budget);
+static bool classify_write_leaf(const Method& m, bool allow_static);
+static bool write_leaf_has_cold_call(const Method& m);
+static bool execute_write_leaf(Method* m, const Value* args, int count, unsigned budget, Value& result, unsigned& executed);
+static bool execute_write_leaf(Method* m, const Value* args, int count, unsigned budget, unsigned& executed);
+static void jitr_attach_readleaf_direct(jitr::IcSite& ic, Method* t);
+static bool jitr_method_jit_ready(const Method* t);
+static uint64_t jitr_h_method_jit(int32_t packed, int32_t cls, int32_t loc);
 static int jvm_op_length(const std::vector<uint8_t>& c, size_t pc);
 static uint64_t jitr_h_static_readleaf(int32_t packed, int32_t loc, int32_t) {
+    const uint32_t dyn_budget = g_jitr_rt.ic_budget;
+    g_jitr_rt.ic_budget = 0;
     const unsigned argc = uint32_t(packed) & 255u, depth = uint32_t(packed) >> 8;
     if (!g_jitr_slots || argc > 8 || depth < argc || depth > jitr::MaxStack) return jitr::Bail;
     Method* t = method_at(uint32_t(loc));
     if (!t) return jitr::Bail;
+    unsigned max_b = (t->read_leaf_kind == 5) ? 512u : 128u;
+    if (dyn_budget) {
+        if (dyn_budget < 2) return jitr::Bail;
+        max_b = std::min<unsigned>(max_b, dyn_budget - 1u);
+    }
     const int32_t* sp = g_jitr_slots + 2 + 2 * (g_jitr_locals + depth - argc);
+    uint64_t direct_ret = 0; uint32_t direct_ops = 0;
+    if (jitr_run_compiled_read_leaf_direct(t, sp, argc, max_b, direct_ret, direct_ops)) {
+        g_jitr_rt.last_ic_ops = 1u + direct_ops;
+        return direct_ret;
+    }
     Value args[8]{};
     for (unsigned i = 0; i < argc; ++i) { args[i].i = sp[2 * i]; args[i].ref = sp[2 * i + 1]; }
     Value result{}; unsigned executed = 0;
-    if (!execute_read_leaf(t, args, int(argc), 120, result, executed)) return jitr::Bail;
+    if (!execute_read_leaf(t, args, int(argc), max_b, result, executed)) return jitr::Bail;
     if (result.is_long || result.l != 0 || result.ref < 0) return jitr::Bail;
+    g_jitr_rt.last_ic_ops = 1u + executed;
     return jitr::pack(result.i, result.ref);
 }
 static uint64_t jitr_h_early_void_leaf(int32_t packed, int32_t cls, int32_t loc) {
@@ -428,35 +512,96 @@ static uint64_t jitr_h_early_void_leaf(int32_t packed, int32_t cls, int32_t loc)
     if (!execute_early_void_leaf(t, args, int(need), 64)) return jitr::Bail;
     return 0;
 }
+static uint64_t jitr_h_icwriteleaf(int32_t packed, int32_t cls, int32_t loc) {
+    const uint32_t dyn_budget = g_jitr_rt.ic_budget;
+    g_jitr_rt.ic_budget = 0;
+    const unsigned argc = uint32_t(packed) & 255u;
+    const unsigned depth = (uint32_t(packed) >> 8) & 0xffffu;
+    const bool is_inst = (uint32_t(packed) >> 24) != 0;
+    const unsigned need = argc + (is_inst ? 1u : 0u);
+    if (!g_jitr_slots || need > 8 || depth < need || depth > jitr::MaxStack) return jitr::Bail;
+    Method* t = method_at(uint32_t(loc));
+    if (!t || t->write_leaf_kind != 1) return jitr::Bail;
+    unsigned max_b = 192u;
+    if (dyn_budget) {
+        if (dyn_budget < 2) return jitr::Bail;
+        max_b = std::min<unsigned>(192u, dyn_budget - 1u);
+    }
+    const int32_t* sp = g_jitr_slots + 2 + 2 * (g_jitr_locals + depth - need);
+    Value args[8]{};
+    for (unsigned i = 0; i < need; ++i) { args[i].i = sp[2 * i]; args[i].ref = sp[2 * i + 1]; }
+    if (is_inst && jitr_h_icchk(args[0].ref, cls, 0) == jitr::Bail) return jitr::Bail;
+    Value result{};
+    unsigned executed = 0;
+    if (!execute_write_leaf(t, args, int(need), max_b, result, executed)) return jitr::Bail;
+    g_jitr_rt.last_ic_ops = 1u + executed;
+    const bool is_void = !t->desc.empty() && t->desc.back() == 'V';
+    if (is_void) return 0;
+    return jitr::pack(result.i, result.ref);
+}
 // Inlined classify_read_leaf callee. Class guard / null / leaf decline -> Bail
 // so the interpreter re-executes the invoke (including NPE at this pc).
 static uint64_t jitr_h_icreadleaf(int32_t ref, int32_t cls, int32_t loc) {
+    const uint32_t dyn_budget = g_jitr_rt.ic_budget;
+    g_jitr_rt.ic_budget = 0;
     if (jitr_h_icchk(ref, cls, 0) == jitr::Bail) return jitr::Bail;
     Method* t = method_at(uint32_t(loc));
     if (!t) return jitr::Bail;
+    unsigned max_b = (t->read_leaf_kind == 5) ? 512u : 128u;
+    if (dyn_budget) {
+        if (dyn_budget < 2) return jitr::Bail;
+        max_b = std::min<unsigned>(max_b, dyn_budget - 1u);
+    }
+    if (g_jitr_slots) {
+        const int32_t self_pair[2] = {0, ref};
+        uint64_t direct_ret = 0; uint32_t direct_ops = 0;
+        if (jitr_run_compiled_read_leaf_direct(t, self_pair, 1, max_b, direct_ret, direct_ops)) {
+            g_jitr_rt.last_ic_ops = 1u + direct_ops;
+            return direct_ret;
+        }
+    }
     Value args[1]; args[0] = Value::of_ref(ref);
     Value result{}; unsigned executed = 0;
-    if (!execute_read_leaf(t, args, 1, 128, result, executed)) return jitr::Bail;
+    if (!execute_read_leaf(t, args, 1, max_b, result, executed)) return jitr::Bail;
+    if (result.is_long || result.l != 0 || result.ref < 0) return jitr::Bail;
+    g_jitr_rt.last_ic_ops = 1u + executed;
     return jitr::pack(result.i, result.ref);
 }
-// Arguments stay in the live region slots until all checks succeed. Only
-// straight-line read leaves are admitted, so the region charges their exact
-// original instruction count. A declined scratch execution has no Java effects.
+// Arguments stay in the live region slots until all checks succeed. Straight-line
+// leaves charge fixed exact ops; branched leaves use FAST_DYN_COST (ic_budget /
+// last_ic_ops) for exact per-path op-count accounting. A declined scratch run
+// has zero Java effects.
 static uint64_t jitr_h_icreadleaf_args(int32_t packed, int32_t cls, int32_t loc) {
+    const uint32_t dyn_budget = g_jitr_rt.ic_budget;
+    g_jitr_rt.ic_budget = 0;
     const unsigned argc=uint32_t(packed)&255u,depth=uint32_t(packed)>>8;
     if(!g_jitr_slots||argc<1||argc>7||depth<argc+1||depth>jitr::MaxStack)return jitr::Bail;
     Method* t=method_at(uint32_t(loc));
     if(!t)return jitr::Bail;
     if(t->cached_argc==255){const int a=count_args(t->desc);t->cached_argc=uint8_t(a>=0&&a<255?a:254);}
     if(t->cached_argc!=argc)return jitr::Bail;
-    Value args[8];const unsigned base=depth-argc-1;
-    for(unsigned i=0;i<=argc;++i){
-        args[i].i=g_jitr_slots[2+2*(g_jitr_locals+base+i)];
-        args[i].ref=g_jitr_slots[3+2*(g_jitr_locals+base+i)];
+    unsigned max_b = (t->read_leaf_kind == 5) ? 512u : 128u;
+    if (dyn_budget) {
+        if (dyn_budget < 2) return jitr::Bail;
+        max_b = std::min<unsigned>(max_b, dyn_budget - 1u);
     }
-    if(jitr_h_icchk(args[0].ref,cls,0)==jitr::Bail)return jitr::Bail;
+    const unsigned base=depth-argc-1;
+    const int32_t* sp=g_jitr_slots+2+2*(g_jitr_locals+base);
+    if(jitr_h_icchk(sp[1],cls,0)==jitr::Bail)return jitr::Bail;
+    uint64_t direct_ret=0; uint32_t direct_ops=0;
+    if(jitr_run_compiled_read_leaf_direct(t,sp,argc+1,max_b,direct_ret,direct_ops)){
+        g_jitr_rt.last_ic_ops=1u+direct_ops;
+        return direct_ret;
+    }
+    Value args[8];
+    for(unsigned i=0;i<=argc;++i){
+        args[i].i=sp[2*i];
+        args[i].ref=sp[2*i+1];
+    }
     Value result{};unsigned executed=0;
-    if(!execute_read_leaf(t,args,int(argc+1),96,result,executed))return jitr::Bail;
+    if(!execute_read_leaf(t,args,int(argc+1),max_b,result,executed))return jitr::Bail;
+    if(result.is_long||result.l!=0||result.ref<0)return jitr::Bail;
+    g_jitr_rt.last_ic_ops = 1u + executed;
     return jitr::pack(result.i,result.ref);
 }
 // Only read the reviewed Vector through the same monitor, array and bounds
@@ -478,12 +623,15 @@ static uint64_t jitr_h_icvector_read(int32_t packed,int32_t cls,int32_t loc) {
 // guards below exclude every Java exception before calling the rasterizer.
 static int jitr_gfx_argc(unsigned id) {
     switch(id) {
-    case 1:case 3:case 6:case 7:case 9:return 4;
+    case 1:case 3:case 6:case 7:case 9:case 18:case 24:return 4;
     case 2:return 9;
-    case 4:return 1;
+    case 4:case 25:case 26:return 1;
     case 5:return 3;
     case 8:return 2;
     case 17:return 8;
+    case 19:case 20:case 21:case 22:case 23:return 6;
+    case 27:return 5;
+    case 28:return 10;
     default:return jitr::graphics_query(id)?0:-1;
     }
 }
@@ -501,13 +649,13 @@ static uint64_t jitr_h_icgfx(int32_t ref, int32_t cls, int32_t pack) {
         
         return jitr::Bail; }
     if(jitr::graphics_query(id)){
-        Frame* caller=nullptr;
+        Frame* caller=g_jitr_frame;
         Method* method=nullptr;
         const int pc=g_jitr_slots[0];
-        if(VMS_EXEC(g_active_stack)&&!VMS_EXEC(g_active_stack)->empty()){
-            caller=&VMS_EXEC(g_active_stack)->back();
-            if(!caller->method||pc<0||size_t(pc)>=caller->method->quick.size())return jitr::Bail;
-            const auto& site=caller->method->quick[size_t(pc)];
+        Method* owner_m=caller?caller->method:g_jitr_method;
+        if(owner_m){
+            if(pc<0||size_t(pc)>=owner_m->quick.size())return jitr::Bail;
+            const auto& site=owner_m->quick[size_t(pc)];
             if(site.kind!=4||site.vclass!=cls||site.intrinsic!=id)return jitr::Bail;
             method=method_at((uint32_t(site.va)<<16)|uint32_t(site.vb));
             if(!method)return jitr::Bail;
@@ -519,7 +667,8 @@ static uint64_t jitr_h_icgfx(int32_t ref, int32_t cls, int32_t pack) {
         ++g_jitr_gfx_ok;
         return jitr::pack(result,0);
     }
-    Value a[10]; const unsigned base = depth - argc - 1;
+    if(!g_jitr_frame&&id==1&&VMS_RS(g_screen_w)==360&&VMS_RS(g_screen_h)==360)return jitr::Bail;
+    Value a[12]; const unsigned base = depth - argc - 1;
     for (unsigned i = 0; i <= argc; ++i) { a[i].i = g_jitr_slots[2 + 2 * (g_jitr_locals + base + i)]; a[i].ref = g_jitr_slots[3 + 2 * (g_jitr_locals + base + i)]; }
     // Slots are not GC roots. No throwing operation, counter increment or
     // pixel/state write may precede these checks. The interpreter owns errors.
@@ -545,11 +694,27 @@ static uint64_t jitr_h_icgfx(int32_t ref, int32_t cls, int32_t pack) {
         const auto& ao=*g_heap_raw[size_t(arr)];
         if(!ao.is_array||ao.elems.kind()!='I')return jitr::Bail;
         if(!raster_primitives::array_range(ao.elems.size(),a[2].i,a[3].i,a[6].i,a[7].i))return jitr::Bail;
+    } else if(id==24) {
+        const int sref=a[1].ref;
+        if(sref<=0||size_t(sref)>=g_heap_raw.size()||g_heap_raw[size_t(sref)]->is_array)return jitr::Bail;
+        if(!gfx_anchor_ok(a[4].i,true))return jitr::Bail;
+    } else if(id==27) {
+        const int img=a[1].ref;
+        if(img<=0||size_t(img)>=g_heap_raw.size()||g_heap_raw[size_t(img)]->is_array)return jitr::Bail;
+        if(pixel_compat236::transform(a[5].i)<0)return jitr::Bail;
+        const int anchor=a[4].i, horiz=anchor&13, vert=anchor&50;
+        if(anchor&&((anchor&~63)||(horiz!=1&&horiz!=4&&horiz!=8)||(vert!=2&&vert!=16&&vert!=32)))return jitr::Bail;
+    } else if(id==28) {
+        const int arr=a[1].ref, w=a[7].i, h=a[8].i, fmt=a[10].i;
+        if(arr<=0||size_t(arr)>=g_heap_raw.size())return jitr::Bail;
+        const auto& ao=*g_heap_raw[size_t(arr)];
+        if(!ao.is_array||ao.elems.kind()!='I')return jitr::Bail;
+        if(w<0||h<0||pixel_compat236::transform(a[9].i)<0||(fmt!=888&&fmt!=8888&&fmt!=0x8888))return jitr::Bail;
+        if(!raster_primitives::array_range(ao.elems.size(),a[3].i,a[4].i,w,h))return jitr::Bail;
     }
     // drawLine diagnostics and existing image compatibility guards need the
     // precise invocation BCI. Restore the live frame before returning to JIT.
-    Frame* caller=nullptr;
-    if((id==1||id==2||id==9) && VMS_EXEC(g_active_stack) && !VMS_EXEC(g_active_stack)->empty())caller=&VMS_EXEC(g_active_stack)->back();
+    Frame* caller=(id==1||id==2||id==9)?g_jitr_frame:nullptr;
     const int previous_pc=caller?caller->op_pc:0;
     if(caller)caller->op_pc=g_jitr_slots[0];
     gfx_intrinsic(uint8_t(id), a);
@@ -559,19 +724,29 @@ static uint64_t jitr_h_icgfx(int32_t ref, int32_t cls, int32_t pack) {
 }
 static uint64_t jitr_h_static_gfx(int32_t packed, int32_t loc, int32_t) {
     const unsigned argc = uint32_t(packed) & 255u, depth = uint32_t(packed) >> 8;
-    if (!g_jitr_slots || argc < 1 || argc > 10 || depth < argc || depth > jitr::MaxStack) return jitr::Bail;
+    if (!g_jitr_slots || argc > 10 || depth < argc || depth > jitr::MaxStack) return jitr::Bail;
     Method* t = method_at(uint32_t(loc));
     if (!t || t->static_gfx_plan.state != 2) return jitr::Bail;
     const auto& pl = t->static_gfx_plan;
     const unsigned id = pl.intrinsic, gargc = pl.gfx_argc;
-    if (gargc + 1 > 10) return jitr::Bail;
+    if (gargc + 1 > 12) return jitr::Bail;
     const int32_t* sp = g_jitr_slots + 2 + 2 * (g_jitr_locals + depth - argc);
-    Value a[10]{};
+    Value a[12]{};
     for (unsigned i = 0; i <= gargc; ++i) {
         if (pl.src_param[i] >= 0) {
             const unsigned p = unsigned(pl.src_param[i]);
             if (p >= argc) return jitr::Bail;
             a[i].i = sp[2 * p]; a[i].ref = sp[2 * p + 1];
+        } else if (pl.src_param[i] == -2) {
+            const int sc = pl.src_static_cls[i], ss = pl.src_const[i];
+            if (sc < 0 || size_t(sc) >= VMS_CL(g_classes).size() || ss < 0) return jitr::Bail;
+            const auto& cls = VMS_CL(g_classes)[size_t(sc)];
+            if (cls.init_state != 2 || size_t(ss) >= cls.statics.size()) return jitr::Bail;
+            const Value& sv = cls.statics[size_t(ss)];
+            if (sv.is_long || sv.l != 0 || sv.ref < 0) return jitr::Bail;
+            a[i] = sv;
+        } else if (pl.src_param[i] == -3) {
+            a[i] = Value::of_ref(0);
         } else {
             a[i].i = pl.src_const[i]; a[i].ref = 0;
         }
@@ -581,7 +756,7 @@ static uint64_t jitr_h_static_gfx(int32_t packed, int32_t loc, int32_t) {
     if (pl.returns_int) {
         Method* qm = method_at(pl.query_loc);
         if (!qm) return jitr::Bail;
-        Frame* caller = (VMS_EXEC(g_active_stack) && !VMS_EXEC(g_active_stack)->empty()) ? &VMS_EXEC(g_active_stack)->back() : nullptr;
+        Frame* caller = g_jitr_frame;
         const int previous_pc = caller ? caller->op_pc : 0;
         if (caller) caller->op_pc = g_jitr_slots[0];
         const int result = gfx_query_intrinsic(id, ref, qm);
@@ -616,9 +791,25 @@ static uint64_t jitr_h_static_gfx(int32_t packed, int32_t loc, int32_t) {
         const auto& ao = *g_heap_raw[size_t(arr)];
         if (!ao.is_array || ao.elems.kind() != 'I') return jitr::Bail;
         if (!raster_primitives::array_range(ao.elems.size(), a[2].i, a[3].i, a[6].i, a[7].i)) return jitr::Bail;
+    } else if (id == 24) {
+        const int sref = a[1].ref;
+        if (sref <= 0 || size_t(sref) >= g_heap_raw.size() || g_heap_raw[size_t(sref)]->is_array) return jitr::Bail;
+        if (!gfx_anchor_ok(a[4].i, true)) return jitr::Bail;
+    } else if (id == 27) {
+        const int img = a[1].ref;
+        if (img <= 0 || size_t(img) >= g_heap_raw.size() || g_heap_raw[size_t(img)]->is_array) return jitr::Bail;
+        if (pixel_compat236::transform(a[5].i) < 0) return jitr::Bail;
+        const int anchor = a[4].i, horiz = anchor & 13, vert = anchor & 50;
+        if (anchor && ((anchor & ~63) || (horiz != 1 && horiz != 4 && horiz != 8) || (vert != 2 && vert != 16 && vert != 32))) return jitr::Bail;
+    } else if (id == 28) {
+        const int arr = a[1].ref, w = a[7].i, h = a[8].i, fmt = a[10].i;
+        if (arr <= 0 || size_t(arr) >= g_heap_raw.size()) return jitr::Bail;
+        const auto& ao = *g_heap_raw[size_t(arr)];
+        if (!ao.is_array || ao.elems.kind() != 'I') return jitr::Bail;
+        if (w < 0 || h < 0 || pixel_compat236::transform(a[9].i) < 0 || (fmt != 888 && fmt != 8888 && fmt != 0x8888)) return jitr::Bail;
+        if (!raster_primitives::array_range(ao.elems.size(), a[3].i, a[4].i, w, h)) return jitr::Bail;
     }
-    Frame* caller = nullptr;
-    if ((id == 1 || id == 2 || id == 9 || pl.second_intrinsic == 9) && VMS_EXEC(g_active_stack) && !VMS_EXEC(g_active_stack)->empty()) caller = &VMS_EXEC(g_active_stack)->back();
+    Frame* caller = (id == 1 || id == 2 || id == 9 || pl.second_intrinsic == 9) ? g_jitr_frame : nullptr;
     const int previous_pc = caller ? caller->op_pc : 0;
     if (caller) caller->op_pc = g_jitr_slots[0];
     gfx_intrinsic(uint8_t(id), a);
@@ -640,18 +831,20 @@ static bool jitr_parse_static_gfx(Method& t, unsigned argc) {
     const bool is_void = !t.desc.empty() && t.desc.back() == 'V';
     const bool is_int = !t.desc.empty() && t.desc.back() == 'I';
     if (t.native || (t.flags & (0x0008 | 0x0020 | 0x0100 | 0x0400)) != 0x0008 || !t.handlers.empty() ||
-        t.code.size() < 5 || t.code.size() > 64 || argc < 1 || argc > 10 || (!is_void && !is_int) ||
+        t.code.size() < 5 || t.code.size() > 72 || argc > 10 || (!is_void && !is_int) ||
         t.desc.find('J') != std::string::npos || t.desc.find('D') != std::string::npos || count_args(t.desc) != int(argc)) {
         t.static_gfx_plan.state = 1; return false;
     }
+    if (t.class_id < 0 || size_t(t.class_id) >= VMS_CL(g_classes).size()) { t.static_gfx_plan.state = 1; return false; }
+    const auto& cp = VMS_CL(g_classes)[size_t(t.class_id)].cp;
     const auto& b = t.code;
     Method::StaticGfxPlan pl;
     unsigned pushed = 0, ops = 0;
     size_t p = 0;
     while (p < b.size()) {
         const int op = b[p];
-        if (op == 182) break;
-        if (pushed >= 10) { t.static_gfx_plan.state = 1; return false; }
+        if (op == 182 || op == 185) break;
+        if (pushed >= 12) { t.static_gfx_plan.state = 1; return false; }
         if (op == 21 || op == 25) {
             if (p + 1 >= b.size() || b[p + 1] >= argc) { t.static_gfx_plan.state = 1; return false; }
             pl.src_param[pushed++] = int8_t(b[p + 1]); p += 2;
@@ -659,6 +852,8 @@ static bool jitr_parse_static_gfx(Method& t, unsigned argc) {
             const unsigned idx = unsigned((op - 26) % 4);
             if (idx >= argc) { t.static_gfx_plan.state = 1; return false; }
             pl.src_param[pushed++] = int8_t(idx); p += 1;
+        } else if (op == 1) {
+            pl.src_param[pushed++] = -3; p += 1;
         } else if (op >= 2 && op <= 8) {
             pl.src_param[pushed] = -1; pl.src_const[pushed++] = op - 3; p += 1;
         } else if (op == 16) {
@@ -667,12 +862,39 @@ static bool jitr_parse_static_gfx(Method& t, unsigned argc) {
         } else if (op == 17) {
             if (p + 2 >= b.size()) { t.static_gfx_plan.state = 1; return false; }
             pl.src_param[pushed] = -1; pl.src_const[pushed++] = jitr::s16(b.data() + p + 1); p += 3;
+        } else if (op == 18 || op == 19) {
+            const size_t extra = op == 18 ? 1u : 2u;
+            if (p + extra >= b.size()) { t.static_gfx_plan.state = 1; return false; }
+            const unsigned cidx = op == 18 ? b[p + 1] : unsigned((b[p + 1] << 8) | b[p + 2]);
+            if (cidx >= cp.size() || (cp[cidx].tag != 3 && cp[cidx].tag != 4)) { t.static_gfx_plan.state = 1; return false; }
+            pl.src_param[pushed] = -1; pl.src_const[pushed++] = cp[cidx].a; p += 1u + extra;
+        } else if (op == 178) {
+            if (p + 2 >= b.size()) { t.static_gfx_plan.state = 1; return false; }
+            if (p >= t.quick.size()) return false;
+            const QuickSite& sq = t.quick[p];
+            if (sq.kind == 0) return false;
+            if (sq.kind != 1 || sq.a < 0 || size_t(sq.a) >= VMS_CL(g_classes).size() || sq.b < 0) {
+                t.static_gfx_plan.state = 1; return false;
+            }
+            const unsigned cidx = (unsigned(b[p + 1]) << 8) | b[p + 2];
+            if (cidx == 0 || cidx >= cp.size() || cp[cidx].tag != 9) { t.static_gfx_plan.state = 1; return false; }
+            const int nti = cp[cidx].b;
+            if (nti <= 0 || size_t(nti) >= cp.size() || cp[size_t(nti)].tag != 12) { t.static_gfx_plan.state = 1; return false; }
+            const int di = cp[size_t(nti)].b;
+            if (di <= 0 || size_t(di) >= cp.size() || cp[size_t(di)].tag != 1) { t.static_gfx_plan.state = 1; return false; }
+            const auto& fd = cp[size_t(di)].utf;
+            if (fd.empty() || fd[0] == 'J' || fd[0] == 'D') { t.static_gfx_plan.state = 1; return false; }
+            pl.src_param[pushed] = -2;
+            pl.src_static_cls[pushed] = sq.a;
+            pl.src_const[pushed++] = sq.b;
+            p += 3;
         } else {
             t.static_gfx_plan.state = 1; return false;
         }
         ++ops;
     }
-    if (p + 4 > b.size() || b[p] != 182) { t.static_gfx_plan.state = 1; return false; }
+    const size_t inv_len = (p < b.size() && b[p] == 185) ? 5u : 3u;
+    if (p + inv_len + 1 > b.size() || (b[p] != 182 && b[p] != 185)) { t.static_gfx_plan.state = 1; return false; }
     if (p >= t.quick.size()) return false;
     const QuickSite& gq = t.quick[p];
     if (gq.kind != 4 || !gq.intrinsic || gq.vclass < 0) {
@@ -682,8 +904,9 @@ static bool jitr_parse_static_gfx(Method& t, unsigned argc) {
     const bool is_query = jitr::graphics_query(gq.intrinsic);
     if (is_int != is_query) { t.static_gfx_plan.state = 1; return false; }
     const int gargc = jitr_gfx_argc(gq.intrinsic);
-    if (gargc < 0 || pushed != unsigned(gargc) + 1u) { t.static_gfx_plan.state = 1; return false; }
-    if (p + 4 == b.size() && b[p + 3] == (is_query ? 172 : 177)) {
+    if (gargc < 0 || gargc > 10 || pushed != unsigned(gargc) + 1u) { t.static_gfx_plan.state = 1; return false; }
+    if (b[p] == 185 && (b[p + 3] != unsigned(gargc) + 1u || b[p + 4] != 0)) { t.static_gfx_plan.state = 1; return false; }
+    if (p + inv_len + 1 == b.size() && b[p + inv_len] == (is_query ? 172 : 177)) {
         pl.intrinsic = gq.intrinsic; pl.gfx_argc = uint8_t(gargc); pl.gfx_vclass = gq.vclass;
         pl.returns_int = is_query;
         pl.query_loc = (uint32_t(gq.va) << 16) | uint32_t(gq.vb);
@@ -693,7 +916,7 @@ static bool jitr_parse_static_gfx(Method& t, unsigned argc) {
         return true;
     }
     // Optional conditional 2nd Graphics call with identical arguments: <call1>; getstatic <flag>; ifeq/ifne -> ret; <call2>; return
-    if (!is_query && !r4::state.active && b.back() == 177 && p + 9 + p + 4 == b.size() &&
+    if (b[p] == 182 && !is_query && !r4::state.active && b.back() == 177 && p + 9 + p + 4 == b.size() &&
         b[p + 3] == 178 && (b[p + 6] == 153 || b[p + 6] == 154) &&
         int(p + 6) + jitr::s16(b.data() + p + 7) == int(b.size() - 1) &&
         std::equal(b.begin(), b.begin() + ptrdiff_t(p), b.begin() + ptrdiff_t(p + 9)) &&
@@ -748,7 +971,48 @@ static bool city_method_traced_name(const Method* m) {   // same set as city_met
     return (owner=="ca"&&((m->name=="c"&&m->desc=="(I)V")||(m->name=="d"&&m->desc=="()V")))||((owner=="i"||owner=="ac")&&m->name=="a"&&m->desc=="(I)V")||
         (owner=="ac"&&m->name=="<init>")||(owner=="j"&&((m->name=="c"&&m->desc=="(I)V")||(m->name=="g"&&m->desc=="()V")));
 }
-// Recognise a trivial callee for the monomorphic IC. Only bodies whose every op is a pure read are inlined.
+// V7: Polymorphic invokevirtual/invokeinterface side-table cache (zero QuickSite bloat)
+// and 2-way same-target PIC tracking for inherited virtual methods.
+struct PolyInvokeSlot {
+    uint64_t epoch = 0;
+    const Method* caller = nullptr;
+    int32_t pc = -1;
+    int32_t runtime_cls = -1;
+    Method* target = nullptr;
+    int32_t va = -1, vb = -1;
+    uint8_t argc = 0, flags = 0, intrinsic = 0, library_intrinsic = 0;
+};
+static std::array<PolyInvokeSlot, 2048> g_poly_invoke_cache{};
+struct JitrPolySameTarget {
+    uint64_t epoch = 0;
+    int32_t c1 = -1, c2 = -1, va = -1, vb = -1;
+};
+static std::unordered_map<uint64_t, JitrPolySameTarget> g_jitr_poly_same_target;
+static inline uint64_t jitr_poly_key(const Method* caller, int pc) {
+    return (uint64_t(reinterpret_cast<uintptr_t>(caller)) << 16) ^ uint64_t(uint32_t(pc));
+}
+static inline void jitr_poly_record_same(const Method* caller, int pc, int32_t c1, int32_t c2, int32_t va, int32_t vb) {
+    if (!caller || pc < 0 || c1 < 0 || c2 < 0 || c1 == c2 || c1 > 0xffff || c2 > 0x7ffe) return;
+    if (g_jitr_poly_same_target.size() >= 1024 && g_jitr_poly_same_target.find(jitr_poly_key(caller, pc)) == g_jitr_poly_same_target.end()) return;
+    auto& e = g_jitr_poly_same_target[jitr_poly_key(caller, pc)];
+    if (e.epoch != resver::g_epoch || e.va != va || e.vb != vb) {
+        e = {resver::g_epoch, c1, c2, va, vb};
+    }
+}
+static inline int32_t jitr_poly_pack_cls(const Method* caller, int pc, int32_t base_cls, int32_t va, int32_t vb) {
+    if (base_cls < 0 || g_jitr_poly_same_target.empty()) return base_cls;
+    auto it = g_jitr_poly_same_target.find(jitr_poly_key(caller, pc));
+    if (it == g_jitr_poly_same_target.end()) return base_cls;
+    const auto& e = it->second;
+    if (e.epoch != resver::g_epoch || e.va != va || e.vb != vb) return base_cls;
+    return jitr::pack_ic_cls(e.c1, e.c2);
+}
+static inline bool jitr_poly_has_pair(const Method* caller, int pc) {
+    if (g_jitr_poly_same_target.empty()) return false;
+    auto it = g_jitr_poly_same_target.find(jitr_poly_key(caller, pc));
+    return it != g_jitr_poly_same_target.end() && it->second.epoch == resver::g_epoch && it->second.c1 >= 0 && it->second.c2 >= 0;
+}
+// Recognise a trivial callee for the monomorphic (or 2-way inherited) IC. Only bodies whose every op is a pure read are inlined.
 static jitr::IcSite jitr_ic_for(const Method* caller, int pc) {
     jitr::IcSite ic; const auto& c = caller->code; const int op = c[size_t(pc)];
     if (size_t(pc) >= caller->quick.size()) return ic;
@@ -806,7 +1070,7 @@ static jitr::IcSite jitr_ic_for(const Method* caller, int pc) {
             return ic;
         }
         const uint32_t loc=(uint32_t(q.a)<<16)|uint32_t(q.b);
-        if(q.argc>=1&&q.argc<=10&&!city_method_traced_name(&target)&&jitr_parse_static_gfx(target,q.argc)){
+        if(q.argc<=10&&!city_method_traced_name(&target)&&jitr_parse_static_gfx(target,q.argc)){
             ic.kind=jitr::IC_STATIC_GFX;ic.argc=q.argc;ic.slot=int32_t(loc);
             ic.value=target.static_gfx_plan.returns_int?1:0;
             ic.cost=uint8_t(std::min<unsigned>(1u+target.static_gfx_plan.callee_ops,255u));
@@ -837,12 +1101,15 @@ static jitr::IcSite jitr_ic_for(const Method* caller, int pc) {
         }
         if(!r4::state.active&&!(q.flags&1)&&q.argc<=8&&!target.native&&!city_method_traced_name(&target)&&
            classify_static_read_leaf(target)&&count_args(target.desc)==int(q.argc)){
+            bool has_branch = false;
             auto count_sops=[&](const Method& lm,int depth,auto& self_fn)->unsigned{
                 unsigned ops=0;
                 for(size_t p=0;p<lm.code.size();){
                     const int len=jvm_op_length(lm.code,p);
                     if(len<=0)return 0;
                     const int ins=lm.code[p];
+                    if((ins>=153&&ins<=167)||ins==198||ins==199||
+                       ((ins==172||ins==176)&&p+size_t(len)!=lm.code.size())) has_branch = true;
                     if((ins==182||ins==183||ins==184)&&depth<2&&p<lm.quick.size()){
                         const auto& sq=lm.quick[p];
                         const Method* sub=nullptr;
@@ -858,18 +1125,50 @@ static jitr::IcSite jitr_ic_for(const Method* caller, int pc) {
                 return ops;
             };
             const unsigned ops=count_sops(target,0,count_sops);
-            if(ops>0&&ops<=110){
+            if(ops>0&&ops<=120){
                 ic.kind=jitr::IC_STATIC_READLEAF;ic.argc=q.argc;ic.slot=int32_t(loc);
-                ic.cost=uint8_t(std::min<unsigned>(1u+ops,255u));
+                if(has_branch){
+                    ic.fast_subkind=jitr::FAST_DYN_COST;
+                    ic.cost=2;
+                }else{
+                    ic.cost=uint8_t(std::min<unsigned>(1u+ops,255u));
+                }
+                jitr_attach_readleaf_direct(ic,&target);
                 return ic;
             }
         }
-        if(!r4::state.active&&(q.flags&1)&&q.argc<=8&&!target.native&&!city_method_traced_name(&target)&&
+        if(!r4::state.active&&!(q.flags&1)&&q.argc<=8&&!target.native&&!city_method_traced_name(&target)&&
+           count_args(target.desc)==int(q.argc)&&
+           !(target.read_leaf_jit_epoch==g_read_leaf_jit_gen&&target.read_leaf_jit_state==2)&&
+           classify_extended_read_leaf(target,true)){
+            ic.kind=jitr::IC_STATIC_READLEAF;ic.argc=q.argc;ic.slot=int32_t(loc);
+            ic.fast_subkind=jitr::FAST_DYN_COST;ic.cost=2;
+            jitr_attach_readleaf_direct(ic,&target);
+            return ic;
+        }
+        if(!r4::state.active&&!VMS_EXEC(g_execution_profile).enabled&&q.argc<=8&&!target.native&&
+           !city_method_traced_name(&target)&&jitr_method_jit_ready(&target)&&count_args(target.desc)==int(q.argc)){
+            ic.kind=jitr::IC_METHOD_JIT;ic.argc=q.argc;ic.slot=int32_t(loc);ic.cls=-1;
+            ic.value=(q.flags&1)?0:1;
+            ic.fast_subkind=jitr::FAST_DYN_COST;ic.cost=3;
+            return ic;
+        }
+        if(!r4::state.active&&q.argc<=8&&!target.native&&!city_method_traced_name(&target)&&
            count_args(target.desc)==int(q.argc)){
-            if(target.early_void_kind==0)target.early_void_kind=classify_early_void_leaf(target)?1:2;
-            if(target.early_void_kind==1){
-                ic.kind=jitr::IC_EARLY_VOID_LEAF;ic.argc=q.argc;ic.slot=int32_t(loc);ic.cls=-1;ic.cost=16;
+            if(target.write_leaf_kind==0||target.write_leaf_kind==3)
+                target.write_leaf_kind=classify_write_leaf(target,true)?1:(write_leaf_has_cold_call(target)?3:2);
+            if(target.write_leaf_kind==1){
+                ic.kind=jitr::IC_WRITELEAF;ic.argc=q.argc;ic.slot=int32_t(loc);ic.cls=-1;
+                ic.value=(q.flags&1)?0:1;
+                ic.fast_subkind=jitr::FAST_DYN_COST;ic.cost=2;
                 return ic;
+            }
+            if(q.flags&1){
+                if(target.early_void_kind==0)target.early_void_kind=classify_early_void_leaf(target)?1:2;
+                if(target.early_void_kind==1){
+                    ic.kind=jitr::IC_EARLY_VOID_LEAF;ic.argc=q.argc;ic.slot=int32_t(loc);ic.cls=-1;ic.cost=16;
+                    return ic;
+                }
             }
         }
         if(!(q.flags&1)&&target.native&&!r4::state.active&&!VMS_EXEC(g_execution_profile).enabled&&q.argc<=24){
@@ -903,11 +1202,18 @@ static jitr::IcSite jitr_ic_for(const Method* caller, int pc) {
 #ifdef J2ME_P61_PROF
         if(query)return ic;
 #endif
-        if (op == 182 && q.kind == 4 && q.vclass >= 0) { ic.kind = jitr::IC_GFX; ic.argc = q.argc; ic.cls = q.vclass; ic.value = q.intrinsic; ic.cost = 1; }
+        if ((op == 182 || op == 185) && q.kind == 4 && q.vclass >= 0) {
+            ic.kind = jitr::IC_GFX; ic.argc = q.argc;
+            ic.cls = query ? q.vclass : jitr_poly_pack_cls(caller, pc, q.vclass, q.va, q.vb);
+            ic.value = q.intrinsic; ic.cost = 1;
+        }
         return ic;
     }
     Method* t = nullptr; int cls = -2;
-    if ((op == 182 || op == 185) && q.kind == 4 && q.vclass >= 0) { t = method_at((uint32_t(q.va) << 16) | uint32_t(q.vb)); cls = q.vclass; }
+    if ((op == 182 || op == 185) && q.kind == 4 && q.vclass >= 0) {
+        t = method_at((uint32_t(q.va) << 16) | uint32_t(q.vb));
+        cls = q.vclass;
+    }
     else if (op == 183 && q.kind == 3) { t = method_at((uint32_t(q.a) << 16) | uint32_t(q.b)); cls = -2; }
     if (!t) return ic;
 #ifndef J2ME_P61_PROF
@@ -921,6 +1227,7 @@ static jitr::IcSite jitr_ic_for(const Method* caller, int pc) {
         }
     }
 #endif
+    if (cls >= 0 && (op == 182 || op == 185) && q.kind == 4) cls = jitr_poly_pack_cls(caller, pc, cls, q.va, q.vb);
     if (t->native || (t->flags & (0x0008 | 0x0020 | 0x0400 | 0x0100)) || t->name == "<init>" || t->name == "<clinit>" || !t->handlers.empty()) return ic;
     if (city_method_traced_name(t)) return ic;
     if (t->desc.find('J') != std::string::npos || t->desc.find('D') != std::string::npos) return ic;   // no long/double args/returns
@@ -1019,14 +1326,17 @@ static jitr::IcSite jitr_ic_for(const Method* caller, int pc) {
     }
     else if (q.argc <= 7 && classify_read_leaf(*t)) {
         if(q.argc&&count_args(t->desc)!=q.argc)return ic;
+        bool has_branch = false;
         auto count_ops = [&](const Method& lm, int depth, auto& self_fn) -> unsigned {
             unsigned ops = 0;
             for (size_t p = 0; p < lm.code.size();) {
                 const int len = jvm_op_length(lm.code, p);
                 if (len <= 0) return 0;
                 const int ins = lm.code[p];
-                if (depth == 0 && q.argc && ((ins >= 153 && ins <= 167) || ins == 198 || ins == 199 ||
-                    ((ins == 172 || ins == 176) && p + size_t(len) != lm.code.size()))) return 0;
+                if ((ins >= 153 && ins <= 167) || ins == 198 || ins == 199 ||
+                    ((ins == 172 || ins == 176) && p + size_t(len) != lm.code.size())) {
+                    has_branch = true;
+                }
                 if (ins == 183 || (!r4::state.active && (ins == 182 || ins == 184))) {
                     if (depth >= 2 || (r4::state.active && q.argc)) return 0;
                     const Method* sub = nullptr;
@@ -1059,7 +1369,22 @@ static jitr::IcSite jitr_ic_for(const Method* caller, int pc) {
         if (!ops || ops > 120) return ic;
         ic.kind = q.argc?jitr::IC_READLEAF_ARGS:jitr::IC_READLEAF;
         ic.slot = int32_t(loc);
-        ic.cost = uint8_t(std::min<unsigned>(1 + ops, 255));
+        if (has_branch) {
+            ic.fast_subkind = jitr::FAST_DYN_COST;
+            ic.cost = 2;
+        } else {
+            ic.cost = uint8_t(std::min<unsigned>(1 + ops, 255));
+        }
+        jitr_attach_readleaf_direct(ic, t);
+    }
+    else if (!r4::state.active && q.argc <= 7 && rt != 'V' && count_args(t->desc) == int(q.argc) &&
+             !(t->read_leaf_jit_epoch == g_read_leaf_jit_gen && t->read_leaf_jit_state == 2) &&
+             classify_extended_read_leaf(*t, false)) {
+        ic.kind = q.argc ? jitr::IC_READLEAF_ARGS : jitr::IC_READLEAF;
+        ic.slot = int32_t(loc);
+        ic.fast_subkind = jitr::FAST_DYN_COST;
+        ic.cost = 2;
+        jitr_attach_readleaf_direct(ic, t);
     }
     else if (rt == 'V' && q.argc >= 1 && q.argc <= 8 && jitr_init_layout() && b.size() >= 5) {
         // Generic void early-return prologue guard: skips frame push + call on early-return no-ops.
@@ -1103,10 +1428,27 @@ static jitr::IcSite jitr_ic_for(const Method* caller, int pc) {
             }
         }
     }
-    if (ic.kind == jitr::IC_NONE && rt == 'V' && !r4::state.active && q.argc <= 7 && count_args(t->desc) == int(q.argc)) {
-        if (t->early_void_kind == 0) t->early_void_kind = classify_early_void_leaf(*t) ? 1 : 2;
-        if (t->early_void_kind == 1) {
-            ic.kind = jitr::IC_EARLY_VOID_LEAF; ic.slot = int32_t(loc); ic.cost = 16;
+    const bool caller_invoke_hook = (op == 182 && caller->code.size() == 250 && (pc == 128 || pc == 160)) ||
+                                    (op == 183 && (pc == 173 || pc == 441));
+    if (ic.kind == jitr::IC_NONE && !caller_invoke_hook && !r4::state.active &&
+        !VMS_EXEC(g_execution_profile).enabled && q.argc <= 7 &&
+        jitr_method_jit_ready(t) && count_args(t->desc) == int(q.argc)) {
+        ic.kind = jitr::IC_METHOD_JIT; ic.slot = int32_t(loc);
+        ic.value = (rt == 'V') ? 0 : 1;
+        ic.fast_subkind = jitr::FAST_DYN_COST; ic.cost = 3;
+    }
+    if (ic.kind == jitr::IC_NONE && !r4::state.active && q.argc <= 7 && count_args(t->desc) == int(q.argc)) {
+        if (t->write_leaf_kind == 0 || t->write_leaf_kind == 3)
+            t->write_leaf_kind = classify_write_leaf(*t, false) ? 1 : (write_leaf_has_cold_call(*t) ? 3 : 2);
+        if (t->write_leaf_kind == 1) {
+            ic.kind = jitr::IC_WRITELEAF; ic.slot = int32_t(loc);
+            ic.value = (rt == 'V') ? 0 : 1;
+            ic.fast_subkind = jitr::FAST_DYN_COST; ic.cost = 2;
+        } else if (rt == 'V') {
+            if (t->early_void_kind == 0) t->early_void_kind = classify_early_void_leaf(*t) ? 1 : 2;
+            if (t->early_void_kind == 1) {
+                ic.kind = jitr::IC_EARLY_VOID_LEAF; ic.slot = int32_t(loc); ic.cost = 16;
+            }
         }
     }
     return ic;
@@ -1131,8 +1473,16 @@ struct JitRegionEntry { int16_t entry_depth = -1; uint32_t hits = 0; uint8_t sta
     int overlap_owner = -1; uint32_t overlap_id = 0; bool overlap_bailed = false;
     uint32_t overlap_runs = 0, overlap_progress_id = 0; uint64_t overlap_ops = 0;
     bool writes = true;   // 0.2.114: region contains an op with effects outside the frame (int[] store / fillRect); set at install
+    bool needs_monitors = false; // V1: true iff region contains IC_VECTOR_READ / IC_VECTOR_WRAP
+    bool has_ic = false;         // V7/V8: true iff region contains at least one compiled IC op
+    bool has_return_exit = false;// V8: true iff region reaches a compiled exit at a Java return opcode
+    bool has_long = false;       // V8.4: true iff region uses stack-resident 64-bit long values
+    bool has_lcmp = false;       // V8.4: true iff region compiled at least one lcmp (148)
+    uint16_t zero_runs = 0;      // V8.1: count of done==0 runs within the 256-run measurement window
+    std::vector<uint64_t> long_mask; // V8.4: per-pc bitmask of stack slots holding raw int64_t
+    std::vector<int32_t> ic_cls; // V7: per-pc compiled IC class guard (enables 1-time 1-way -> 2-way PIC upgrade)
     int32_t maj_pc = -1; uint32_t maj_cnt = 0, inv_exits = 0; };   // P6.7: per-region exit statistics (majority exit pc, exits at non-IC invokes)
-struct JitRegionMethod { uint64_t epoch = 0; bool scanned = false; std::vector<uint8_t> banned; std::vector<uint8_t> dead; std::vector<uint8_t> loop_headers; std::unordered_map<int, JitRegionEntry> at;
+struct JitRegionMethod { uint64_t epoch = 0; bool scanned = false; bool has_waits = false; std::vector<uint8_t> banned; std::vector<uint8_t> dead; std::vector<uint8_t> loop_headers; std::unordered_map<int, JitRegionEntry> at;
     std::vector<int> compiled_entries; // primary entry PCs with active state==1 code for multi-entry reuse
     // All installed regions of this method share the guard learned at a BCI.
     std::unordered_map<int,int> cast_sites;
@@ -1141,8 +1491,11 @@ struct JitRegionStats { uint64_t skip_marked = 0, full_skipped = 0, retired_invo
     uint64_t overlap_deferred = 0, overlap_hits = 0, overlap_reopened = 0;
     uint64_t backedge_handoffs = 0; // Fast batches returning at eligible loop entries.
     uint64_t stale_id = 0, stale_exit = 0, stale_recompiles = 0;   // 0.2.113: caught stale / mismatched code events
-    uint64_t stale_fatal = 0; };   // 0.2.114: bad exits of regions with side effects (VM stopped, never re-run)
+    uint64_t stale_fatal = 0;   // 0.2.114: bad exits of regions with side effects (VM stopped, never re-run)
+    uint64_t read_leaf_compiled = 0, read_leaf_runs = 0, read_leaf_bytes = 0;
+    uint64_t method_jit_calls = 0, method_jit_deopts = 0; };
 static std::unordered_map<const Method*, JitRegionMethod> g_jit_regions; static const Method* g_jit_region_last_m = nullptr; static JitRegionMethod* g_jit_region_last = nullptr; static JitRegionStats g_jit_region_stats; static uint64_t g_jit_region_epoch = 0;
+static void jitr_read_leaf_reset();
 // Only map nodes are cached. Rehash preserves their addresses, and an epoch
 // reset clears every slot before releasing the maps. Installation, retirement
 // and recovery mutate the original entry, including its executable and ID.
@@ -1163,12 +1516,19 @@ static JitrLastExit g_jitr_last_exit;
 // receiver caches and diagnostics together before the next suite becomes hot.
 static void jit_region_reset() {
     g_jitr_dispatch.fill({});
-    g_jit_regions.clear(); g_jitr_casts.clear();
+    g_poly_invoke_cache.fill({});
+    g_jitr_poly_same_target.clear();
+    jitr_read_leaf_reset();
+    g_jit_regions.clear(); g_jitr_casts.clear(); g_jitr_anew_descs.clear();
     g_jit_region_last_m=nullptr; g_jit_region_last=nullptr;
     g_jit_region_stats={}; g_jit_region_t3={};
     g_jitr_gfx_ok=g_jitr_gfx_bail_cls=g_jitr_gfx_bail_slots=0;
-    g_jitr_slots=nullptr; g_jitr_locals=0; g_jitr_frame=nullptr;
+    g_jitr_slots=nullptr; g_jitr_locals=0; g_jitr_frame=nullptr; g_jitr_method=nullptr;
+    g_jitr_deopt_pending=false; g_jitr_deopt_ops=0; g_jitr_deopt_caller_base_depth=0; g_jitr_deopt_caller_next_pc=0;
+    g_jitr_deopt_frames.clear(); g_jitr_method_depth=0; g_rl_eager_depth=0;
     g_jitr_rt={};
+    g_jitr_rt.resver_clock=&resver::g_clock;
+    g_jitr_rt.resver_array_content=&resver::g_stats.array_content;
     g_jit_region_epoch=VMS_NATIVE(g_native_jit).epoch();
     g_jitr_last_exit = {};      // 0.2.114: never report a Method* of an earlier session (launch / restore / exit reach here via stop_thread)
     jitstale_session_reset();   // 0.2.114: each session starts with full JITSTALE lines again
@@ -1191,16 +1551,701 @@ static inline void jitr_mark_resource_skip(Method* m,int pc) {
     if(size_t(pc)<m->jitr_skip.size()&&m->jitr_skip[size_t(pc)]!=1)m->jitr_skip[size_t(pc)]=2;
 }
 static inline bool jitr_skipped(const Frame& fr) {
-    auto& eng=VMS_NATIVE(g_native_jit);eng.refresh_admission();Method* m=fr.method;
+    auto& eng=VMS_NATIVE(g_native_jit);Method* m=fr.method;
     if(m->jitr_skip_epoch!=eng.epoch()||size_t(fr.pc)>=m->jitr_skip.size())return false;
-    if(m->jitr_skip[size_t(fr.pc)]==2&&m->jitr_resource_generation!=eng.admission_generation()) {
-        for(auto& flag:m->jitr_skip)if(flag==2)flag=0;
-        m->jitr_resource_generation=eng.admission_generation();
+    const uint8_t flag=m->jitr_skip[size_t(fr.pc)];
+    if(flag==0)return false;
+    if(flag==2) {
+        eng.refresh_admission();
+        if(m->jitr_resource_generation!=eng.admission_generation()) {
+            for(auto& f:m->jitr_skip)if(f==2)f=0;
+            m->jitr_resource_generation=eng.admission_generation();
+            return false;
+        }
     }
-    return m->jitr_skip[size_t(fr.pc)]!=0;
+    return true;
 }
-constexpr uint32_t JitRegionInvokeRetireOps = 32; constexpr uint32_t JitRegionHot = 64; constexpr size_t JitRegionMaxBytes = jit_budget::RegionBytes; constexpr size_t JitRegionMax = jit_budget::RegionEntries;
+constexpr uint32_t JitRegionInvokeRetireOps = 8; constexpr uint32_t JitRegionHot = 64; constexpr size_t JitRegionMaxBytes = jit_budget::RegionBytes; constexpr size_t JitRegionMax = jit_budget::RegionEntries;
 constexpr size_t JitOverlapPressureBytes = 1024*1024; // Preserve normal admission while live code is small.
+
+// V8: 60fps pacing & M3G isolation helpers (compile-time + O(1) runtime guards).
+static inline bool jitr_method_has_pacing_meta(const Method* m) {
+    if (!m) return true;
+    return !m->time_gates.empty() || m->has_rechecked_deadline || !m->cached_elapsed_gates.empty() ||
+           m->counter_gate != nullptr || !m->cooperative_polls.empty() ||
+           !m->compensated_sleep_patterns.empty() || !m->event_frame_sleep_patterns.empty() ||
+           m->sync_canvas_poll_pattern.valid() || m->mmapi_stream_factory;
+}
+static inline bool jitr_lcmp_runtime_blocked(const Method* m) {
+#if J2ME_OPT_PUBLISHED_CLOCK60
+    if (VMS_EXEC(g_exec_ctx).published_paint_frame != nullptr) return true;
+#endif
+    const auto& cur = current_context();
+    if (cur.buffer_frame.method == m || cur.local_sleep_gate.pattern.published_repaint() ||
+        cur.sync_canvas_poll.method == m) return true;
+    return false;
+}
+static inline bool jitr_method_jit_runtime_blocked(const Method* t) {
+    if (!t) return true;
+    const auto& cur = current_context();
+    if (const auto* pso = VMS_EXEC(g_exec_ctx).paint_schedule_owner) {
+        if (pso->paint_schedule.writer == t || pso->paint_schedule.loop == t) return true;
+    }
+    if (cur.paint_schedule.loop == t || cur.wait_frame.method == t ||
+        cur.wait_frame.pattern.forwarded_flush.loop == t ||
+        cur.buffer_frame.method == t || cur.repeated_frame_sleep.loop == t ||
+        cur.elapsed_repaint_poll.method == t || cur.counted_repaint_poll.method == t ||
+        cur.sync_canvas_poll.method == t || cur.fixed_tick_batch.method == t ||
+        cur.array_ack.method == t || cur.delegated_repaint_poll.loop == t ||
+        cur.board_frame_gate.method == t) return true;
+    const auto& main_t = VMS_EXEC(g_main_thread);
+    if (main_t.serial_midlet_clock.method == t || main_t.serial_canvas_poll.method == t) return true;
+#if J2ME_OPT_LOADER_RETRY60
+    if (cur.loader_retry60.failures && cur.loader_retry60.method != nullptr) return true;
+#endif
+    return false;
+}
+
+// ---- V1/V8: Native compiled read-leaf engine (reuses guarded jitr::build + emit_host) ----
+struct ReadLeafJitEntry {
+    jit236::Executable exe;
+    std::vector<int8_t> depth;
+    std::vector<uint8_t> ret_flags;
+    jitr::ReadLeafDirectDesc direct;
+    unsigned locals = 0;
+    uint8_t recompiles = 0;
+    bool stale = false;
+    bool fresh_page = false;
+    bool needs_monitors = false;
+    bool has_lcmp = false;
+};
+static std::unordered_map<const Method*, ReadLeafJitEntry> g_read_leaf_jits;
+static std::vector<Method*> g_pending_read_leaf_compiles;
+constexpr uint32_t ReadLeafJitHot = 32;
+constexpr size_t ReadLeafJitMaxEntries = 512;
+constexpr size_t ReadLeafJitMaxBytes = 1024 * 1024;
+
+static void jitr_read_leaf_reset() {
+    ++g_read_leaf_jit_gen;
+    if (!g_read_leaf_jit_gen) ++g_read_leaf_jit_gen;
+    g_read_leaf_jits.clear();
+    g_pending_read_leaf_compiles.clear();
+}
+
+static bool jitr_compile_read_leaf(Method* m) {
+#ifdef J2ME_P61_PROF
+    (void)m; return false;
+#else
+    auto& eng = VMS_NATIVE(g_native_jit);
+    if (!m || !eng.enabled || !eng.available || jit236::active_code_calls() != 0) return false;
+    if (r4::state.active && r4::state.cfg.profile != "optimized-v1") return false;
+    eng.refresh_admission();
+    if (eng.admission_closed) return false;
+    const size_t max_code = r4::state.active ? 112u : 256u;
+    const unsigned max_loc = r4::state.active ? 8u : 16u;
+    const unsigned max_stk = r4::state.active ? 10u : 16u;
+    if (m->native || !m->handlers.empty() || m->code.empty() || m->code.size() > max_code ||
+        m->max_locals > max_loc || m->max_stack > max_stk || m->class_id < 0 || size_t(m->class_id) >= VMS_CL(g_classes).size()) {
+        m->read_leaf_jit_state = 2; m->read_leaf_jit_epoch = g_read_leaf_jit_gen; m->read_leaf_jit_ptr = nullptr;
+        return false;
+    }
+    auto it = g_read_leaf_jits.find(m);
+    const size_t old_bytes = (it != g_read_leaf_jits.end()) ? it->second.exe.size : 0;
+    if (!old_bytes && g_read_leaf_jits.size() >= ReadLeafJitMaxEntries) return false;
+    const auto& cp = VMS_CL(g_classes)[size_t(m->class_id)].cp;
+    const bool enable_long = !r4::state.active && jitr_init_layout() != nullptr;
+    const bool allow_lcmp = enable_long && m->name != "run" && m->name != "paint" && !jitr_method_has_pacing_meta(m);
+    std::vector<jit236::Constant> consts(cp.size());
+    std::vector<int64_t> long_consts(cp.size(), 0);
+    std::vector<uint8_t> long_const_valid(cp.size(), 0);
+    const auto& lit_cache = VMS_CL(g_literal_cache);
+    const bool lit_ready = !r4::state.active && lit_cache.epoch == resver::g_epoch && lit_cache.roots > 0;
+    for (size_t i = 0; i < cp.size(); ++i) {
+        if (cp[i].tag == 3 || cp[i].tag == 4) consts[i] = {true, int32_t(cp[i].a), false};
+        else if (enable_long && cp[i].tag == 5) { long_consts[i] = cp[i].l; long_const_valid[i] = 1; }
+        else if (lit_ready && cp[i].tag == 8) {
+            const size_t u = size_t(cp[i].a);
+            if (u < cp.size() && cp[u].tag == 1) {
+                auto lit = lit_cache.refs.find(cp[u].utf);
+                if (lit != lit_cache.refs.end() && lit->second > 0 && size_t(lit->second) < VMS_HEAP(g_heap).size() &&
+                    VMS_HEAP(g_heap)[size_t(lit->second)].cls >= 0)
+                    consts[i] = {false, lit->second, true};
+            }
+        }
+    }
+    std::vector<int> fslot(m->code.size(), -1);
+    std::vector<int> long_fslot(m->code.size(), -1);
+    std::vector<jitr::StaticSite> statics(m->code.size());
+    std::vector<jitr::StaticSite> long_statics(m->code.size());
+    for (size_t pc = 0; pc < m->quick.size() && pc < m->code.size(); ++pc) {
+        const auto& q = m->quick[pc];
+        if ((m->code[pc] == 178 || m->code[pc] == 180) && q.kind == 1 && q.a >= 0 &&
+            size_t(q.a) < VMS_CL(g_classes).size() && q.b >= 0 && pc + 2 < m->code.size()) {
+            std::string fc, fn, fd;
+            resolve_member(VMS_CL(g_classes)[size_t(m->class_id)], (m->code[pc + 1] << 8) | m->code[pc + 2], fc, fn, fd);
+            if (fd.empty() || fd[0] == 'D') continue;
+            if (m->code[pc] == 178) {
+                auto& sc = VMS_CL(g_classes)[size_t(q.a)];
+                void* sptr = (sc.init_state == 2 && size_t(q.b) < sc.statics.size()) ? static_cast<void*>(&sc.statics[size_t(q.b)]) : nullptr;
+                if (fd[0] == 'J') { if (enable_long && sptr) long_statics[pc] = {q.a, q.b, sptr}; }
+                else statics[pc] = {q.a, q.b, sptr};
+            } else {
+                if (fd[0] == 'J') { if (enable_long) long_fslot[pc] = q.b; }
+                else fslot[pc] = q.b;
+            }
+        }
+    }
+    std::vector<jitr::IcSite> ics(m->code.size());
+    for (size_t pc = 0; pc < m->code.size(); ) {
+        const int op = m->code[pc];
+        const int len = jvm_op_length(m->code, pc);
+        if (len <= 0) break;
+        if ((op == 182 || op == 183 || op == 184) && pc + 2 < m->code.size()) ics[pc] = jitr_ic_for(m, int(pc));
+        pc += size_t(len);
+    }
+    jitr::Spec s;
+    s.code = m->code.data(); s.size = m->code.size(); s.entry = 0; s.entry_depth = 0;
+    s.max_locals = m->max_locals; s.max_stack = m->max_stack;
+    s.constants = &consts; s.field_slot = &fslot; s.static_site = &statics; s.ic = &ics;
+    s.long_ops = enable_long; s.allow_lcmp = allow_lcmp;
+    s.long_constants = &long_consts; s.long_const_valid = &long_const_valid;
+    s.long_field_slot = &long_fslot; s.long_static_site = &long_statics;
+    jitr::Region r;
+    bool ok = jitr::build(s, r) && jitr::region_pure(r);
+    bool has_return_exit = false;
+    bool needs_mon = false;
+    if (ok) {
+        for (const auto& n : r.ins) {
+            if (n.kind == jitr::K_EXIT && (n.op == 172 || n.op == 174 || n.op == 176) && n.depth == 1 &&
+                (!r.has_long || (size_t(n.pc) < r.long_mask.size() && (r.long_mask[size_t(n.pc)] & 1ull) == 0)))
+                has_return_exit = true;
+            if (n.kind == jitr::K_OP && (n.op == jitr::OP_IC + jitr::IC_VECTOR_READ || n.op == jitr::OP_IC + jitr::IC_VECTOR_WRAP)) needs_mon = true;
+        }
+        if (!has_return_exit) ok = false;
+    }
+    if (!ok) {
+        if (old_bytes == 0) {
+            m->read_leaf_jit_state = 2; m->read_leaf_jit_epoch = g_read_leaf_jit_gen; m->read_leaf_jit_ptr = nullptr;
+        }
+        return false;
+    }
+    g_jitr_rt.resver_clock = &resver::g_clock;
+    g_jitr_rt.resver_array_content = &resver::g_stats.array_content;
+    const jitr::Helpers h{
+        jitr_h_getfield, jitr_h_aload, jitr_h_alen, jitr_h_icget, jitr_h_icchk, jitr_h_cast, jitr_h_inst, jitr_h_icgfx,
+        jitr_h_iastore, jitr_h_getstatic, jitr_h_narrow_store<84>, jitr_h_narrow_store<85>, jitr_h_narrow_store<86>,
+        jitr_h_icreadleaf, jitr_h_icreadleaf_args, jitr_h_icvector_read,
+        jitr_h_putfield, jitr_h_int_scratch, jitr_h_static_leaf, jitr_h_static_gfx, jitr_h_icsetter,
+        jitr_h_fastore, jitr_h_m3g_native,
+        jitr_h_putstatic, jitr_h_aastore, jitr_h_static_readleaf, jitr_h_early_void_leaf, jitr_h_anewarray, jitr_h_icwriteleaf, jitr_h_newobj,
+        &g_jitr_rt, jitr_init_layout(),
+        jitr_h_method_jit
+    };
+    const uint32_t code_id = jit236::next_install_id();
+    auto bytes = jitr::emit_host(r, h, code_id);
+    const size_t pages = (bytes.size() + 4095) & ~size_t(4095);
+    if (bytes.empty() || pages > JitRegionMaxBytes - (g_jit_region_stats.bytes - old_bytes) ||
+        pages > ReadLeafJitMaxBytes - (g_jit_region_stats.read_leaf_bytes - old_bytes)) {
+        return false;
+    }
+    auto& entry = g_read_leaf_jits[m];
+    entry.direct.fn = nullptr;
+    entry.direct.id = 0;
+    const auto mode = entry.fresh_page ? jit236::InstallMode::Fresh : jit236::InstallMode::Normal;
+    if (!entry.exe.install(bytes, code_id, mode)) {
+        eng.installation_failed(bytes.size(), mode);
+        jit_install_failure_log(m, 0, "readleaf");
+        return false;
+    }
+    g_jit_region_stats.bytes = g_jit_region_stats.bytes - old_bytes + entry.exe.size;
+    g_jit_region_stats.read_leaf_bytes = g_jit_region_stats.read_leaf_bytes - old_bytes + entry.exe.size;
+    if (!old_bytes) ++g_jit_region_stats.read_leaf_compiled;
+    entry.fresh_page = false;
+    entry.stale = false;
+    entry.depth = std::move(r.depth);
+    entry.locals = r.locals;
+    entry.needs_monitors = needs_mon;
+    entry.has_lcmp = r.has_lcmp;
+    entry.ret_flags.clear();
+    entry.direct = {};
+    if (!r4::state.active && !needs_mon && !r.has_lcmp && jitr_init_layout() != nullptr &&
+        r.locals <= 16 && m->max_stack <= 16 && jitr::region_inline_a64(r)) {
+        entry.direct.fn = reinterpret_cast<void*>(entry.exe.fn);
+        entry.direct.id = entry.exe.id;
+        entry.direct.code_size = uint32_t(m->code.size());
+        entry.direct.locals = uint16_t(r.locals);
+        entry.direct.stack = uint16_t(m->max_stack);
+        int rpcs[3] = {-1, -1, -1};
+        unsigned nret = 0;
+        for (const auto& n : r.ins) {
+            if (n.kind == jitr::K_EXIT && (n.op == 172 || n.op == 174 || n.op == 176) && n.depth == 1 &&
+                n.pc >= 0 && size_t(n.pc) < m->code.size() &&
+                (!r.has_long || (size_t(n.pc) < r.long_mask.size() && (r.long_mask[size_t(n.pc)] & 1ull) == 0))) {
+                if (nret < 3) rpcs[nret] = n.pc;
+                ++nret;
+            }
+        }
+        entry.direct.ret_pc0 = rpcs[0];
+        entry.direct.ret_pc1 = rpcs[1];
+        entry.direct.ret_pc2 = rpcs[2];
+        if (nret > 3) {
+            entry.ret_flags.assign(m->code.size(), 0);
+            for (const auto& n : r.ins) {
+                if (n.kind == jitr::K_EXIT && (n.op == 172 || n.op == 174 || n.op == 176) && n.depth == 1 &&
+                    n.pc >= 0 && size_t(n.pc) < entry.ret_flags.size() &&
+                    (!r.has_long || (size_t(n.pc) < r.long_mask.size() && (r.long_mask[size_t(n.pc)] & 1ull) == 0)))
+                    entry.ret_flags[size_t(n.pc)] = 1;
+            }
+            entry.direct.ret_flags = entry.ret_flags.data();
+        }
+    }
+    m->read_leaf_jit_state = 1;
+    m->read_leaf_jit_epoch = g_read_leaf_jit_gen;
+    m->read_leaf_jit_ptr = &entry;
+    return true;
+#endif
+}
+
+static void jitr_drain_pending_read_leaves() {
+    if (g_pending_read_leaf_compiles.empty() || jit236::active_code_calls() != 0) return;
+    std::vector<Method*> todo;
+    todo.swap(g_pending_read_leaf_compiles);
+    for (Method* m : todo) {
+        if (m && m->read_leaf_jit_epoch == g_read_leaf_jit_gen && m->read_leaf_jit_state == 0) jitr_compile_read_leaf(m);
+    }
+}
+
+static bool execute_read_leaf_native(Method* m, const Value* args, int count, unsigned budget,
+                                     Value& result, unsigned& executed) {
+#ifdef J2ME_P61_PROF
+    (void)m; (void)args; (void)count; (void)budget; (void)result; (void)executed;
+    return false;
+#else
+    auto& eng = VMS_NATIVE(g_native_jit);
+    const unsigned max_loc = r4::state.active ? 8u : 16u;
+    const unsigned max_stk = r4::state.active ? 10u : 16u;
+    if (!m || !eng.enabled || !eng.available || budget < 2 || count < 0 || unsigned(count) > max_loc) return false;
+    if (r4::state.active && r4::state.cfg.profile != "optimized-v1") return false;
+    if (g_jit_region_epoch != eng.epoch()) jit_region_reset();
+    if (m->read_leaf_jit_epoch != g_read_leaf_jit_gen) {
+        m->read_leaf_jit_state = 0; m->read_leaf_jit_ptr = nullptr; m->read_leaf_jit_epoch = g_read_leaf_jit_gen;
+    }
+    if (m->read_leaf_jit_state == 2) return false;
+    if (m->read_leaf_jit_state == 0) {
+        if (m->read_leaf_calls + m->read_leaf_fallbacks < ReadLeafJitHot) return false;
+        if (jit236::active_code_calls() == 0) {
+            if (!jitr_compile_read_leaf(m)) return false;
+        } else {
+            if (g_pending_read_leaf_compiles.size() < 16 &&
+                std::find(g_pending_read_leaf_compiles.begin(), g_pending_read_leaf_compiles.end(), m) == g_pending_read_leaf_compiles.end()) {
+                g_pending_read_leaf_compiles.push_back(m);
+            }
+            return false;
+        }
+    }
+    auto* entry = static_cast<ReadLeafJitEntry*>(m->read_leaf_jit_ptr);
+    if (!entry || !entry->exe.executable()) return false;
+    if (entry->stale && entry->recompiles < 2 && jit236::active_code_calls() == 0 && !eng.admission_closed) {
+        ++entry->recompiles;
+        if (!jitr_compile_read_leaf(m)) return false;
+        entry = static_cast<ReadLeafJitEntry*>(m->read_leaf_jit_ptr);
+        if (!entry || !entry->exe.executable()) return false;
+    }
+    if (unsigned(count) > entry->locals || entry->locals > max_loc || m->max_stack > max_stk) return false;
+    if (entry->has_lcmp && jitr_lcmp_runtime_blocked(m)) return false;
+    for (int i = 0; i < count; ++i) {
+        if (args[i].is_long || args[i].l != 0 || args[i].ref < 0) return false;
+    }
+    int32_t leaf_slots[2 + 2 * (16 + 16 + 1)];
+    leaf_slots[0] = 0;
+    leaf_slots[1] = int32_t(entry->exe.id);
+    for (int i = 0; i < count; ++i) {
+        leaf_slots[2 + 2 * i] = args[i].i;
+        leaf_slots[3 + 2 * i] = args[i].ref;
+    }
+    for (unsigned i = unsigned(count); i < entry->locals; ++i) {
+        leaf_slots[2 + 2 * i] = 0;
+        leaf_slots[3 + 2 * i] = 0;
+    }
+    int32_t* const prev_slots = g_jitr_slots;
+    const unsigned prev_locals = g_jitr_locals;
+    Frame* const prev_frame = g_jitr_frame;
+    Method* const prev_method = g_jitr_method;
+    const void* const prev_entry_target = g_jitr_rt.entry_target;
+    const uint32_t prev_ic_budget = g_jitr_rt.ic_budget;
+    const uint32_t prev_last_ic_ops = g_jitr_rt.last_ic_ops;
+    if (!prev_slots) {
+        heap_raw_ensure();
+        g_jitr_rt.heap_data = reinterpret_cast<const void* const*>(g_heap_raw.data());
+        g_jitr_rt.heap_size = g_heap_raw.size();
+        g_jitr_rt.current_ctx = &current_context();
+        g_jitr_rt.cast_sites_base = g_jitr_casts.data();
+        g_jitr_rt.cast_sites_len = uint32_t(g_jitr_casts.size());
+        g_jitr_rt.counter_gate_active = g_counter_gate_owner ? 1u : 0u;
+    }
+    if (entry->needs_monitors) monitors_fast_sync();
+    g_jitr_slots = leaf_slots;
+    g_jitr_locals = entry->locals;
+    g_jitr_frame = nullptr;
+    g_jitr_method = m;
+    g_jitr_rt.entry_target = nullptr;
+    g_jitr_rt.ic_budget = 0;
+    g_jitr_rt.last_ic_ops = 0;
+    uint64_t rc;
+    { jit236::CodeCall active; rc = reinterpret_cast<jitr::Fn>(entry->exe.fn)(leaf_slots, uint32_t(budget - 1u)); }
+    g_jitr_slots = prev_slots;
+    g_jitr_locals = prev_locals;
+    g_jitr_frame = prev_frame;
+    g_jitr_method = prev_method;
+    g_jitr_rt.entry_target = prev_entry_target;
+    g_jitr_rt.ic_budget = prev_ic_budget;
+    g_jitr_rt.last_ic_ops = prev_last_ic_ops;
+    if (jitr::stale_result(rc)) {
+        ++g_jit_region_stats.stale_id;
+        jitstale_log("readleaf", "id_mismatch", m, 0, -1, 0, entry->exe.id, uint32_t(rc), "interpret_and_recompile_fresh_page");
+        entry->stale = true; entry->fresh_page = true; entry->direct.fn = nullptr; entry->direct.id = 0;
+        return false;
+    }
+    const int exit_pc = int(uint32_t(rc));
+    const int done = int(rc >> 32);
+    if (exit_pc < 0 || size_t(exit_pc) >= m->code.size() || size_t(exit_pc) >= entry->depth.size() ||
+        done < 0 || unsigned(done) >= budget || entry->depth[size_t(exit_pc)] != 1) {
+        if (exit_pc >= 0 && size_t(exit_pc) < m->code.size()) {
+            const uint8_t xop = m->code[size_t(exit_pc)];
+            if (xop == 178 || xop == 180 || (xop >= 182 && xop <= 184)) { entry->stale = true; entry->direct.fn = nullptr; entry->direct.id = 0; }
+        }
+        return false;
+    }
+    const uint8_t exit_op = m->code[size_t(exit_pc)];
+    if (exit_op != 172 && exit_op != 174 && exit_op != 176) {
+        if (exit_op == 178 || exit_op == 180 || (exit_op >= 182 && exit_op <= 184)) { entry->stale = true; entry->direct.fn = nullptr; entry->direct.id = 0; }
+        return false;
+    }
+    const int32_t* const st = leaf_slots + 2 + 2 * entry->locals;
+    Value v; v.i = st[0]; v.ref = st[1];
+    result = v;
+    executed = unsigned(done) + 1u;
+    ++m->read_leaf_calls;
+    ++g_jit_region_stats.read_leaf_runs;
+    eng.stats.ops += executed;
+    return true;
+#endif
+}
+// V7.1: Streamlined direct ReadLeafJit trampoline for JITREGION IC helpers.
+// Copies (i, ref) pairs straight from g_jitr_slots into leaf_slots and calls
+// entry->exe.fn without Value args[] marshalling, redundant epoch checks, or
+// inner CodeCall overhead (outer JITREGION already holds CodeCall and live rt).
+static bool jitr_run_compiled_read_leaf_direct(Method* m, const int32_t* src_pairs, unsigned count,
+                                               unsigned budget, uint64_t& out_packed, uint32_t& out_ops) {
+#ifdef J2ME_P61_PROF
+    (void)m; (void)src_pairs; (void)count; (void)budget; (void)out_packed; (void)out_ops;
+    return false;
+#else
+    if (!g_jitr_slots || !m || m->read_leaf_jit_epoch != g_read_leaf_jit_gen || m->read_leaf_jit_state != 1 || budget < 2)
+        return false;
+    auto* entry = static_cast<ReadLeafJitEntry*>(m->read_leaf_jit_ptr);
+    const unsigned max_loc = r4::state.active ? 8u : 16u;
+    const unsigned max_stk = r4::state.active ? 10u : 16u;
+    if (!entry || !entry->exe.executable() || count > entry->locals || entry->locals > max_loc || m->max_stack > max_stk)
+        return false;
+    if (entry->has_lcmp && jitr_lcmp_runtime_blocked(m)) return false;
+    static thread_local unsigned g_direct_depth = 0;
+    if (g_direct_depth >= 4u) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (src_pairs[2 * i + 1] < 0) return false;
+    }
+    int32_t leaf_slots[2 + 2 * (16 + 16 + 1)];
+    leaf_slots[0] = 0;
+    leaf_slots[1] = int32_t(entry->exe.id);
+    if (count) std::memcpy(leaf_slots + 2, src_pairs, size_t(count) * 8u);
+    if (entry->locals > count) std::memset(leaf_slots + 2 + 2 * count, 0, size_t(entry->locals - count) * 8u);
+    int32_t* const prev_slots = g_jitr_slots;
+    const unsigned prev_locals = g_jitr_locals;
+    Frame* const prev_frame = g_jitr_frame;
+    Method* const prev_method = g_jitr_method;
+    const void* const prev_entry_target = g_jitr_rt.entry_target;
+    const uint32_t prev_ic_budget = g_jitr_rt.ic_budget;
+    const uint32_t prev_last_ic_ops = g_jitr_rt.last_ic_ops;
+    if (entry->needs_monitors) monitors_fast_sync();
+    g_jitr_slots = leaf_slots;
+    g_jitr_locals = entry->locals;
+    g_jitr_frame = nullptr;
+    g_jitr_method = m;
+    g_jitr_rt.entry_target = nullptr;
+    g_jitr_rt.ic_budget = 0;
+    g_jitr_rt.last_ic_ops = 0;
+    ++g_direct_depth;
+    const uint64_t rc = reinterpret_cast<jitr::Fn>(entry->exe.fn)(leaf_slots, uint32_t(budget - 1u));
+    --g_direct_depth;
+    g_jitr_slots = prev_slots;
+    g_jitr_locals = prev_locals;
+    g_jitr_frame = prev_frame;
+    g_jitr_method = prev_method;
+    g_jitr_rt.entry_target = prev_entry_target;
+    g_jitr_rt.ic_budget = prev_ic_budget;
+    g_jitr_rt.last_ic_ops = prev_last_ic_ops;
+    if (jitr::stale_result(rc)) {
+        ++g_jit_region_stats.stale_id;
+        jitstale_log("readleaf", "id_mismatch", m, 0, -1, 0, entry->exe.id, uint32_t(rc), "interpret_and_recompile_fresh_page");
+        entry->stale = true; entry->fresh_page = true; entry->direct.fn = nullptr; entry->direct.id = 0;
+        return false;
+    }
+    const int exit_pc = int(uint32_t(rc));
+    const int done = int(rc >> 32);
+    if (exit_pc < 0 || size_t(exit_pc) >= m->code.size() || size_t(exit_pc) >= entry->depth.size() ||
+        done < 0 || unsigned(done) >= budget || entry->depth[size_t(exit_pc)] != 1) {
+        if (exit_pc >= 0 && size_t(exit_pc) < m->code.size()) {
+            const uint8_t xop = m->code[size_t(exit_pc)];
+            if (xop == 178 || xop == 180 || (xop >= 182 && xop <= 184)) { entry->stale = true; entry->direct.fn = nullptr; entry->direct.id = 0; }
+        }
+        return false;
+    }
+    const uint8_t exit_op = m->code[size_t(exit_pc)];
+    if (exit_op != 172 && exit_op != 174 && exit_op != 176) {
+        if (exit_op == 178 || exit_op == 180 || (exit_op >= 182 && exit_op <= 184)) { entry->stale = true; entry->direct.fn = nullptr; entry->direct.id = 0; }
+        return false;
+    }
+    const int32_t* const st = leaf_slots + 2 + 2 * entry->locals;
+    if (st[1] < 0) return false;
+    out_packed = jitr::pack(st[0], st[1]);
+    out_ops = unsigned(done) + 1u;
+    ++m->read_leaf_calls;
+    ++g_jit_region_stats.read_leaf_runs;
+    VMS_NATIVE(g_native_jit).stats.ops += out_ops;
+    return true;
+#endif
+}
+static void jitr_attach_readleaf_direct(jitr::IcSite& ic, Method* t) {
+#ifdef J2ME_P61_PROF
+    (void)ic; (void)t;
+#else
+    if (!t || r4::state.active || !jitr_init_layout()) return;
+    if (t->read_leaf_jit_epoch != g_read_leaf_jit_gen) {
+        t->read_leaf_jit_state = 0; t->read_leaf_jit_ptr = nullptr; t->read_leaf_jit_epoch = g_read_leaf_jit_gen;
+    }
+    if (t->read_leaf_jit_state == 0 && jit236::active_code_calls() == 0 && g_rl_eager_depth < 2) {
+        ++g_rl_eager_depth;
+        jitr_compile_read_leaf(t);
+        --g_rl_eager_depth;
+    }
+    if (t->read_leaf_jit_state == 1 && t->read_leaf_jit_ptr) {
+        auto* rle = static_cast<ReadLeafJitEntry*>(t->read_leaf_jit_ptr);
+        if (!rle->stale && rle->direct.fn && rle->direct.id) {
+            ic.ptr = &rle->direct;
+            ic.fast_subkind = jitr::FAST_DYN_COST;
+            ic.cost = 3;
+            ic.fast_a = int32_t(rle->direct.locals);
+            ic.fast_b = int32_t(rle->direct.stack);
+        }
+    }
+#endif
+}
+static bool jitr_method_jit_eligible(const Method* t, const JitRegionMethod& rm, const JitRegionEntry& e) {
+#ifdef J2ME_P61_PROF
+    (void)t; (void)rm; (void)e;
+    return false;
+#else
+    if (!t || r4::state.active || VMS_EXEC(g_execution_profile).enabled || VMS_DIAG(g_p1_profile).active) return false;
+    if (t->native || (t->flags & (0x0020 | 0x0100 | 0x0400)) || !t->handlers.empty()) return false;
+    if (t->name == "<init>" || t->name == "<clinit>" || t->name == "run") return false;
+    if (t->name == "add" && t->desc == "(Ljava/util/TimerTask;)V") return false;
+    if (t->code.empty() || t->code.size() == 328 || t->max_locals > 24 || t->max_stack > 24) return false;
+    if (t->class_id < 0 || size_t(t->class_id) >= VMS_CL(g_classes).size()) return false;
+    const auto& cls = VMS_CL(g_classes)[size_t(t->class_id)];
+    if (cls.init_state != 2 || cls.trusted_m3g_gpu) return false;
+    if (city_method_traced_name(t)) return false;
+    if (t->desc.find('J') != std::string::npos || t->desc.find('D') != std::string::npos) return false;
+    if (rm.has_waits || jitr_method_has_pacing_meta(t)) return false;
+    return e.state == 1 && !e.stale && !e.fresh_page && e.entry_depth == 0 &&
+           e.exe.executable() && e.has_return_exit;
+#endif
+}
+static bool jitr_method_jit_ready(const Method* t) {
+#ifdef J2ME_P61_PROF
+    (void)t; return false;
+#else
+    if (!t || t->method_jit_epoch != g_jit_region_epoch || !t->method_jit_entry) return false;
+    if (r4::state.active || VMS_EXEC(g_execution_profile).enabled || VMS_DIAG(g_p1_profile).active) return false;
+    if (t->class_id < 0 || size_t(t->class_id) >= VMS_CL(g_classes).size()) return false;
+    const auto& cls = VMS_CL(g_classes)[size_t(t->class_id)];
+    if (cls.init_state != 2 || cls.trusted_m3g_gpu) return false;
+    const auto* e = static_cast<const JitRegionEntry*>(t->method_jit_entry);
+    return e->state == 1 && !e->stale && !e->fresh_page && e->entry_depth == 0 &&
+           e->exe.executable() && e->has_return_exit;
+#endif
+}
+// V8.3: Direct JIT-to-JIT non-leaf method call with exact frame-materializing deoptimization.
+static uint64_t jitr_h_method_jit(int32_t packed, int32_t cls, int32_t loc) {
+#ifdef J2ME_P61_PROF
+    (void)packed; (void)cls; (void)loc; return jitr::Bail;
+#else
+    const uint32_t dyn_budget = g_jitr_rt.ic_budget;
+    g_jitr_rt.ic_budget = 0;
+    if (g_jitr_deopt_pending || !g_jitr_slots || !VMS_EXEC(g_active_stack) || dyn_budget < 3u || g_jitr_method_depth >= 6u)
+        return jitr::Bail;
+    if (r4::state.active || VMS_EXEC(g_execution_profile).enabled || VMS_DIAG(g_p1_profile).active || startup_live())
+        return jitr::Bail;
+    const unsigned argc = uint32_t(packed) & 255u;
+    const unsigned depth = (uint32_t(packed) >> 8) & 0xffffu;
+    const unsigned flags = uint32_t(packed) >> 24;
+    const bool is_inst = (flags & 1u) != 0;
+    const int invoke_len = (flags & 2u) ? 5 : 3;
+    const unsigned need = argc + (is_inst ? 1u : 0u);
+    if (need > 8u || depth < need || depth > jitr::MaxStack) return jitr::Bail;
+    const int invoke_pc = g_jitr_slots[0];
+    if (invoke_pc < 0) return jitr::Bail;
+    Method* t = method_at(uint32_t(loc));
+    if (!t || !jitr_method_jit_ready(t) || jitr_method_jit_runtime_blocked(t)) return jitr::Bail;
+    auto* entry = static_cast<JitRegionEntry*>(t->method_jit_entry);
+    if (entry->has_lcmp && jitr_lcmp_runtime_blocked(t)) return jitr::Bail;
+    if (need > entry->locals || entry->locals > 24u || t->max_stack > 24u) return jitr::Bail;
+    const unsigned base_depth = depth - need;
+    const int32_t* const sp = g_jitr_slots + 2 + 2 * (g_jitr_locals + base_depth);
+    if (is_inst && jitr_h_icchk(sp[1], cls, 0) == jitr::Bail) return jitr::Bail;
+    for (unsigned i = 0; i < need; ++i) {
+        if (sp[2 * i + 1] < 0) return jitr::Bail;
+    }
+    int32_t callee_slots[2 + 2 * (24 + 24 + 1)];
+    callee_slots[0] = -1;
+    callee_slots[1] = int32_t(entry->exe.id);
+    if (need) std::memcpy(callee_slots + 2, sp, size_t(need) * 8u);
+    if (entry->locals > need) std::memset(callee_slots + 2 + 2 * need, 0, size_t(entry->locals - need) * 8u);
+    if (entry->needs_monitors) monitors_fast_sync();
+    int32_t* const prev_slots = g_jitr_slots;
+    const unsigned prev_locals = g_jitr_locals;
+    Frame* const prev_frame = g_jitr_frame;
+    Method* const prev_method = g_jitr_method;
+    const void* const prev_entry_target = g_jitr_rt.entry_target;
+    const uint32_t prev_ic_budget = g_jitr_rt.ic_budget;
+    const uint32_t prev_last_ic_ops = g_jitr_rt.last_ic_ops;
+    g_jitr_slots = callee_slots;
+    g_jitr_locals = entry->locals;
+    g_jitr_frame = nullptr;
+    g_jitr_method = t;
+    g_jitr_rt.entry_target = nullptr;
+    g_jitr_rt.ic_budget = 0;
+    g_jitr_rt.last_ic_ops = 0;
+    ++g_jitr_method_depth;
+    const uint64_t rc = reinterpret_cast<jitr::Fn>(entry->exe.fn)(callee_slots, dyn_budget - 2u);
+    --g_jitr_method_depth;
+    g_jitr_slots = prev_slots;
+    g_jitr_locals = prev_locals;
+    g_jitr_frame = prev_frame;
+    g_jitr_method = prev_method;
+    g_jitr_rt.entry_target = prev_entry_target;
+    g_jitr_rt.ic_budget = prev_ic_budget;
+    g_jitr_rt.last_ic_ops = prev_last_ic_ops;
+    if (jitr::stale_result(rc)) {
+        ++g_jit_region_stats.stale_id;
+        jitstale_log("region", "id_mismatch", t, 0, -1, 0, entry->exe.id, uint32_t(rc), "interpret_and_recompile_fresh_page");
+        entry->stale = true; entry->fresh_page = true; t->method_jit_entry = nullptr;
+        return jitr::Bail;
+    }
+    const int exit_pc = int(uint32_t(rc));
+    const int done = int(rc >> 32);
+    if (g_jitr_deopt_pending) {
+        const unsigned bd = g_jitr_deopt_caller_base_depth;
+        JitrDeoptFrame df;
+        df.method = t;
+        df.op_pc = exit_pc;
+        df.pc = g_jitr_deopt_caller_next_pc;
+        const size_t lc = std::max<size_t>(t->max_locals, need + 2);
+        df.locals.assign(lc, Value{});
+        for (unsigned k = 0; k < entry->locals; ++k) {
+            Value v; v.i = callee_slots[2 + 2 * k]; v.ref = callee_slots[3 + 2 * k];
+            df.locals[k] = v;
+        }
+        df.stack.resize(size_t(bd));
+        const int32_t* const st = callee_slots + 2 + 2 * entry->locals;
+        const uint64_t lmask = (entry->has_long && exit_pc >= 0 && size_t(exit_pc) < entry->long_mask.size())
+            ? entry->long_mask[size_t(exit_pc)] : 0ull;
+        for (unsigned d = 0; d < bd; ++d) {
+            if (lmask & (1ull << d)) {
+                int64_t lv = 0; std::memcpy(&lv, st + 2 * d, 8);
+                df.stack[size_t(d)] = Value::of_l(lv);
+            } else {
+                Value v; v.i = st[2 * d]; v.ref = st[2 * d + 1];
+                df.stack[size_t(d)] = v;
+            }
+        }
+        g_jitr_deopt_frames.push_back(std::move(df));
+        g_jitr_deopt_ops += 1u + uint32_t(done > 0 ? done : 0);
+        g_jitr_deopt_caller_base_depth = base_depth;
+        g_jitr_deopt_caller_next_pc = invoke_pc + invoke_len;
+        return jitr::Bail;
+    }
+    if (exit_pc < 0 || size_t(exit_pc) >= entry->depth.size() || size_t(exit_pc) >= t->code.size() ||
+        done < 0 || uint32_t(done) > dyn_budget - 2u || (done > 0 && entry->depth[size_t(exit_pc)] < 0)) {
+        if (jitr::bad_exit_must_fail(!entry->writes, done)) {
+            ++g_jit_region_stats.stale_fatal;
+            jitstale_log("region", "bad_exit", t, 0, exit_pc, done, entry->exe.id, entry->exe.id, "fail_vm_side_effects", true);
+            die("jit method_jit bad_exit after side effects in " + VMS_CL(g_classes)[t->class_id].name + "." + t->name + t->desc +
+                " exit_pc=" + std::to_string(exit_pc) + " done=" + std::to_string(done));
+        }
+        entry->stale = true; entry->fresh_page = true; t->method_jit_entry = nullptr;
+        return jitr::Bail;
+    }
+    const uint8_t exit_op = t->code[size_t(exit_pc)];
+    const bool is_void = !t->desc.empty() && t->desc.back() == 'V';
+    const int edepth = entry->depth[size_t(exit_pc)];
+    if (is_void && exit_op == 177) {
+        g_jitr_rt.last_ic_ops = uint32_t(done) + 2u;
+        ++g_jit_region_stats.method_jit_calls;
+        return 0;
+    }
+    if (!is_void && (exit_op == 172 || exit_op == 174 || exit_op == 176) && edepth >= 1 &&
+        (!entry->has_long || size_t(exit_pc) >= entry->long_mask.size() ||
+         (entry->long_mask[size_t(exit_pc)] & (1ull << (edepth - 1))) == 0)) {
+        const int32_t* const st = callee_slots + 2 + 2 * entry->locals;
+        const int32_t ri = st[2 * (edepth - 1)], rr = st[2 * (edepth - 1) + 1];
+        if (rr >= 0) {
+            g_jitr_rt.last_ic_ops = uint32_t(done) + 2u;
+            ++g_jit_region_stats.method_jit_calls;
+            return jitr::pack(ri, rr);
+        }
+    }
+    if (done == 0) return jitr::Bail;
+    // Callee executed >=1 ops (potentially with side effects) and exited mid-method:
+    // materialize callee Frame so the interpreter resumes cleanly at exit_pc.
+    JitrDeoptFrame df;
+    df.method = t;
+    df.pc = exit_pc;
+    df.op_pc = callee_slots[0];
+    const size_t lc = std::max<size_t>(t->max_locals, need + 2);
+    df.locals.assign(lc, Value{});
+    for (unsigned k = 0; k < entry->locals; ++k) {
+        Value v; v.i = callee_slots[2 + 2 * k]; v.ref = callee_slots[3 + 2 * k];
+        df.locals[k] = v;
+    }
+    df.stack.resize(size_t(edepth));
+    const int32_t* const st = callee_slots + 2 + 2 * entry->locals;
+    const uint64_t lmask = (entry->has_long && size_t(exit_pc) < entry->long_mask.size())
+        ? entry->long_mask[size_t(exit_pc)] : 0ull;
+    for (int d = 0; d < edepth; ++d) {
+        if (lmask & (1ull << d)) {
+            int64_t lv = 0; std::memcpy(&lv, st + 2 * d, 8);
+            df.stack[size_t(d)] = Value::of_l(lv);
+        } else {
+            Value v; v.i = st[2 * d]; v.ref = st[2 * d + 1];
+            df.stack[size_t(d)] = v;
+        }
+    }
+    g_jitr_deopt_frames.clear();
+    g_jitr_deopt_frames.push_back(std::move(df));
+    g_jitr_deopt_pending = true;
+    g_jitr_deopt_ops = 1u + uint32_t(done);
+    g_jitr_deopt_caller_base_depth = base_depth;
+    g_jitr_deopt_caller_next_pc = invoke_pc + invoke_len;
+    ++g_jit_region_stats.method_jit_deopts;
+    if (!entry->stale && entry->recompiles < 5 && size_t(exit_pc) < entry->ic_kind.size() &&
+        entry->ic_kind[size_t(exit_pc)] == 0 && (exit_op >= 182 && exit_op <= 185) &&
+        jitr_ic_for(t, exit_pc).kind != jitr::IC_NONE) {
+        entry->stale = true;
+        t->method_jit_entry = nullptr;
+    }
+    return jitr::Bail;
+#endif
+}
 static int jvm_op_length(const std::vector<uint8_t>& c, size_t pc) {
     static const int8_t len[256] = {
         1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 2,3,2,3,3,2,2,2,2,2,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,2,2,2,2,2,1,1,1,1,1,
@@ -1218,13 +2263,13 @@ static int jvm_op_length(const std::vector<uint8_t>& c, size_t pc) {
 // Wait loops are never compiled: every pc inside a loop (backward-branch range) that calls a clock / yield / sleep /
 // wait is banned, and methods with poll/time-gate patterns are banned entirely.
 static void jit_region_scan(const Method* m, JitRegionMethod& rm) {
-    rm.scanned = true; rm.banned.assign(m->code.size(), 0); rm.dead.assign(m->code.size(), 0);
+    rm.scanned = true; rm.has_waits = false; rm.banned.assign(m->code.size(), 0); rm.dead.assign(m->code.size(), 0);
     rm.loop_headers.assign(m->code.size(), 0);
-    if (!m->time_gates.empty()) { std::fill(rm.banned.begin(), rm.banned.end(), 1); return; }
+    if (!m->time_gates.empty()) { rm.has_waits = true; std::fill(rm.banned.begin(), rm.banned.end(), 1); return; }
     const Class& owner = VMS_CL(g_classes)[m->class_id]; const auto& c = m->code;
     std::vector<int> waits;
     for (size_t pc = 0; pc < c.size(); ) {
-        const int op = c[pc]; const int len = jvm_op_length(c, pc); if (len <= 0 || size_t(len) > c.size()-pc) { std::fill(rm.banned.begin(), rm.banned.end(), 1); return; }
+        const int op = c[pc]; const int len = jvm_op_length(c, pc); if (len <= 0 || size_t(len) > c.size()-pc) { rm.has_waits = true; std::fill(rm.banned.begin(), rm.banned.end(), 1); return; }
         auto backward = [&](int64_t target) { if (target >= 0 && uint64_t(target) <= pc) rm.loop_headers[size_t(target)] = 1; };
         if ((op >= 153 && op <= 168) || op == 198 || op == 199) backward(int64_t(pc) + jitr::s16(c.data()+pc+1));
         else if (op == 200 || op == 201) backward(int64_t(pc) + jitr::s32(c.data()+pc+1));
@@ -1238,11 +2283,15 @@ static void jit_region_scan(const Method* m, JitRegionMethod& rm) {
                 waits.push_back(int(pc)); }
         pc += size_t(len);
     }
+    rm.has_waits = !waits.empty();
     if (waits.empty()) return;
     for (size_t pc = 0; pc < c.size(); ) {
         const int op = c[pc]; const int len = jvm_op_length(c, pc); if (len <= 0) break;
         if (((op >= 153 && op <= 168) || op == 198 || op == 199) && pc + 2 < c.size()) {
             const int t = int(pc) + int(int16_t((c[pc + 1] << 8) | c[pc + 2]));
+            if (t >= 0 && size_t(t) <= pc) for (int w : waits) if (w >= t && size_t(w) <= pc) { for (size_t q = size_t(t); q <= pc; ++q) rm.banned[q] = 1; break; }
+        } else if ((op == 200 || op == 201) && pc + 4 < c.size()) {
+            const int t = int(pc) + jitr::s32(c.data() + pc + 1);
             if (t >= 0 && size_t(t) <= pc) for (int w : waits) if (w >= t && size_t(w) <= pc) { for (size_t q = size_t(t); q <= pc; ++q) rm.banned[q] = 1; break; }
         }
         pc += size_t(len);
@@ -1341,33 +2390,38 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
     auto& slot = g_jitr_dispatch[bucket % g_jitr_dispatch.size()];
     const bool cached = slot.method == m && slot.pc == fr.pc && slot.entry &&
                         (slot.entry_offset == 0 ||
-                         (slot.entry->state == 1 && !slot.entry->stale && slot.entry->exe.id == slot.entry_id));
+                         (slot.entry->state == 1 && !slot.entry->stale && slot.entry->exe.id == slot.entry_id &&
+                          size_t(fr.pc) < slot.entry->depth.size() && slot.entry->depth[size_t(fr.pc)] == int(fr.stack.size())));
+    const bool fast_hit = cached && slot.entry->state == 1 && !slot.entry->stale &&
+                          !slot.entry->resource_wait && slot.entry->overlap_id == 0 &&
+                          (slot.entry_offset != 0 || size_t(slot.entry->entry_depth) == fr.stack.size());
     if (!cached && m != g_jit_region_last_m) {
         g_jit_region_last = &g_jit_regions[m];
         g_jit_region_last_m = m;
     }
     auto& rm = *(cached ? slot.owner : g_jit_region_last);
-    if (!rm.scanned) jit_region_scan(m, rm);
-    if (rm.banned[size_t(fr.pc)] || rm.dead[size_t(fr.pc)]) { jitr_mark_skip(m, fr.pc); ++g_jit_region_stats.skip_marked; return 0; }
-    eng.refresh_admission();
-    const bool region_limit=g_jit_region_stats.resident>=JitRegionMax||g_jit_region_stats.bytes>=JitRegionMaxBytes;
-    const bool budget_full = eng.admission_closed || region_limit;
     JitRegionEntry* entry = cached ? slot.entry : nullptr;
     uint32_t entry_offset = cached ? slot.entry_offset : 0;
-    if (!cached) {
-        // Multi-entry region reuse: if an already-compiled healthy region of this method covers fr.pc
-        // at the exact same operand stack depth, jump straight to its compiled label instead of compiling a duplicate.
-        auto own_it = rm.at.find(fr.pc);
-        if (own_it != rm.at.end() && own_it->second.state == 1) {
-            entry = &own_it->second;
-            entry_offset = 0;
-        } else {
-            if (jit236::code_pool_stats().used_bytes >= 64 * 1024) {
+    if (!fast_hit) {
+        if (!rm.scanned) jit_region_scan(m, rm);
+        if (rm.banned[size_t(fr.pc)] || rm.dead[size_t(fr.pc)]) { jitr_mark_skip(m, fr.pc); ++g_jit_region_stats.skip_marked; return 0; }
+        eng.refresh_admission();
+        const bool region_limit=g_jit_region_stats.resident>=JitRegionMax||g_jit_region_stats.bytes>=JitRegionMaxBytes;
+        const bool budget_full = eng.admission_closed || region_limit;
+        if (!cached) {
+            // Multi-entry region reuse: if an already-compiled healthy region of this method covers fr.pc
+            // at the exact same operand stack depth, jump straight to its compiled label instead of compiling a duplicate.
+            auto own_it = rm.at.find(fr.pc);
+            if (own_it != rm.at.end() && own_it->second.state == 1) {
+                entry = &own_it->second;
+                entry_offset = 0;
+            } else {
                 for (int epc : rm.compiled_entries) {
                     auto oit = rm.at.find(epc);
                     if (oit == rm.at.end()) continue;
                     auto& cand = oit->second;
                     if (cand.state != 1 || cand.stale || cand.fresh_page || !cand.exe.id || !cand.exe.executable()) continue;
+                    if (cand.has_long && (size_t(fr.pc) >= cand.long_mask.size() || cand.long_mask[size_t(fr.pc)] != 0)) continue;
                     if (size_t(fr.pc) < cand.depth.size() && cand.depth[size_t(fr.pc)] == int(fr.stack.size()) &&
                         size_t(fr.pc) < cand.pc_offset.size() && cand.pc_offset[size_t(fr.pc)] != 0 &&
                         cand.pc_offset[size_t(fr.pc)] < cand.exe.size) {
@@ -1376,20 +2430,20 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
                         break;
                     }
                 }
+                if (!entry) {
+                    if (own_it != rm.at.end()) entry = &own_it->second;
+                    else if (!budget_full) entry = &rm.at[fr.pc];
+                }
             }
-            if (!entry) {
-                if (own_it != rm.at.end()) entry = &own_it->second;
-                else if (!budget_full) entry = &rm.at[fr.pc];
-            }
+            if (entry) slot = {m, fr.pc, &rm, entry, entry_offset, entry_offset ? entry->exe.id : 0u};
         }
-        if (entry) slot = {m, fr.pc, &rm, entry, entry_offset, entry_offset ? entry->exe.id : 0u};
-    }
-    if (budget_full && (!entry || entry->state != 1)) {
-        if(eng.resource_paused()&&!region_limit)jitr_mark_resource_skip(m,fr.pc);else jitr_mark_skip(m,fr.pc);
-        ++g_jit_region_stats.full_skipped; return 0;
+        if (budget_full && (!entry || entry->state != 1)) {
+            if(eng.resource_paused()&&!region_limit)jitr_mark_resource_skip(m,fr.pc);else jitr_mark_skip(m,fr.pc);
+            ++g_jit_region_stats.full_skipped; return 0;
+        }
     }
     auto& e = *entry;
-    if(entry_offset==0) {
+    if(!fast_hit && entry_offset==0) {
         if(e.resource_wait&&!eng.admission_closed&&e.resource_generation!=eng.admission_generation()) {
             e.resource_wait=false;e.state=0;e.hits=JitRegionHot-1;
         }
@@ -1407,25 +2461,56 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
             ++g_jit_region_stats.overlap_reopened;
             e.overlap_id = 0; e.overlap_owner = -1; e.hits = JitRegionHot-1;
         }
-        if (e.state == 1 && e.stale && e.recompiles < 3 && !eng.admission_closed) { e.state = 0; e.stale = false; ++e.recompiles; e.hits = JitRegionHot - 1; ++g_jit_region_t3.recompiles; }
+        if (e.state == 1 && e.stale && e.recompiles < 5 && !eng.admission_closed) {
+            if (m->method_jit_entry == &e) m->method_jit_entry = nullptr;
+            e.state = 0; e.stale = false; ++e.recompiles; e.hits = JitRegionHot - 1;
+            e.runs = 0; e.run_ops = 0; e.zero_runs = 0; e.maj_pc = -1; e.maj_cnt = 0; e.inv_exits = 0;
+            ++g_jit_region_t3.recompiles;
+        }
     }
     if (e.state == 0) {
         if (++e.hits < JitRegionHot) return 0;
         e.state = 2;
         const size_t old_bytes=e.exe.size;
         if ((!old_bytes && g_jit_region_stats.resident >= JitRegionMax) || g_jit_region_stats.bytes-old_bytes >= JitRegionMaxBytes) { ++g_jit_region_stats.rejected; return 0; }
-        const auto& cp = VMS_CL(g_classes)[m->class_id].cp; std::vector<jit236::Constant> consts(cp.size());
-        for (size_t i = 0; i < cp.size(); ++i) if (cp[i].tag == 3 || cp[i].tag == 4) consts[i] = {true, int32_t(cp[i].a)};
+        const auto& cp = VMS_CL(g_classes)[m->class_id].cp;
+        const bool enable_long = !r4::state.active && jitr_init_layout() != nullptr;
+        const bool allow_lcmp = enable_long && !rm.has_waits && m->name != "run" && m->name != "paint" && !jitr_method_has_pacing_meta(m);
+        std::vector<jit236::Constant> consts(cp.size());
+        std::vector<int64_t> long_consts(cp.size(), 0);
+        std::vector<uint8_t> long_const_valid(cp.size(), 0);
+        const auto& lit_cache = VMS_CL(g_literal_cache);
+        const bool lit_ready = !r4::state.active && lit_cache.epoch == resver::g_epoch && lit_cache.roots > 0;
+        for (size_t i = 0; i < cp.size(); ++i) {
+            if (cp[i].tag == 3 || cp[i].tag == 4) consts[i] = {true, int32_t(cp[i].a), false};
+            else if (enable_long && cp[i].tag == 5) { long_consts[i] = cp[i].l; long_const_valid[i] = 1; }
+            else if (lit_ready && cp[i].tag == 8) {
+                const size_t u = size_t(cp[i].a);
+                if (u < cp.size() && cp[u].tag == 1) {
+                    auto lit = lit_cache.refs.find(cp[u].utf);
+                    if (lit != lit_cache.refs.end() && lit->second > 0 && size_t(lit->second) < VMS_HEAP(g_heap).size() &&
+                        VMS_HEAP(g_heap)[size_t(lit->second)].cls >= 0)
+                        consts[i] = {false, lit->second, true};
+                }
+            }
+        }
         std::vector<int> fslot(m->code.size(), -1);
+        std::vector<int> long_fslot(m->code.size(), -1);
         std::vector<int> pfslot(m->code.size(), -1);
         std::vector<jitr::StaticSite> statics(m->code.size());
+        std::vector<jitr::StaticSite> long_statics(m->code.size());
         std::vector<jitr::StaticSite> putstatics(m->code.size());
         std::vector<jitr::IntScratchSite> iscratches(m->code.size());
         for (size_t pc = 0; pc < m->quick.size() && pc < m->code.size(); ++pc) { const auto& q = m->quick[pc];
-            if (m->code[pc] == 178 && q.kind == 1 && q.a >= 0 && size_t(q.a) < VMS_CL(g_classes).size() && q.b >= 0) {
-                auto& sc = VMS_CL(g_classes)[size_t(q.a)];
-                void* sptr = (sc.init_state == 2 && size_t(q.b) < sc.statics.size()) ? static_cast<void*>(&sc.statics[size_t(q.b)]) : nullptr;
-                statics[pc] = {q.a, q.b, sptr};
+            if (m->code[pc] == 178 && q.kind == 1 && q.a >= 0 && size_t(q.a) < VMS_CL(g_classes).size() && q.b >= 0 && pc + 2 < m->code.size()) {
+                std::string fc, fn, fd;
+                resolve_member(VMS_CL(g_classes)[m->class_id], (m->code[pc + 1] << 8) | m->code[pc + 2], fc, fn, fd);
+                if (!fd.empty() && fd[0] != 'D') {
+                    auto& sc = VMS_CL(g_classes)[size_t(q.a)];
+                    void* sptr = (sc.init_state == 2 && size_t(q.b) < sc.statics.size()) ? static_cast<void*>(&sc.statics[size_t(q.b)]) : nullptr;
+                    if (fd[0] == 'J') { if (enable_long && sptr) long_statics[pc] = {q.a, q.b, sptr}; }
+                    else statics[pc] = {q.a, q.b, sptr};
+                }
             }
             if (m->code[pc] == 179 && q.kind == 1 && q.a >= 0 && size_t(q.a) < VMS_CL(g_classes).size() && q.b >= 0 && pc + 2 < m->code.size()) {
                 std::string fc, fn, fd;
@@ -1436,7 +2521,14 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
                     putstatics[pc] = {q.a, q.b, sptr};
                 }
             }
-            if (m->code[pc] == 180 && q.kind == 1 && q.a >= 0 && size_t(q.a) < VMS_CL(g_classes).size() && q.b >= 0) fslot[pc] = q.b;
+            if (m->code[pc] == 180 && q.kind == 1 && q.a >= 0 && size_t(q.a) < VMS_CL(g_classes).size() && q.b >= 0 && pc + 2 < m->code.size()) {
+                std::string fc, fn, fd;
+                resolve_member(VMS_CL(g_classes)[m->class_id], (m->code[pc + 1] << 8) | m->code[pc + 2], fc, fn, fd);
+                if (!fd.empty() && fd[0] != 'D') {
+                    if (fd[0] == 'J') { if (enable_long) long_fslot[pc] = q.b; }
+                    else fslot[pc] = q.b;
+                }
+            }
             if (m->code[pc] == 181 && q.kind == 1 && q.a >= 0 && size_t(q.a) < VMS_CL(g_classes).size() && q.b >= 0 && pc + 2 < m->code.size() &&
                 (!VMS_EXEC(g_exec_ctx).paint_schedule_owner || pc != 63)) {
                 std::string fc, fn, fd;
@@ -1445,8 +2537,49 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
             }
         }
         std::vector<jitr::IcSite> ics(m->code.size()); std::vector<int> casts(m->code.size(), -1);
+        std::vector<int> anews(m->code.size(), -1);
+        std::vector<int> newobjs(m->code.size(), -1);
+        const bool allow_alloc_jit = !r4::state.active && !VMS_EXEC(g_execution_profile).enabled;
+        int thread_cls_id = -1;
+        if (allow_alloc_jit) {
+            auto tit = VMS_CL(g_class_index).find("java/lang/Thread");
+            if (tit != VMS_CL(g_class_index).end()) thread_cls_id = tit->second;
+        }
         for (size_t pc = 0; pc < m->code.size(); ) { const int op = m->code[pc]; const int len = jvm_op_length(m->code, pc); if (len <= 0) break;
             if (op >= 182 && op <= 185 && pc + 2 < m->code.size()) { ics[pc] = jitr_ic_for(m, int(pc)); if (ics[pc].kind) ++g_jit_region_t3.ic_sites; }
+            if (op == 187 && allow_alloc_jit && pc + 2 < m->code.size()) {
+                const size_t index = (m->code[pc+1] << 8) | m->code[pc+2];
+                if (index < cp.size() && cp[index].tag == 7) {
+                    const size_t name = size_t(cp[index].a);
+                    if (name < cp.size() && cp[name].tag == 1 && !cp[name].utf.empty() && cp[name].utf[0] != '[') {
+                        auto cit = VMS_CL(g_class_index).find(cp[name].utf);
+                        if (cit != VMS_CL(g_class_index).end() && cit->second >= 0 && size_t(cit->second) < VMS_CL(g_classes).size()) {
+                            const Class& tc = VMS_CL(g_classes)[size_t(cit->second)];
+                            const bool is_thr = (thread_cls_id >= 0 && (cit->second == thread_cls_id || class_assignable(cit->second, thread_cls_id)));
+                            if (tc.init_state == 2 && !(tc.flags & (0x0200 | 0x0400)) && !is_thr) newobjs[pc] = cit->second;
+                        }
+                    }
+                }
+            }
+            if (op == 189 && allow_alloc_jit && pc + 2 < m->code.size()) {
+                const size_t index = (m->code[pc+1] << 8) | m->code[pc+2];
+                if (index < cp.size() && cp[index].tag == 7) {
+                    const size_t name = size_t(cp[index].a);
+                    if (name < cp.size() && cp[name].tag == 1 && !cp[name].utf.empty()) {
+                        const std::string& raw = cp[name].utf;
+                        const std::string desc = raw[0] == '[' ? "[" + raw : "[L" + raw + ";";
+                        int found_idx = -1;
+                        for (size_t di = 0; di < g_jitr_anew_descs.size(); ++di) {
+                            if (g_jitr_anew_descs[di] == desc) { found_idx = int(di); break; }
+                        }
+                        if (found_idx < 0 && g_jitr_anew_descs.size() < 256) {
+                            found_idx = int(g_jitr_anew_descs.size());
+                            g_jitr_anew_descs.push_back(desc);
+                        }
+                        anews[pc] = found_idx;
+                    }
+                }
+            }
             if ((op == 192 || op == 193) && pc + 2 < m->code.size()) {
                 const size_t index = (m->code[pc+1] << 8) | m->code[pc+2];
                 if (index < cp.size() && cp[index].tag == 7) {
@@ -1473,6 +2606,11 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
         jitr::Spec s; s.code = m->code.data(); s.size = m->code.size(); s.entry = fr.pc; s.max_locals = m->max_locals; s.max_stack = m->max_stack; s.constants = &consts; s.field_slot = &fslot;
         s.entry_depth = unsigned(e.entry_depth); s.ic = &ics; s.cast_site = &casts; s.int_array_stores = true; s.static_site = &statics;
         s.putfield_slot = &pfslot; s.int_scratch = &iscratches; s.putstatic_site = &putstatics; s.object_array_stores = true;
+        s.anewarray_site = allow_alloc_jit ? &anews : nullptr; s.newarray_enable = allow_alloc_jit;
+        s.newobj_site = allow_alloc_jit ? &newobjs : nullptr;
+        s.long_ops = enable_long; s.allow_lcmp = allow_lcmp;
+        s.long_constants = &long_consts; s.long_const_valid = &long_const_valid;
+        s.long_field_slot = &long_fslot; s.long_static_site = &long_statics;
         jitr::Region r;
         bool ok = jitr::build(s, r);
         if (ok) for (const auto& n : r.ins) if (n.kind == jitr::K_OP && rm.banned[size_t(n.pc)]) { ok = false; ++g_jit_region_stats.banned_wait; break; }
@@ -1489,8 +2627,9 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
                 jitr_h_icreadleaf, jitr_h_icreadleaf_args, jitr_h_icvector_read,
                 jitr_h_putfield, jitr_h_int_scratch, jitr_h_static_leaf, jitr_h_static_gfx, jitr_h_icsetter,
                 jitr_h_fastore, jitr_h_m3g_native,
-                jitr_h_putstatic, jitr_h_aastore, jitr_h_static_readleaf, jitr_h_early_void_leaf,
-                &g_jitr_rt, jitr_init_layout()
+                jitr_h_putstatic, jitr_h_aastore, jitr_h_static_readleaf, jitr_h_early_void_leaf, jitr_h_anewarray, jitr_h_icwriteleaf, jitr_h_newobj,
+                &g_jitr_rt, jitr_init_layout(),
+                jitr_h_method_jit
             };
             std::vector<std::pair<int,int>> added_casts;
             for (auto& op : r.ins) if (op.kind == jitr::K_OP && (op.op == 192 || op.op == 193)) {
@@ -1532,21 +2671,48 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
         }
         if (!ok) { ++g_jit_region_stats.rejected; return 0; }
         e.writes = !jitr::region_pure(r);
+        e.needs_monitors = false;
+        e.has_ic = false;
+        e.has_return_exit = false;
+        e.has_long = r.has_long;
+        e.has_lcmp = r.has_lcmp;
+        e.long_mask = std::move(r.long_mask);
+        e.zero_runs = 0;
+        for (const auto& op : r.ins) {
+            if (op.kind == jitr::K_OP) {
+                if (op.op >= jitr::OP_IC) e.has_ic = true;
+                if (op.op == jitr::OP_IC + jitr::IC_VECTOR_READ || op.op == jitr::OP_IC + jitr::IC_VECTOR_WRAP)
+                    e.needs_monitors = true;
+            } else if (op.kind == jitr::K_EXIT) {
+                if (op.op == 172 || op.op == 174 || op.op == 176 || op.op == 177) e.has_return_exit = true;
+            }
+        }
         e.install_layout(r); e.overlap_bailed = false;
         e.overlap_runs = 0; e.overlap_ops = 0; e.overlap_progress_id = 0;
         e.pc_offset = std::move(pc_offsets);
-        e.stored = std::move(r.stored); e.ic_kind.assign(m->code.size(), 0); for (size_t q = 0; q < ics.size(); ++q) e.ic_kind[q] = ics[q].kind; e.locals = r.locals; e.state = 1;
+        e.stored = std::move(r.stored);
+        e.ic_kind.assign(m->code.size(), 0);
+        e.ic_cls.assign(m->code.size(), -1);
+        for (size_t q = 0; q < ics.size(); ++q) { e.ic_kind[q] = ics[q].kind; e.ic_cls[q] = ics[q].cls; }
+        e.locals = r.locals; e.state = 1;
+        if (fr.pc == 0 && jitr_method_jit_eligible(m, rm, e)) {
+            m->method_jit_entry = &e;
+            m->method_jit_epoch = g_jit_region_epoch;
+        } else if (m->method_jit_entry == &e) {
+            m->method_jit_entry = nullptr;
+        }
         if (std::find(rm.compiled_entries.begin(), rm.compiled_entries.end(), fr.pc) == rm.compiled_entries.end())
             rm.compiled_entries.push_back(fr.pc);
         ++g_jit_region_stats.compiled; ++g_jit_region_stats.resident; g_jit_region_stats.bytes += e.exe.size;
     }
+    if (e.has_lcmp && jitr_lcmp_runtime_blocked(m)) return 0;
     // Skip copying locals/stack and entering JIT when remaining budget cannot execute even the entry op/IC.
     const unsigned min_cost = jitr_overlap_cost(e, fr.pc);
     if (min_cost && unsigned(budget) < min_cost) return 0;
     if (fr.locals.size() < e.locals) { if (!entry_offset) e.overlap_bailed = true; return 0; }
     for (uint8_t k : e.out_list) if (fr.locals[k].is_long || fr.locals[k].l != 0) { if (!entry_offset) e.overlap_bailed = true; return 0; }
     heap_raw_ensure();
-    monitors_fast_sync();
+    if (e.needs_monitors) monitors_fast_sync();
     static thread_local std::vector<int32_t> slots; const size_t need = 2 + 2 * (size_t(e.locals) + m->max_stack + 1); if (slots.size() < need) slots.resize(need);
     int32_t* const sp_slots = slots.data();
     const Value* const loc_ptr = fr.locals.data();
@@ -1555,12 +2721,10 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
     const Value* const st_in = fr.stack.data();
     int32_t* const st_slots = sp_slots + 2 + 2 * e.locals;
     for (size_t d = 0; d < entry_sd; ++d) { st_slots[2 * d] = st_in[d].i; st_slots[2 * d + 1] = st_in[d].ref; }
-    g_jitr_slots = sp_slots; g_jitr_locals = e.locals; g_jitr_frame = &fr;
-    if (!e.exe.executable()) { g_jitr_slots = nullptr; g_jitr_frame = nullptr; return 0; }
+    g_jitr_slots = sp_slots; g_jitr_locals = e.locals; g_jitr_frame = &fr; g_jitr_method = m;
+    if (!e.exe.executable()) { g_jitr_slots = nullptr; g_jitr_frame = nullptr; g_jitr_method = nullptr; return 0; }
     g_jitr_rt.heap_data = reinterpret_cast<const void* const*>(g_heap_raw.data());
     g_jitr_rt.heap_size = g_heap_raw.size();
-    g_jitr_rt.resver_clock = &resver::g_clock;
-    g_jitr_rt.resver_array_content = &resver::g_stats.array_content;
     g_jitr_rt.entry_target = entry_offset ? (reinterpret_cast<const uint8_t*>(e.exe.fn) + entry_offset) : nullptr;
     g_jitr_rt.current_ctx = &current_context();
     g_jitr_rt.cast_sites_base = g_jitr_casts.data();
@@ -1570,8 +2734,70 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
     uint64_t rc;
     {jit236::CodeCall active; rc = reinterpret_cast<jitr::Fn>(e.exe.fn)(sp_slots, uint32_t(budget));}
     g_jitr_rt.entry_target = nullptr;
-    g_jitr_slots = nullptr; g_jitr_frame = nullptr;
+    g_jitr_slots = nullptr; g_jitr_frame = nullptr; g_jitr_method = nullptr;
+    if (!g_pending_read_leaf_compiles.empty()) jitr_drain_pending_read_leaves();
+    if (g_jitr_deopt_pending) {
+        g_jitr_deopt_pending = false;
+        const uint32_t deopt_ops = g_jitr_deopt_ops;
+        const unsigned bd = g_jitr_deopt_caller_base_depth;
+        const int next_pc = g_jitr_deopt_caller_next_pc;
+        std::vector<JitrDeoptFrame> pending_frames;
+        pending_frames.swap(g_jitr_deopt_frames);
+        g_jitr_deopt_ops = 0;
+        g_jitr_deopt_caller_base_depth = 0;
+        g_jitr_deopt_caller_next_pc = 0;
+        const int exit_pc = int(uint32_t(rc));
+        const int done = int(rc >> 32);
+        Value* const loc_out = fr.locals.data();
+        for (uint8_t k : e.out_list) {
+            Value v; v.i = sp_slots[2 + 2 * unsigned(k)]; v.ref = sp_slots[3 + 2 * unsigned(k)];
+            loc_out[k] = v;
+        }
+        if (entry_sd > 0) ++g_jit_region_t3.stack_entries;
+        fr.stack.resize(size_t(bd));
+        Value* const st_out = fr.stack.data();
+        const uint64_t lmask = (e.has_long && exit_pc >= 0 && size_t(exit_pc) < e.long_mask.size()) ? e.long_mask[size_t(exit_pc)] : 0ull;
+        for (unsigned d = 0; d < bd; ++d) {
+            if (lmask & (1ull << d)) {
+                int64_t lv = 0; std::memcpy(&lv, st_slots + 2 * d, 8);
+                st_out[d] = Value::of_l(lv);
+            } else {
+                Value v; v.i = st_slots[2 * d]; v.ref = st_slots[2 * d + 1];
+                st_out[d] = v;
+            }
+        }
+        fr.op_pc = exit_pc;
+        fr.pc = next_pc;
+        if (auto* active_st = VMS_EXEC(g_active_stack)) {
+            for (auto it = pending_frames.rbegin(); it != pending_frames.rend(); ++it) {
+                const auto& df = *it;
+                active_st->emplace_back();
+                Frame& nf = active_st->back();
+                nf.method = df.method;
+                nf.pc = df.pc;
+                nf.op_pc = df.op_pc;
+                nf.entry_checked = true;
+#if J2ME_OPT_FRAME_POOL
+                VMS_HEAP(g_frame_buffer_pool).acquire(nf.locals, df.locals.size());
+                VMS_HEAP(g_frame_buffer_pool).acquire(nf.stack, std::max<size_t>(df.stack.size(), df.method->max_stack > 0 ? size_t(df.method->max_stack) : 8u));
+#else
+                if (df.method->max_stack > int(Frame::ValueVec::inline_capacity()))
+                    nf.stack.reserve(size_t(df.method->max_stack));
+#endif
+                nf.locals.assign(df.locals.begin(), df.locals.end());
+                nf.stack.assign(df.stack.begin(), df.stack.end());
+            }
+        }
+        const int total_ops = std::max(1, (done > 0 ? done : 0) + int(deopt_ops));
+        g_jitr_last_exit.m = m; g_jitr_last_exit.exit_pc = exit_pc; g_jitr_last_exit.exit_depth = int(bd);
+        g_jitr_last_exit.entry_depth = int(entry_sd); g_jitr_last_exit.done = total_ops;
+        ++g_jit_region_stats.entries;
+        g_jit_region_stats.ops += uint64_t(total_ops);
+        eng.stats.ops += uint64_t(total_ops);
+        return total_ops;
+    }
     auto remove_compiled = [&]() {
+        if (m->method_jit_entry == &e) m->method_jit_entry = nullptr;
         e.pc_offset.clear();
         for (auto it = rm.compiled_entries.begin(); it != rm.compiled_entries.end(); ) {
             auto ait = rm.at.find(*it);
@@ -1584,7 +2810,7 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
         ++e.stale_events; if (std::strcmp(reason, "id_mismatch") == 0) ++g_jit_region_stats.stale_id; else ++g_jit_region_stats.stale_exit;
         jitstale_log("region", reason, m, fr.pc, xpc, xdone, e.exe.id, got, "interpret_and_recompile_fresh_page");
         g_jit_region_stats.bytes -= e.exe.size; --g_jit_region_stats.resident; e.exe.close(); remove_compiled();
-        e.state = 0; e.hits = JitRegionHot - 1; e.fresh_page = true; e.runs = 0; e.run_ops = 0; e.maj_pc = -1; e.maj_cnt = 0; e.inv_exits = 0;
+        e.state = 0; e.hits = JitRegionHot - 1; e.fresh_page = true; e.runs = 0; e.run_ops = 0; e.zero_runs = 0; e.maj_pc = -1; e.maj_cnt = 0; e.inv_exits = 0;
         ++g_jit_region_stats.stale_recompiles;
         return 0; };
     if (jitr::stale_result(rc)) return stale_recompile("id_mismatch", -1, 0, uint32_t(rc));
@@ -1613,40 +2839,116 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
     ++g_jit_region_stats.entries;
     if (!entry_offset) {
         ++e.runs; e.run_ops += uint64_t(done > 0 ? done : 0);
+        if (done <= 0) ++e.zero_runs;
         if (e.runs <= 256) {
             if (exit_pc == e.maj_pc) ++e.maj_cnt; else if (e.maj_cnt == 0) { e.maj_pc = exit_pc; e.maj_cnt = 1; } else --e.maj_cnt;
             if (size_t(exit_pc) < m->code.size() && size_t(exit_pc) < e.ic_kind.size() && !e.ic_kind[size_t(exit_pc)]) {
                 const int xo = m->code[size_t(exit_pc)]; if (xo >= 182 && xo <= 185) ++e.inv_exits; } }
         if (e.runs == 256) {
-            if (e.run_ops < 8u * 256u) { e.state = 2; rm.dead[size_t(fr.pc)] = 1; jitr_mark_skip(m, fr.pc); ++g_jit_region_stats.retired_short; }
-            else if (!e.stale && e.inv_exits >= 192u && e.maj_pc >= 0 && size_t(e.maj_pc) < m->code.size() && m->code[size_t(e.maj_pc)] >= 182 && m->code[size_t(e.maj_pc)] <= 185 &&
-                     e.run_ops < uint64_t(JitRegionInvokeRetireOps) * 256u) {
-                e.state = 2; rm.dead[size_t(fr.pc)] = 1; jitr_mark_skip(m, fr.pc); ++g_jit_region_stats.retired_invoke; } }
+            if (e.zero_runs >= 128u) {
+                if (!e.stale && e.recompiles < 5 && !eng.admission_closed &&
+                    e.maj_pc >= 0 && size_t(e.maj_pc) < e.ic_kind.size() && e.ic_kind[size_t(e.maj_pc)] != 0 &&
+                    size_t(e.maj_pc) < e.ic_cls.size() && e.ic_cls[size_t(e.maj_pc)] >= 0 &&
+                    (e.ic_cls[size_t(e.maj_pc)] >> 16) == 0 && jitr_poly_has_pair(m, e.maj_pc)) {
+                    e.stale = true;
+                    if (m->method_jit_entry == &e) m->method_jit_entry = nullptr;
+                    e.runs = 0; e.run_ops = 0; e.zero_runs = 0; e.maj_pc = -1; e.maj_cnt = 0; e.inv_exits = 0;
+                } else {
+                    e.state = 2; rm.dead[size_t(fr.pc)] = 1; jitr_mark_skip(m, fr.pc); ++g_jit_region_stats.retired_short;
+                }
+            } else if (e.run_ops < 2u * 256u || (!e.has_ic && !e.has_return_exit && e.run_ops < 4u * 256u)) {
+                e.state = 2; rm.dead[size_t(fr.pc)] = 1; jitr_mark_skip(m, fr.pc); ++g_jit_region_stats.retired_short;
+            } else if (!e.stale && e.inv_exits >= 192u && e.maj_pc >= 0 && size_t(e.maj_pc) < m->code.size() &&
+                       m->code[size_t(e.maj_pc)] >= 182 && m->code[size_t(e.maj_pc)] <= 185 &&
+                       e.run_ops < uint64_t(JitRegionInvokeRetireOps) * 256u) {
+                if (e.recompiles < 5 && !eng.admission_closed && jitr_ic_for(m, e.maj_pc).kind != jitr::IC_NONE) {
+                    e.stale = true;
+                    if (m->method_jit_entry == &e) m->method_jit_entry = nullptr;
+                    e.runs = 0; e.run_ops = 0; e.zero_runs = 0; e.maj_pc = -1; e.maj_cnt = 0; e.inv_exits = 0;
+                } else {
+                    e.state = 2; rm.dead[size_t(fr.pc)] = 1; jitr_mark_skip(m, fr.pc); ++g_jit_region_stats.retired_invoke;
+                }
+            } }
         if (e.state == 2 && e.exe.size) { g_jit_region_stats.bytes -= e.exe.size; --g_jit_region_stats.resident; e.exe.close(); remove_compiled(); }
     }
-    if (done <= 0) { ++g_jit_region_stats.zero; return 0; }
+    if (done <= 0) {
+        if (!e.stale && e.recompiles < 5 && size_t(exit_pc) < e.ic_kind.size() && e.ic_kind[size_t(exit_pc)] != 0) {
+            if (size_t(exit_pc) < e.ic_cls.size() && e.ic_cls[size_t(exit_pc)] >= 0 &&
+                (e.ic_cls[size_t(exit_pc)] >> 16) == 0 && jitr_poly_has_pair(m, exit_pc)) {
+                e.stale = true;
+                if (m->method_jit_entry == &e) m->method_jit_entry = nullptr;
+            } else if (e.ic_kind[size_t(exit_pc)] == jitr::IC_EARLY_VOID_LEAF &&
+                       jitr_ic_for(m, exit_pc).kind != jitr::IC_EARLY_VOID_LEAF) {
+                e.stale = true;
+                if (m->method_jit_entry == &e) m->method_jit_entry = nullptr;
+            }
+        }
+        ++g_jit_region_stats.zero;
+        return 0;
+    }
     Value* const loc_out = fr.locals.data();
     for (uint8_t k : e.out_list) { Value v; v.i = sp_slots[2 + 2 * unsigned(k)]; v.ref = sp_slots[3 + 2 * unsigned(k)]; loc_out[k] = v; }
     if (entry_sd > 0) ++g_jit_region_t3.stack_entries;
     const int depth = e.depth[size_t(exit_pc)];
     fr.stack.resize(size_t(depth));
     Value* const st_out = fr.stack.data();
-    for (int d = 0; d < depth; ++d) { Value v; v.i = st_slots[2 * d]; v.ref = st_slots[2 * d + 1]; st_out[d] = v; }
+    const uint64_t exit_lmask = (e.has_long && size_t(exit_pc) < e.long_mask.size()) ? e.long_mask[size_t(exit_pc)] : 0ull;
+    for (int d = 0; d < depth; ++d) {
+        if (exit_lmask & (1ull << d)) {
+            int64_t lv = 0; std::memcpy(&lv, st_slots + 2 * d, 8);
+            st_out[d] = Value::of_l(lv);
+        } else {
+            Value v; v.i = st_slots[2 * d]; v.ref = st_slots[2 * d + 1]; st_out[d] = v;
+        }
+    }
     fr.op_pc = sp_slots[0]; fr.pc = exit_pc;
     g_jitr_last_exit.m = m; g_jitr_last_exit.exit_pc = exit_pc; g_jitr_last_exit.exit_depth = depth; g_jitr_last_exit.entry_depth = int(entry_sd); g_jitr_last_exit.done = done;
-    if (!e.stale && e.recompiles < 3 && size_t(exit_pc) < e.ic_kind.size() && !e.ic_kind[size_t(exit_pc)]) {
-        const int xo = m->code[size_t(exit_pc)];
-        if (xo >= 182 && xo <= 185 && jitr_ic_for(m, exit_pc).kind != jitr::IC_NONE) e.stale = true;
-        else if ((xo == 178 || xo == 179 || xo == 180 || xo == 181) && !jitr_overlap_cost(e, exit_pc) &&
-                 size_t(exit_pc) < m->quick.size() && m->quick[size_t(exit_pc)].kind == 1 &&
-                 exit_pc + 2 < int(m->code.size())) {
-            if (xo == 178 || xo == 180) e.stale = true;
-            else if (xo == 179 || (!VMS_EXEC(g_exec_ctx).paint_schedule_owner || exit_pc != 63)) {
+    if (!e.stale && e.recompiles < 5 && size_t(exit_pc) < e.ic_kind.size()) {
+        if (e.ic_kind[size_t(exit_pc)] != 0) {
+            if (size_t(exit_pc) < e.ic_cls.size() && e.ic_cls[size_t(exit_pc)] >= 0 &&
+                (e.ic_cls[size_t(exit_pc)] >> 16) == 0 && jitr_poly_has_pair(m, exit_pc)) {
+                e.stale = true;
+            } else if (e.ic_kind[size_t(exit_pc)] == jitr::IC_EARLY_VOID_LEAF &&
+                       jitr_ic_for(m, exit_pc).kind != jitr::IC_EARLY_VOID_LEAF) {
+                e.stale = true;
+            }
+        } else {
+            const int xo = m->code[size_t(exit_pc)];
+            if (xo >= 182 && xo <= 185 && jitr_ic_for(m, exit_pc).kind != jitr::IC_NONE) e.stale = true;
+            else if ((xo == 18 || xo == 19) && !jitr_overlap_cost(e, exit_pc) && !r4::state.active &&
+                     VMS_CL(g_literal_cache).epoch == resver::g_epoch && VMS_CL(g_literal_cache).roots > 0 &&
+                     size_t(exit_pc + (xo == 18 ? 1 : 2)) < m->code.size()) {
+                const auto& cp = VMS_CL(g_classes)[size_t(m->class_id)].cp;
+                const size_t x = xo == 18 ? m->code[size_t(exit_pc + 1)] : size_t((m->code[size_t(exit_pc + 1)] << 8) | m->code[size_t(exit_pc + 2)]);
+                if (x < cp.size() && cp[x].tag == 8 && size_t(cp[x].a) < cp.size() && cp[size_t(cp[x].a)].tag == 1 &&
+                    VMS_CL(g_literal_cache).refs.count(cp[size_t(cp[x].a)].utf))
+                    e.stale = true;
+            }
+            else if (xo == 187 && !jitr_overlap_cost(e, exit_pc) && !r4::state.active && !VMS_EXEC(g_execution_profile).enabled &&
+                     exit_pc + 2 < int(m->code.size())) {
+                const auto& cp = VMS_CL(g_classes)[size_t(m->class_id)].cp;
+                const size_t x = size_t((m->code[size_t(exit_pc + 1)] << 8) | m->code[size_t(exit_pc + 2)]);
+                if (x < cp.size() && cp[x].tag == 7 && size_t(cp[x].a) < cp.size() && cp[size_t(cp[x].a)].tag == 1) {
+                    auto cit = VMS_CL(g_class_index).find(cp[size_t(cp[x].a)].utf);
+                    if (cit != VMS_CL(g_class_index).end() && cit->second >= 0 && size_t(cit->second) < VMS_CL(g_classes).size() &&
+                        VMS_CL(g_classes)[size_t(cit->second)].init_state == 2)
+                        e.stale = true;
+                }
+            }
+            else if ((xo == 178 || xo == 179 || xo == 180 || xo == 181) && !jitr_overlap_cost(e, exit_pc) &&
+                     size_t(exit_pc) < m->quick.size() && m->quick[size_t(exit_pc)].kind == 1 &&
+                     exit_pc + 2 < int(m->code.size())) {
                 std::string fc, fn, fd;
                 resolve_member(VMS_CL(g_classes)[m->class_id], (m->code[size_t(exit_pc) + 1] << 8) | m->code[size_t(exit_pc) + 2], fc, fn, fd);
-                if (!fd.empty() && fd[0] != 'J' && fd[0] != 'D') e.stale = true;
+                if (xo == 178 || xo == 180) {
+                    if (!fd.empty() && fd[0] != 'D' && (fd[0] != 'J' || (!r4::state.active && jitr_init_layout() != nullptr)))
+                        e.stale = true;
+                } else if (xo == 179 || (!VMS_EXEC(g_exec_ctx).paint_schedule_owner || exit_pc != 63)) {
+                    if (!fd.empty() && fd[0] != 'J' && fd[0] != 'D') e.stale = true;
+                }
             }
         }
+        if (e.stale && m->method_jit_entry == &e) m->method_jit_entry = nullptr;
     }
     if (depth > 0 && (m->code[size_t(exit_pc)] == 192 || m->code[size_t(exit_pc)] == 193)) {
         const auto site = rm.cast_sites.find(exit_pc);

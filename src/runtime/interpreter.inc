@@ -101,8 +101,32 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
     ExecutionProfile::Context profile_context(VMS_EXEC(g_execution_profile),nullptr,ProfileMethods,true);
     bool use_thread = VMS_EXEC(g_resume_request);
     VMS_EXEC(g_resume_request) = false;
-    std::vector<Frame> local;
-    std::vector<Frame>* st = use_thread ? &current_context().frames : &local;
+    struct LocalFrameStack {
+        std::vector<Frame> frames;
+        static std::vector<std::vector<Frame>>& pool() {
+            static thread_local std::vector<std::vector<Frame>> p;
+            return p;
+        }
+        explicit LocalFrameStack(bool acquire) {
+            if (!acquire) return;
+            auto& p = pool();
+            if (!p.empty()) {
+                frames = std::move(p.back());
+                p.pop_back();
+                frames.clear();
+            } else {
+                frames.reserve(8);
+            }
+        }
+        ~LocalFrameStack() {
+            frames.clear();
+            auto& p = pool();
+            if (frames.capacity() > 0 && frames.capacity() <= 32 && p.size() < 4) {
+                p.push_back(std::move(frames));
+            }
+        }
+    } local_stack(!use_thread);
+    std::vector<Frame>* st = use_thread ? &current_context().frames : &local_stack.frames;
     RunScope scope(st, use_thread);
     Value result;
     auto push_frame = [&](Method* mth, const Value* a, int an) {
@@ -120,24 +144,27 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             if (!VMS_EXEC(g_thrown) && !fr.stack.empty()) { result = fr.stack.back(); if (!st->empty()) st->back().stack.push_back(result); }
             return;
         }
-        Frame fr; fr.method = mth;
-        if (mth->flags & 0x0020) fr.sync_monitor = (mth->flags & 0x0008) ? class_object(VMS_CL(g_classes)[mth->class_id].name) : a[0].ref;
-        int lc = std::max<int>(mth->max_locals, an + 2);
+        int sync_mon = 0;
+        if (mth->flags & 0x0020) sync_mon = (mth->flags & 0x0008) ? class_object(VMS_CL(g_classes)[mth->class_id].name) : a[0].ref;
+        const int lc = std::max<int>(mth->max_locals, an + 2);
+        const bool mmapi_clear = mth->mmapi_stream_factory && an == 2 && mmapi_infer_audio_type(a[0].ref, a[1].ref);
+        st->emplace_back();
+        Frame& fr = st->back();
+        fr.method = mth;
+        fr.sync_monitor = sync_mon;
 #if J2ME_OPT_FRAME_POOL
         VMS_HEAP(g_frame_buffer_pool).acquire(fr.locals,size_t(lc));
         VMS_HEAP(g_frame_buffer_pool).acquire(fr.stack,mth->max_stack > 0 ? mth->max_stack : 8);
 #else
-        fr.stack.reserve(mth->max_stack > 0 ? mth->max_stack : 8);
+        if (mth->max_stack > int(Frame::ValueVec::inline_capacity())) fr.stack.reserve(size_t(mth->max_stack));
 #endif
-        fr.locals.assign(lc, Value{});
+        fr.locals.assign(size_t(lc), Value{});
         int slot = 0;
         for (int i = 0; i < an; ++i) {
-            if (slot < lc) fr.locals[slot] = a[i];
+            if (slot < lc) fr.locals[size_t(slot)] = a[i];
             slot += a[i].is_long ? 2 : 1;
         }
-        if (mth->mmapi_stream_factory && an==2 && mmapi_infer_audio_type(a[0].ref,a[1].ref))
-            fr.locals[1]=Value::of_ref(0);
-        st->push_back(std::move(fr));
+        if (mmapi_clear) fr.locals[1] = Value::of_ref(0);
     };
     std::function<bool(int)> initialize = [&](int cid) -> bool {
         Class& c=VMS_CL(g_classes)[cid];
@@ -244,55 +271,56 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         // the op count it returns is charged to guard below, so slice length and game pacing are unchanged.
         const bool region_dispatch = !ProfileMethods && (!r4::state.active||r4::state.cfg.profile=="optimized-v1") &&
             VMS_NATIVE(g_native_jit).enabled && VMS_NATIVE(g_native_jit).available;
+        // Keep the paid worker's clock/compare suffix on the interpreter path.
+        // V1: lazy short-circuiting split by use_thread avoids loading 15 cold guard structs on hot loops.
+        const Method* const cur_m = fr.method;
+        const int cur_pc = fr.pc;
+        const int gesture_budget=native_gesture_method_guard(cur_m)?native_gesture_budget(cur_m,cur_pc):INT32_MAX;
+        bool original_dispatch = gesture_budget==0 || speed_paint_schedule_edge(fr);
+        if (!original_dispatch) {
+            if (use_thread) {
+                const auto& cur_ctx = current_context();
+                original_dispatch =
+                    (cur_ctx.buffer_frame.method == cur_m && cur_ctx.buffer_frame.poll_gate >= 0 &&
+                     cur_pc >= cur_ctx.buffer_frame.poll_gate - 20 && cur_pc <= cur_ctx.buffer_frame.poll_gate) ||
 #if J2ME_OPT_LOADER_RETRY60
-        const bool loader_retry_edge = use_thread && st->size() == 1 && loader_retry_jit_edge60(current_context(), fr);
-#else
-        constexpr bool loader_retry_edge = false;
+                    (st->size() == 1 && loader_retry_jit_edge60(cur_ctx, fr)) ||
 #endif
 #if J2ME_OPT_HIDDEN_CANVAS_IDLE60
-        // lcmp ends the fast batch. Let the original taken branch reach the
-        // idle checkpoint before either dispatcher begins another batch.
-        const bool hidden_counter_edge = use_thread && hidden_canvas_pending_backedge(fr);
-#else
-        constexpr bool hidden_counter_edge = false;
+                    hidden_canvas_pending_backedge(fr) ||
 #endif
-        // Keep the paid worker's clock/compare suffix on the interpreter path.
-        const auto& buffer_poll=current_context().buffer_frame;
-        const bool buffer_compare=use_thread&&buffer_poll.poll_gate>=0&&fr.pc>=buffer_poll.poll_gate-20&&
-            fr.pc<=buffer_poll.poll_gate&&buffer_poll.method==fr.method;
-        const bool repeated_compare=use_thread&&fr.pc>=122&&fr.pc<=137&&
-            current_context().repeated_frame_sleep.ready&&current_context().repeated_frame_sleep.loop==fr.method;
-        const auto& serial_clock=VMS_EXEC(g_main_thread).serial_midlet_clock;
-        const bool serial_compare=!use_thread&&fr.pc>=43&&fr.pc<=53&&serial_clock.completed_us&&
-            serial_clock.enqueue_first()&&serial_clock.method==fr.method;
-        const auto& elapsed_poll=current_context().elapsed_repaint_poll;
-        const bool elapsed_compare=use_thread&&fr.pc>=101&&fr.pc<=112&&elapsed_poll.method==fr.method&&elapsed_poll.due;
-        const auto& counted_poll=current_context().counted_repaint_poll;
-        const bool counted_compare=use_thread&&fr.pc>=42&&fr.pc<=63&&counted_poll.method==fr.method&&counted_poll.woke_us;
-        const auto& sync_poll=current_context().sync_canvas_poll;
-        const bool sync_poll_compare=use_thread&&sync_poll.due_us&&sync_poll.method==fr.method&&
-            fr.pc>=fr.method->sync_canvas_poll_pattern.poll_pc-1&&fr.pc<=fr.method->sync_canvas_poll_pattern.compare_pc;
-        const bool tick_batch=use_thread&&speed_period_us()&&fr.pc>=214&&fr.pc<=507&&current_context().fixed_tick_batch.method==fr.method;
-        const auto& array_ack=current_context().array_ack;
-        const bool array_compare=use_thread&&fr.pc>=49&&fr.pc<=61&&array_ack.completed_us&&
-            array_ack.method==fr.method&&array_ack.cap==VMS_EXEC(g_speed_cap)&&array_ack.epoch==resver::g_epoch;
-        const bool original_dispatch = buffer_compare || loader_retry_edge || hidden_counter_edge || repeated_compare || serial_compare || elapsed_compare || counted_compare || sync_poll_compare || tick_batch || array_compare ||
-            speed_paint_schedule_edge(fr) ||
-            (use_thread && delegated_repaint_edge(fr)) ||
-            (!use_thread && speed_serial_canvas_edge(fr)) ||
-            (use_thread && (fr.pc==205||fr.pc==43||fr.pc==56||fr.pc==64||fr.pc==75||fr.pc==78||fr.pc==94||fr.pc==104) && speed_board_frame_gate_edge(fr)) ||
-            (use_thread && fr.pc==11 && owned_static_deadline_edge(fr));
+                    (cur_ctx.repeated_frame_sleep.ready && cur_ctx.repeated_frame_sleep.loop == cur_m && cur_pc >= 122 && cur_pc <= 137) ||
+                    (cur_ctx.elapsed_repaint_poll.due && cur_ctx.elapsed_repaint_poll.method == cur_m && cur_pc >= 101 && cur_pc <= 112) ||
+                    (cur_ctx.counted_repaint_poll.woke_us && cur_ctx.counted_repaint_poll.method == cur_m && cur_pc >= 42 && cur_pc <= 63) ||
+                    (cur_ctx.sync_canvas_poll.due_us && cur_ctx.sync_canvas_poll.method == cur_m &&
+                     cur_pc >= cur_m->sync_canvas_poll_pattern.poll_pc - 1 && cur_pc <= cur_m->sync_canvas_poll_pattern.compare_pc) ||
+                    (cur_ctx.fixed_tick_batch.method == cur_m && cur_pc >= 214 && cur_pc <= 507 && speed_period_us()) ||
+                    (cur_ctx.array_ack.completed_us && cur_ctx.array_ack.method == cur_m && cur_pc >= 49 && cur_pc <= 61 &&
+                     cur_ctx.array_ack.cap == VMS_EXEC(g_speed_cap) && cur_ctx.array_ack.epoch == resver::g_epoch) ||
+                    delegated_repaint_edge(fr) ||
+                    ((cur_pc==205||cur_pc==43||cur_pc==56||cur_pc==64||cur_pc==75||cur_pc==78||cur_pc==94||cur_pc==104) && speed_board_frame_gate_edge(fr)) ||
+                    (cur_pc == 11 && owned_static_deadline_edge(fr));
+            } else {
+                const auto& serial_clock = VMS_EXEC(g_main_thread).serial_midlet_clock;
+                original_dispatch =
+                    (serial_clock.completed_us && cur_pc >= 43 && cur_pc <= 53 &&
+                     serial_clock.enqueue_first() && serial_clock.method == cur_m) ||
+                    speed_serial_canvas_edge(fr);
+            }
+        }
+        const uint8_t peek_op = (fr.pc >= 0 && size_t(fr.pc) < fr.method->code.size()) ? fr.method->code[size_t(fr.pc)] : 255;
+        const bool skip_batch_op = (peek_op >= 172 && peek_op <= 177);
         bool overlap_deferred=false;
-        if (region_dispatch && !original_dispatch && !jitr_skipped(fr)) {   // P6.8: retired pcs skip the table lookup
+        if (!skip_batch_op && region_dispatch && !original_dispatch && !jitr_skipped(fr)) {   // P6.8: retired pcs skip the table lookup
             const int region_remaining = r4::state.active ? remaining : std::min(8192-(guard&8191),(VMS_EXEC(g_slice_ms)<=4?250000:1000000)-guard+1);
-            const int compiled=jit_region_try(fr,region_remaining,&overlap_deferred);
+            const int compiled=jit_region_try(fr,std::min(region_remaining,gesture_budget),&overlap_deferred);
             if(compiled){guard+=compiled-1;if(r4::state.active){r4::state.charge(compiled,use_thread);r4_quantum-=compiled;r4::state.jit_ops+=compiled;}continue;}
         }
         // Only a deferred, covered interior needs a handoff to its loop header.
         // Other failures retain batching: some valid Java loops carry values
         // the integer region cannot represent, or repeatedly fail a helper.
-        const int fast=(!original_dispatch&&(!r4::state.active||r4::state.cfg.profile=="optimized-v1"))?
-            (overlap_deferred?execute_fast_batch<true>(fr,remaining):execute_fast_batch(fr,remaining)):0;
+        const int fast=(!skip_batch_op&&!original_dispatch&&(!r4::state.active||r4::state.cfg.profile=="optimized-v1"))?
+            (overlap_deferred?execute_fast_batch<true>(fr,std::min(remaining,gesture_budget)):execute_fast_batch(fr,std::min(remaining,gesture_budget))):0;
         if(fast) {guard+=fast-1;VMS_EXEC(g_fast_ops)+=uint64_t(fast);++VMS_EXEC(g_fast_blocks);if(r4::state.active){r4::state.charge(fast,use_thread);r4_quantum-=fast;r4::state.fast_ops+=fast;}continue;}
 #endif
         if(r4::state.active){r4::state.charge(1,use_thread);--r4_quantum;}
@@ -351,10 +379,27 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             }
             Method* mm = nullptr;
             int runtime = -1;
+            const int prev_vclass = (virtual_dispatch && site.kind == 4) ? site.vclass : -1;
+            const int prev_va = site.va, prev_vb = site.vb;
             if (!virtual_dispatch && site.kind == 3) mm = method_at(((uint32_t)site.a << 16) | (uint32_t)site.b);
             if (virtual_dispatch && a[0].ref > 0) {
                 runtime = VMS_HEAP(g_heap)[a[0].ref].cls;
-                if (site.kind == 4 && site.vclass == runtime) mm = method_at(((uint32_t)site.va << 16) | (uint32_t)site.vb);
+                if (site.kind == 4 && site.vclass == runtime) {
+                    mm = method_at(((uint32_t)site.va << 16) | (uint32_t)site.vb);
+                } else if (runtime >= 0) {
+                    const size_t ph = ((reinterpret_cast<uintptr_t>(fr.method) >> 4) ^ (size_t(fr.op_pc) * 2654435761u) ^ (size_t(runtime) * 40503u)) & 2047u;
+                    const auto& ps = g_poly_invoke_cache[ph];
+                    if (ps.epoch == resver::g_epoch && ps.caller == fr.method && ps.pc == fr.op_pc && ps.runtime_cls == runtime && ps.target) {
+                        mm = ps.target;
+                        argc = ps.argc;
+                        is_void = (ps.flags & 1) != 0;
+                        site.kind = 4; site.argc = ps.argc; site.flags = ps.flags;
+                        site.intrinsic = ps.intrinsic; site.library_intrinsic = ps.library_intrinsic;
+                        site.vclass = runtime; site.va = ps.va; site.vb = ps.vb;
+                        if (prev_vclass >= 0 && prev_vclass != runtime && prev_va == ps.va && prev_vb == ps.vb)
+                            jitr_poly_record_same(fr.method, fr.op_pc, prev_vclass, runtime, ps.va, ps.vb);
+                    }
+                }
             }
             if (!mm) {
                 if (ocn.empty()) resolve_member(owner, idx, ocn, mn, desc);
@@ -370,6 +415,13 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 site.library_intrinsic = (uint8_t)library_intrinsic_kind(mm);
                 if (virtual_dispatch) {
                     site.kind = 4; site.vclass = runtime; site.va = mm->class_id; site.vb = mi;
+                    if (runtime >= 0) {
+                        const size_t ph = ((reinterpret_cast<uintptr_t>(fr.method) >> 4) ^ (size_t(fr.op_pc) * 2654435761u) ^ (size_t(runtime) * 40503u)) & 2047u;
+                        g_poly_invoke_cache[ph] = {resver::g_epoch, fr.method, fr.op_pc, runtime, mm, mm->class_id, mi,
+                            site.argc, site.flags, site.intrinsic, site.library_intrinsic};
+                        if (prev_vclass >= 0 && prev_vclass != runtime && prev_va == mm->class_id && prev_vb == mi)
+                            jitr_poly_record_same(fr.method, fr.op_pc, prev_vclass, runtime, mm->class_id, mi);
+                    }
                 } else {
                     site.kind = 3; site.a = mm->class_id; site.b = mi;
                 }
@@ -412,6 +464,11 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                     if(jit_try_call(mm,a,n,budget,compiled_result,executed)){
                         guard+=int(executed);if(r4::state.active){r4::state.charge(executed,use_thread);r4_quantum-=int(executed);r4::state.jit_ops+=executed;}push(compiled_result);return;
                     }
+#if J2ME_OPT_FAST_DISPATCH
+                    if(!r4::state.active && execute_read_leaf(mm,a,n,budget,compiled_result,executed)) {
+                        guard+=int(executed);VMS_EXEC(g_fast_ops)+=executed;++VMS_EXEC(g_fast_blocks);push(compiled_result);return;
+                    }
+#endif
                 }
             }
             if(mm->native && VMS_CL(g_classes)[mm->class_id].name=="java/lang/Class") {
@@ -985,6 +1042,21 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                    n==2&&VMS_EXEC(g_speed_cap)==60&&mm->name=="add"&&
                    mm->desc=="(Ljava/util/TimerTask;)V")
                     speed_timer_replacement_add(*st,*mm,a[0].ref,a[1].ref);
+#if J2ME_OPT_FAST_DISPATCH
+                if constexpr (!ProfileMethods) {
+                    if (!r4::state.active && !VMS_EXEC(g_execution_profile).enabled) {
+                        const unsigned budget = unsigned(std::max(0, std::min(1023 - (guard & 1023),
+                            (VMS_EXEC(g_slice_ms) <= 4 ? 250000 : 1000000) - guard)));
+                        Value wres{};
+                        unsigned executed = 0;
+                        if (execute_write_leaf(mm, a, n, budget, wres, executed)) {
+                            guard += int(executed); VMS_EXEC(g_fast_ops) += executed; ++VMS_EXEC(g_fast_blocks);
+                            if (!is_void) push(wres);
+                            return;
+                        }
+                    }
+                }
+#endif
                 push_frame(mm,a,n);m3g_cpu_raster_bridge::open_frame(st->back());
             }
         };
@@ -1102,7 +1174,20 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             Value v = pop(); int idx = pop().i, ref = pop().ref;
             if (ref <= 0 || (size_t)ref >= VMS_HEAP(g_heap).size()) { throw_new("java/lang/NullPointerException", "astore"); break; }
             if (idx < 0 || idx >= (int)VMS_HEAP(g_heap)[ref].elems.size()) { throw_new("java/lang/ArrayIndexOutOfBoundsException", "astore"); break; }
-            if (op == 83 && !type_compatible(v.ref, component_type(VMS_HEAP(g_heap)[ref].array_desc))) { throw_new("java/lang/ArrayStoreException", "aastore"); break; }
+            if (op == 83 && v.ref != 0) {
+                Obj& arr = VMS_HEAP(g_heap)[ref];
+                if (arr.array_elem_cls == -1) arr.array_elem_cls = resolve_array_elem_cls_fast(arr.array_desc);
+                bool compat = arr.array_elem_cls == -2;
+                if (!compat && arr.array_elem_cls >= 0 && v.ref > 0 && size_t(v.ref) < VMS_HEAP(g_heap).size()) {
+                    const Obj& vo = VMS_HEAP(g_heap)[size_t(v.ref)];
+                    if (!vo.is_array && vo.cls >= 0) {
+                        compat = (vo.cls == arr.array_elem_cls) || class_assignable(vo.cls, arr.array_elem_cls);
+                    }
+                }
+                if (!compat && !type_compatible(v.ref, component_type(arr.array_desc))) {
+                    throw_new("java/lang/ArrayStoreException", "aastore"); break;
+                }
+            }
             store_array_element(VMS_HEAP(g_heap)[ref], size_t(idx), op, v);
             break;
         }
@@ -1231,10 +1316,12 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             const bool delegated_due=fr.op_pc==45&&delegated_repaint_compare(fr,left,right);
             const bool reached_deadline=tick_due||elapsed_due||counted_due||buffer_clock_due||inline_buffer_due||
                 poll_due||serial_due||serial_canvas_due||ack_due||array_due||sync_poll_due||delegated_due||forwarded_due||(static_due&&a<b);
-            const int result=paint_schedule_due?-1:sync_poll_due&&fr.method->sync_canvas_poll_pattern.kind==
+            int result=paint_schedule_due?-1:sync_poll_due&&fr.method->sync_canvas_poll_pattern.kind==
                 SyncCanvasPollPattern::Kind::PriorSleepElapsed?1:
                 sync_poll_due&&fr.method->sync_canvas_poll_pattern.strict_exit?-1:
                 reached_deadline?0:(a>b||due||buffer_due)?1:a<b?-1:0;
+            if(fr.native_gesture_branch==fr.op_pc)
+                result=native_gesture_compare(fr,result,0,boundary_kind==CallbackKind::Key && st->size()==1 && fr.method==entry);
             push(Value::of_i((fr.op_pc==137||fr.op_pc==359)&&current_context().repeated_frame_sleep.request&&left.is_long&&right.is_long?
                 speed_repeat_frame_compare(fr,a,b,result):result));break;
         }
@@ -1243,7 +1330,13 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         case 151: { double b = bits_d(as_long(pop())), a = bits_d(as_long(pop())); push(Value::of_i(dcmp(a, b, -1))); break; }
         case 152: { double b = bits_d(as_long(pop())), a = bits_d(as_long(pop())); push(Value::of_i(dcmp(a, b, 1))); break; }
         case 153: { int off = s16(); if (pop().i == 0) branch(off); break; }
-        case 154: { int off = s16(); if (pop().i != 0) branch(off); break; }
+        case 154: {
+            const int off=s16();int v=pop().i;
+            if(fr.native_gesture_branch==fr.op_pc)
+                v=native_gesture_compare(fr,v,0,boundary_kind==CallbackKind::Key && st->size()==1 && fr.method==entry);
+            if(v!=0)branch(off);
+            break;
+        }
         case 155: {
             int off = s16();
             int v=pop().i;
@@ -1268,8 +1361,8 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         case 157: { int off = s16(); int v=pop().i; if (fr.method->has_rechecked_deadline)v=speed_rechecked_branch(fr,fr.op_pc,v); if (v > 0) branch(off); break; }
         case 158: { int off = s16(); int v=pop().i; if (fr.method->has_rechecked_deadline)v=speed_rechecked_branch(fr,fr.op_pc,v); if (v <= 0 || (fr.op_pc==11&&owned_static_deadline_elapsed(fr))) branch(off); break; }
         case 159: { int off = s16(); int b = pop().i, a = pop().i; if (a == b) branch(off); break; }
-        case 160: { int off = s16(); int b = pop().i, a = pop().i; if (a != b) branch(off); break; }
-        case 161: { int off = s16(); int b = pop().i, a = pop().i; if (a < b) branch(off); break; }
+        case 160: { int off = s16(); int b = pop().i, a = pop().i; if(fr.native_gesture_branch==fr.op_pc)a=native_gesture_compare(fr,a,b); if (a != b) branch(off); break; }
+        case 161: { int off = s16(); int b = pop().i, a = pop().i; if(fr.native_gesture_branch==fr.op_pc)a=native_gesture_compare(fr,a,b); if (a < b) branch(off); break; }
         case 162: { int off = s16(); int b = pop().i, a = pop().i; if (a >= b) branch(off); break; }
         case 163: { int off = s16(); int b = pop().i, a = pop().i; if (a > b) branch(off); break; }
         case 164: { int off = s16(); int b = pop().i, a = pop().i; if (a <= b) branch(off); break; }
@@ -1348,6 +1441,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 if (ref <= 0 || (size_t)ref >= VMS_HEAP(g_heap).size()) { throw_new("java/lang/NullPointerException", "getfield"); break; }
                 if (slot < 0 || (size_t)slot >= VMS_HEAP(g_heap)[ref].fields.size()) { throw_new("java/lang/ArrayIndexOutOfBoundsException", "getfield"); break; }
                 push(VMS_HEAP(g_heap)[ref].fields[slot]);
+                if(native_gesture_method_guard(fr.method))native_gesture_read(fr,ref);
             }
             break;
         }
@@ -1375,6 +1469,8 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
                 if (slot < 0 || (size_t)slot >= VMS_HEAP(g_heap)[ref].fields.size()) { throw_new("java/lang/ArrayIndexOutOfBoundsException", "putfield"); break; }
                 if (VMS_HEAP(g_heap)[ref].indexed_key) ++VMS_NATIVE(g_index_key_epoch);
                 VMS_HEAP(g_heap)[ref].fields[slot] = v;
+                if(native_gesture_method_guard(fr.method))
+                    native_gesture_write(fr,ref,v.i,boundary_kind==CallbackKind::Key && st->size()==1 && fr.method==entry);
                 if(fr.op_pc==63&&VMS_EXEC(g_exec_ctx).paint_schedule_owner)speed_paint_schedule_store(*st,fr,ref,slot,v);
             }
             break;

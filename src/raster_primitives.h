@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 // CPU-only rasterization. Work is limited to visible destination pixels even
@@ -13,6 +14,8 @@ struct Bounds { int64_t left, top, right, bottom; };
 inline Bounds intersect(Bounds a, Bounds b) {
     return {std::max(a.left,b.left),std::max(a.top,b.top),std::min(a.right,b.right),std::min(a.bottom,b.bottom)};
 }
+// Exact unsigned floor(v / 255) for all 0 <= v <= 65534 (covers 255*255 + 127 = 65152).
+inline uint32_t div255_floor(uint32_t v) { return (v + 1u + (v >> 8)) >> 8; }
 struct Surface {
     std::vector<uint8_t>& pixels; int w, h; Bounds clip;
     // Optional straight-alpha target, used by mutable Nokia images. Existing
@@ -21,25 +24,93 @@ struct Surface {
     unsigned opacity=255;
 
     Bounds bounds() const { return intersect({0,0,w,h},clip); }
-    void put(int64_t x,int64_t y,uint32_t rgb) {
-        auto b=bounds();
+    void put_in_bounds(int64_t x,int64_t y,uint32_t rgb,const Bounds& b) {
         if(x<b.left||x>=b.right||y<b.top||y>=b.bottom) return;
-        size_t i=(size_t(y)*w+size_t(x))*3;
+        size_t pi=size_t(y)*size_t(w)+size_t(x);
+        size_t i=pi*3;
         if(i+2>=pixels.size()) return;
         unsigned sa=opacity;
         if(!sa)return;
-        size_t pi=i/3;
-        unsigned da=(alpha&&pi<alpha->size())?(*alpha)[pi]:255;
+        uint8_t* p=pixels.data()+i;
+        uint8_t* ap=(alpha&&pi<alpha->size())?alpha->data()+pi:nullptr;
+        const unsigned r=(rgb>>16)&255, g=(rgb>>8)&255, bl=rgb&255;
         if(sa==255) {
-            pixels[i]=uint8_t(rgb>>16);pixels[i+1]=uint8_t(rgb>>8);pixels[i+2]=uint8_t(rgb);
-            if(alpha&&pi<alpha->size())(*alpha)[pi]=255;
+            p[0]=uint8_t(r);p[1]=uint8_t(g);p[2]=uint8_t(bl);
+            if(ap)*ap=255;
+            return;
+        }
+        unsigned da=ap?*ap:255;
+        if(da==255) {
+            const unsigned inv=255-sa;
+            p[0]=uint8_t(div255_floor(r*sa+unsigned(p[0])*inv+127u));
+            p[1]=uint8_t(div255_floor(g*sa+unsigned(p[1])*inv+127u));
+            p[2]=uint8_t(div255_floor(bl*sa+unsigned(p[2])*inv+127u));
+            return;
+        }
+        if(da==0) {
+            p[0]=uint8_t(r);p[1]=uint8_t(g);p[2]=uint8_t(bl);
+            if(ap)*ap=uint8_t(sa);
             return;
         }
         const unsigned denom=sa*255+da*(255-sa);
-        if(!denom)return;
-        const unsigned channels[3]={(rgb>>16)&255,(rgb>>8)&255,rgb&255};
-        for(unsigned c=0;c<3;c++)pixels[i+c]=uint8_t((channels[c]*sa*255+unsigned(pixels[i+c])*da*(255-sa)+denom/2)/denom);
-        if(alpha&&pi<alpha->size())(*alpha)[pi]=uint8_t((denom+127)/255);
+        const unsigned sw=sa*255, dw=da*(255-sa), half=denom/2;
+        p[0]=uint8_t((r*sw+unsigned(p[0])*dw+half)/denom);
+        p[1]=uint8_t((g*sw+unsigned(p[1])*dw+half)/denom);
+        p[2]=uint8_t((bl*sw+unsigned(p[2])*dw+half)/denom);
+        *ap=uint8_t(div255_floor(denom+127u));
+    }
+    void put(int64_t x,int64_t y,uint32_t rgb) {
+        put_in_bounds(x,y,rgb,bounds());
+    }
+    void fill_span(int64_t y,int64_t x0,int64_t x1,uint32_t rgb,const Bounds& b) {
+        if(y<b.top||y>=b.bottom) return;
+        if(x0<b.left) x0=b.left;
+        if(x1>b.right) x1=b.right;
+        if(x0>=x1) return;
+        const unsigned sa=opacity;
+        if(!sa) return;
+        const size_t count=size_t(x1-x0);
+        const size_t pi0=size_t(y)*size_t(w)+size_t(x0);
+        if((pi0+count)*3>pixels.size()) return;
+        uint8_t* p=pixels.data()+pi0*3;
+        const uint8_t r=uint8_t((rgb>>16)&255), g=uint8_t((rgb>>8)&255), bl=uint8_t(rgb&255);
+        uint8_t* ap=(alpha&&pi0+count<=alpha->size())?alpha->data()+pi0:nullptr;
+        if(sa==255) {
+            if(r==g&&g==bl) {
+                std::memset(p,r,count*3);
+            } else {
+                for(size_t n=count;n--;p+=3){p[0]=r;p[1]=g;p[2]=bl;}
+            }
+            if(ap) std::memset(ap,255,count);
+            return;
+        }
+        const unsigned inv=255u-sa;
+        const unsigned sr=unsigned(r)*sa+127u, sg=unsigned(g)*sa+127u, sb=unsigned(bl)*sa+127u;
+        if(!ap) {
+            for(size_t n=count;n--;p+=3) {
+                p[0]=uint8_t(div255_floor(sr+unsigned(p[0])*inv));
+                p[1]=uint8_t(div255_floor(sg+unsigned(p[1])*inv));
+                p[2]=uint8_t(div255_floor(sb+unsigned(p[2])*inv));
+            }
+            return;
+        }
+        const unsigned sw=sa*255u;
+        for(size_t i=0;i<count;++i,p+=3) {
+            const unsigned da=ap[i];
+            if(da==255) {
+                p[0]=uint8_t(div255_floor(sr+unsigned(p[0])*inv));
+                p[1]=uint8_t(div255_floor(sg+unsigned(p[1])*inv));
+                p[2]=uint8_t(div255_floor(sb+unsigned(p[2])*inv));
+            } else if(da==0) {
+                p[0]=r;p[1]=g;p[2]=bl;ap[i]=uint8_t(sa);
+            } else {
+                const unsigned dw=da*inv, denom=sw+dw, half=denom/2;
+                p[0]=uint8_t((unsigned(r)*sw+unsigned(p[0])*dw+half)/denom);
+                p[1]=uint8_t((unsigned(g)*sw+unsigned(p[1])*dw+half)/denom);
+                p[2]=uint8_t((unsigned(bl)*sw+unsigned(p[2])*dw+half)/denom);
+                ap[i]=uint8_t(div255_floor(denom+127u));
+            }
+        }
     }
 };
 inline bool array_range(size_t size,int offset,int scan,int w,int h) {
@@ -53,12 +124,11 @@ inline uint32_t source_over(uint32_t source,uint32_t destination,bool alpha) {
     unsigned a=alpha ? source>>24 : 255;
     if(a==255) return source&0xffffff;
     if(!a) return destination&0xffffff;
-    uint32_t rgb=0;
-    for(int shift=0;shift<=16;shift+=8) {
-        unsigned value=((source>>shift)&255)*a+((destination>>shift)&255)*(255-a);
-        rgb|=(value/255)<<shift;
-    }
-    return rgb;
+    const unsigned inv=255u-a;
+    const unsigned r=div255_floor(((source>>16)&255u)*a+((destination>>16)&255u)*inv);
+    const unsigned g=div255_floor(((source>>8)&255u)*a+((destination>>8)&255u)*inv);
+    const unsigned b=div255_floor((source&255u)*a+(destination&255u)*inv);
+    return (r<<16)|(g<<8)|b;
 }
 template<class Predicate> inline void shape(Surface& s,int64_t x,int64_t y,int64_t w,int64_t h,
                                             uint32_t color,Predicate contains,bool outline,bool dotted=false) {
@@ -75,11 +145,18 @@ template<class Predicate> inline void shape(Surface& s,int64_t x,int64_t y,int64
 inline void rect(Surface& s,int64_t x,int64_t y,int w,int h,uint32_t color,bool outline,bool dotted=false) {
     if(w<0||h<0||(!outline && (!w||!h))) return;
     int64_t ww=int64_t(w)+(outline?1:0),hh=int64_t(h)+(outline?1:0);
-    auto b=intersect(s.bounds(),{x,y,x+ww,y+hh});
-    auto put=[&](int64_t xx,int64_t yy){if(!outline||!dotted||!((xx-x+yy-y)&1))s.put(xx,yy,color);};
+    const auto sb=s.bounds();
+    auto b=intersect(sb,{x,y,x+ww,y+hh});
+    if(b.left>=b.right||b.top>=b.bottom) return;
+    if(!outline) {
+        for(int64_t yy=b.top;yy<b.bottom;++yy) s.fill_span(yy,b.left,b.right,color,sb);
+        return;
+    }
+    auto put=[&](int64_t xx,int64_t yy){if(!dotted||!((xx-x+yy-y)&1))s.put_in_bounds(xx,yy,color,sb);};
     for(int64_t yy=b.top;yy<b.bottom;++yy) {
-        if(!outline||yy==y||yy==y+hh-1) {
-            for(int64_t xx=b.left;xx<b.right;++xx)put(xx,yy);
+        if(yy==y||yy==y+hh-1) {
+            if(!dotted) s.fill_span(yy,b.left,b.right,color,sb);
+            else for(int64_t xx=b.left;xx<b.right;++xx)put(xx,yy);
         } else {
             if(x>=b.left&&x<b.right)put(x,yy);
             if(ww>1&&x+ww-1>=b.left&&x+ww-1<b.right)put(x+ww-1,yy);
@@ -104,7 +181,23 @@ inline void arc(Surface& s,int64_t x,int64_t y,int w,int h,int start,int sweep,
         double nx=(u-ww/2)/(ww/2),ny=(v-hh/2)/(hh/2);
         return nx*nx+ny*ny<=1.0+1e-12;
     };
-    auto b=intersect(s.bounds(),{x,y,x+int64_t(ww),y+int64_t(hh)});
+    const auto sb=s.bounds();
+    auto b=intersect(sb,{x,y,x+int64_t(ww),y+int64_t(hh)});
+    if(b.left>=b.right||b.top>=b.bottom) return;
+    if(!outline && (sweep>=360 || sweep<=-360)) {
+        const double rx=ww*0.5, ry=hh*0.5;
+        for(int64_t yy=b.top;yy<b.bottom;++yy) {
+            const double v=double(yy-y)+0.5, ny=(v-ry)/ry, rem=1.0+1e-12-ny*ny;
+            if(rem<0.0) continue;
+            const double span=rx*std::sqrt(rem);
+            int64_t x0=std::max(b.left, x+int64_t(std::floor(rx-span-0.5)));
+            int64_t x1=std::min(b.right, x+int64_t(std::ceil(rx+span+0.5)));
+            while(x0<x1 && !inside(double(x0-x)+0.5,v)) ++x0;
+            while(x1>x0 && !inside(double(x1-1-x)+0.5,v)) --x1;
+            if(x0<x1) s.fill_span(yy,x0,x1,color,sb);
+        }
+        return;
+    }
     for(int64_t yy=b.top;yy<b.bottom;++yy) for(int64_t xx=b.left;xx<b.right;++xx) {
         double u=double(xx-x)+0.5,v=double(yy-y)+0.5;
         if(!inside(u,v)) continue;
@@ -117,7 +210,7 @@ inline void arc(Surface& s,int64_t x,int64_t y,int w,int h,int start,int sweep,
             if((nx!=0||ny!=0)&&!in_sweep(angle,start,sweep)) continue;
         }
         if(outline&&dotted&&((xx-x+yy-y)&1)) continue;
-        s.put(xx,yy,color);
+        s.put_in_bounds(xx,yy,color,sb);
     }
 }
 inline void round_rect(Surface& s,int64_t x,int64_t y,int w,int h,int aw,int ah,
@@ -137,14 +230,60 @@ inline void round_rect(Surface& s,int64_t x,int64_t y,int w,int h,int aw,int ah,
 }
 void line(Surface& s,int64_t x0,int64_t y0,int64_t x1,int64_t y1,uint32_t color,bool dotted=false);
 inline void triangle(Surface& s,int64_t x0,int64_t y0,int64_t x1,int64_t y1,int64_t x2,int64_t y2,uint32_t color) {
-    auto edge=[](int64_t ax,int64_t ay,int64_t bx,int64_t by,int64_t xx,int64_t yy) {
-        return (long double)(bx-ax)*(yy-ay)-(long double)(by-ay)*(xx-ax);
-    };
-    long double area=edge(x0,y0,x1,y1,x2,y2);
-    auto b=intersect(s.bounds(),{std::min({x0,x1,x2}),std::min({y0,y1,y2}),std::max({x0,x1,x2})+1,std::max({y0,y1,y2})+1});
-    if(area!=0)for(int64_t yy=b.top;yy<b.bottom;++yy)for(int64_t xx=b.left;xx<b.right;++xx) {
-        long double a=edge(x0,y0,x1,y1,xx,yy),c=edge(x1,y1,x2,y2,xx,yy),d=edge(x2,y2,x0,y0,xx,yy);
-        if((a>=0&&c>=0&&d>=0)||(a<=0&&c<=0&&d<=0))s.put(xx,yy,color);
+    const auto sb=s.bounds();
+    auto b=intersect(sb,{std::min({x0,x1,x2}),std::min({y0,y1,y2}),std::max({x0,x1,x2})+1,std::max({y0,y1,y2})+1});
+    if(b.left<b.right && b.top<b.bottom) {
+#if defined(__SIZEOF_INT128__)
+        using I128 = __int128;
+        auto edge=[](int64_t ax,int64_t ay,int64_t bx,int64_t by,int64_t xx,int64_t yy) -> I128 {
+            return I128(bx-ax)*I128(yy-ay)-I128(by-ay)*I128(xx-ax);
+        };
+        const I128 area=edge(x0,y0,x1,y1,x2,y2);
+        if(area!=0) {
+            const int sign = area>0 ? 1 : -1;
+            const I128 dx0=I128(x1-x0)*sign, dy0=I128(y1-y0)*sign;
+            const I128 dx1=I128(x2-x1)*sign, dy1=I128(y2-y1)*sign;
+            const I128 dx2=I128(x0-x2)*sign, dy2=I128(y0-y2)*sign;
+            I128 row0=edge(x0,y0,x1,y1,b.left,b.top)*sign;
+            I128 row1=edge(x1,y1,x2,y2,b.left,b.top)*sign;
+            I128 row2=edge(x2,y2,x0,y0,b.left,b.top)*sign;
+            const int64_t max_t=b.right-b.left-1;
+            auto clamp_edge=[](I128 val,I128 step,int64_t& lo,int64_t& hi)->bool {
+                // Require val + step * t >= 0 for t in [lo, hi], where step = -dy.
+                if(step==0) return val>=0;
+                if(step>0) {
+                    if(val<0) {
+                        const I128 need=(-val+step-1)/step;
+                        if(need>I128(hi)) return false;
+                        if(int64_t(need)>lo) lo=int64_t(need);
+                    }
+                } else {
+                    if(val<0) return false;
+                    const I128 neg=-step;
+                    const I128 lim=val/neg;
+                    if(lim<I128(lo)) return false;
+                    if(lim<I128(hi)) hi=int64_t(lim);
+                }
+                return lo<=hi;
+            };
+            for(int64_t yy=b.top;yy<b.bottom;++yy) {
+                int64_t lo=0, hi=max_t;
+                if(clamp_edge(row0,-dy0,lo,hi)&&clamp_edge(row1,-dy1,lo,hi)&&clamp_edge(row2,-dy2,lo,hi)) {
+                    s.fill_span(yy,b.left+lo,b.left+hi+1,color,sb);
+                }
+                row0+=dx0; row1+=dx1; row2+=dx2;
+            }
+        }
+#else
+        auto edge=[](int64_t ax,int64_t ay,int64_t bx,int64_t by,int64_t xx,int64_t yy) {
+            return (double)(bx-ax)*(yy-ay)-(double)(by-ay)*(xx-ax);
+        };
+        double area=edge(x0,y0,x1,y1,x2,y2);
+        if(area!=0)for(int64_t yy=b.top;yy<b.bottom;++yy)for(int64_t xx=b.left;xx<b.right;++xx) {
+            double a=edge(x0,y0,x1,y1,xx,yy),c=edge(x1,y1,x2,y2,xx,yy),d=edge(x2,y2,x0,y0,xx,yy);
+            if((a>=0&&c>=0&&d>=0)||(a<=0&&c<=0&&d<=0))s.put_in_bounds(xx,yy,color,sb);
+        }
+#endif
     }
     line(s,x0,y0,x1,y1,color);line(s,x1,y1,x2,y2,color);line(s,x2,y2,x0,y0,color);
 }

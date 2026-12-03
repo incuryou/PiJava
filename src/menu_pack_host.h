@@ -4,7 +4,8 @@
 #include "host_display_preferences.h"
 #include "speed_keys.h"
 #include <chrono>
-#include <map>
+#include <string_view>
+#include <unordered_map>
 
 // Apply / gather a menu pack against the live RAM caches. No SD I/O here —
 // load_path / save_path sit at the call site (startup, idle, enter-game, exit).
@@ -71,28 +72,57 @@ inline Display from_prefs(const host_display::Preferences& p) {
     return d;
 }
 
-inline File gather(const game_titles::Service& svc, const speed_keys::State& s,
-                   const std::vector<Identity>& catalog, const File& previous = {}) {
-    File f;
-    std::map<std::string, size_t> index;
-    std::map<std::string, const Entry*> prev;
-    for (const auto& e : previous.entries) prev[e.id.path] = &e;
-    f.entries.reserve(catalog.size());
-    for (const auto& id : catalog) {
-        Entry e; e.id = id;
-        auto pit = prev.find(id.path);
-        if (pit != prev.end() && identity_match(pit->second->id, id)) e = *(pit->second);
-        index[id.path] = f.entries.size();
-        f.entries.push_back(std::move(e));
+inline bool same_display(const Display& a, const Display& b) {
+    return a.rotation == b.rotation && a.screen_state == b.screen_state &&
+           a.w == b.w && a.h == b.h && a.has_view == b.has_view &&
+           a.bezel == b.bezel && a.filter == b.filter && a.show_fps == b.show_fps;
+}
+
+// In-place update against existing RAM pack: avoids allocating a full second
+// 10+ MiB File copy and comparing every unchanged icon pixel on launch/idle.
+// Returns true iff durable pack content actually changed.
+inline bool update_in_place(File& f, const game_titles::Service& svc, const speed_keys::State& s,
+                            const std::vector<Identity>& catalog) {
+    bool changed = false;
+    bool aligned = (f.entries.size() == catalog.size());
+    if (aligned) {
+        for (size_t i = 0; i < catalog.size(); ++i) {
+            if (!identity_match(f.entries[i].id, catalog[i])) { aligned = false; break; }
+        }
     }
+    if (!aligned) {
+        File rebuilt;
+        std::unordered_map<std::string_view, Entry*> prev;
+        prev.reserve(f.entries.size() * 2 + 1);
+        for (auto& e : f.entries) prev.emplace(e.id.path, &e);
+        rebuilt.entries.reserve(catalog.size());
+        for (const auto& id : catalog) {
+            auto pit = prev.find(id.path);
+            if (pit != prev.end() && identity_match(pit->second->id, id)) {
+                rebuilt.entries.push_back(std::move(*pit->second));
+            } else {
+                Entry e; e.id = id;
+                rebuilt.entries.push_back(std::move(e));
+            }
+        }
+        f = std::move(rebuilt);
+        changed = true;
+    }
+    std::unordered_map<std::string_view, size_t> index;
+    index.reserve(f.entries.size() * 2 + 1);
+    for (size_t i = 0; i < f.entries.size(); ++i) index.emplace(f.entries[i].id.path, i);
+
     for (const auto& item : svc.export_icons()) {
         auto it = index.find(item.first.path);
         if (it == index.end()) continue;
         auto& e = f.entries[it->second];
-        if (e.id.size != item.first.size || e.id.mtime != item.first.mtime) continue;
-        if (!item.second) continue;
-        e.set_decoded();
-        e.icon = item.second->pixels;
+        if (e.id.size != item.first.size || e.id.mtime != item.first.mtime || !item.second) continue;
+        const bool was_decoded = e.has_icon && e.icon_status == IconStatus::Decoded;
+        if (!was_decoded || e.icon != item.second->pixels) {
+            e.set_decoded();
+            e.icon = item.second->pixels;
+            changed = true;
+        }
     }
     for (const auto& id : svc.export_absents()) {
         auto it = index.find(id.path);
@@ -100,27 +130,49 @@ inline File gather(const game_titles::Service& svc, const speed_keys::State& s,
         auto& e = f.entries[it->second];
         if (e.id.size != id.size || e.id.mtime != id.mtime) continue;
         if (e.icon_status == IconStatus::Decoded || e.has_icon) continue;
-        e.set_absent();
+        if (e.icon_status != IconStatus::Absent) {
+            e.set_absent();
+            changed = true;
+        }
     }
+    const auto& dcache = host_display::cache();
     for (auto& e : f.entries) {
-        auto found = host_display::cache().find(e.id.path);
-        if (found != host_display::cache().end()) {
-            e.has_display = true;
-            e.display = from_prefs(found->second);
+        auto found = dcache.find(e.id.path);
+        if (found != dcache.end()) {
+            const Display next_disp = from_prefs(found->second);
+            if (!e.has_display || !same_display(e.display, next_disp)) {
+                e.has_display = true;
+                e.display = next_disp;
+                changed = true;
+            }
         }
         auto memo = s.memo.find(e.id.path);
         if (memo != s.memo.end() && memo->second.size() == 7 + int(kShaLen) &&
             memo->second.compare(0, 7, "sha256:") == 0) {
-            e.has_speed = true;
-            e.speed_sha = memo->second.substr(7);
+            const std::string_view sha_sv(memo->second.data() + 7, kShaLen);
+            if (!e.has_speed || e.speed_sha != sha_sv) {
+                e.has_speed = true;
+                e.speed_sha.assign(sha_sv.data(), sha_sv.size());
+                changed = true;
+            }
         } else {
             auto c = s.cache.find(e.id.path);
             if (c != s.cache.end() && c->second.sha.size() == kShaLen) {
-                e.has_speed = true;
-                e.speed_sha = c->second.sha;
+                if (!e.has_speed || e.speed_sha != c->second.sha) {
+                    e.has_speed = true;
+                    e.speed_sha = c->second.sha;
+                    changed = true;
+                }
             }
         }
     }
+    return changed;
+}
+
+inline File gather(const game_titles::Service& svc, const speed_keys::State& s,
+                   const std::vector<Identity>& catalog, const File& previous = {}) {
+    File f = previous;
+    update_in_place(f, svc, s, catalog);
     return f;
 }
 

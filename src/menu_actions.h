@@ -20,15 +20,48 @@ inline int page(int selected,int direction,int count,int rows) {
     return std::min(next*rows+selected%rows,count-1);
 }
 struct Repeat {
+    static constexpr int64_t double_tap_window_ms=320;
     int direction=0;int64_t next=0;bool browsing=false,blocked=false;
+    // Double-tap L/R detector for game lists: survives clean button release,
+    // cleared on reset()/block()/hold-repeat/other-button/timeout.
+    int tap_dir=0;int64_t tap_ms=-1;bool tap_released=false,tap_held_repeat=false;
     void reset(){*this=Repeat{};}
     void block(){reset();blocked=true;}
+    void cancel_double_tap(){tap_dir=0;tap_ms=-1;tap_released=false;tap_held_repeat=false;}
     int update(int held,int64_t now,bool any_held=false) {
-        if(blocked){if(!held&&!any_held)reset();return 0;}
-        if(!held){reset();return 0;}
+        if(blocked){if(!held&&!any_held){direction=0;next=0;browsing=false;blocked=false;}return 0;}
+        if(!held){
+            if(tap_dir!=0&&!any_held){
+                if(tap_held_repeat)cancel_double_tap();
+                else tap_released=true;
+            }
+            direction=0;next=0;browsing=false;blocked=false;
+            return 0;
+        }
         if(held!=direction){direction=held;next=now+300;browsing=false;return held;}
         if(now<next)return 0;
-        next=now+80;browsing=true;return held;
+        next=now+80;browsing=true;
+        if(tap_dir!=0)tap_held_repeat=true;
+        return held;
+    }
+    int detect_lr_double_tap(bool l_down,bool r_down,bool other_down,bool l_held,bool r_held,bool other_held,int64_t now) {
+        if(blocked){cancel_double_tap();return 0;}
+        // Only double-tap L (jump to head) is active; R remains normal page-down.
+        if(r_down||r_held||other_down||other_held){cancel_double_tap();return 0;}
+        if(!l_held&&tap_dir!=0){
+            if(tap_held_repeat)cancel_double_tap();
+            else tap_released=true;
+        }
+        if(!l_down){
+            if(tap_dir!=0&&tap_ms>=0&&now-tap_ms>double_tap_window_ms)cancel_double_tap();
+            return 0;
+        }
+        if(tap_dir==-1&&tap_released&&!tap_held_repeat&&tap_ms>=0&&now>=tap_ms&&now-tap_ms<=double_tap_window_ms){
+            block(); // consume 2nd press and prevent hold-repeat wrapping off head
+            return -1;
+        }
+        tap_dir=-1;tap_ms=now;tap_released=false;tap_held_repeat=false;
+        return 0;
     }
 };
 enum class Action { Up,Down,Confirm,Back };

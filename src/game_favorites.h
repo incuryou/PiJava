@@ -12,6 +12,7 @@ private:
     void assign(std::vector<std::string> next){ordered=std::move(next);ranks.clear();for(size_t i=0;i<ordered.size();++i)ranks.emplace(ordered[i],i);}
 public:
     bool contains(const std::string& path)const{return ranks.count(path)!=0;}
+    bool empty()const{return ranks.empty();}
     bool load(const std::string& file){
         writable=false;errno=0;FILE* f=std::fopen(file.c_str(),"rb");
         if(!f&&errno==ENOENT){errno=0;f=std::fopen((file+".previous").c_str(),"rb");if(!f&&errno==ENOENT){assign({});writable=true;return true;}}

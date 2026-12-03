@@ -2,20 +2,78 @@
 #include "host_keymap.h"
 #include "host_pro_controller.h"
 #include "host_speed.h"
+#include "ui/io_commit_hook.h"
 #include <cmath>
 
 namespace host_keymap {
 inline void blend(uint32_t& dst,uint32_t src,unsigned alpha) {
-    uint32_t result=0xff000000u;
-    for(int shift=0;shift<24;shift+=8)result|=((((src>>shift)&255)*alpha+((dst>>shift)&255)*(255-alpha)+127)/255)<<shift;
-    dst=result;
+    if(alpha>=255u){dst=src|0xff000000u;return;}
+    if(!alpha){dst|=0xff000000u;return;}
+    const unsigned inv=255u-alpha;
+    const unsigned r=(((src&255u)*alpha+(dst&255u)*inv+128u)*257u)>>16;
+    const unsigned g=((((src>>8)&255u)*alpha+((dst>>8)&255u)*inv+128u)*257u)>>16;
+    const unsigned b=((((src>>16)&255u)*alpha+((dst>>16)&255u)*inv+128u)*257u)>>16;
+    dst=0xff000000u|r|(g<<8)|(b<<16);
 }
 inline void rounded(uint32_t* f,size_t pitch,int x,int y,int w,int h,int r,uint32_t color) {
-    for(int yy=std::max(0,y);yy<std::min(720,y+h);++yy)for(int xx=std::max(0,x);xx<std::min(1280,x+w);++xx) {
-        float dx=std::max(float(x+r)-xx-.5f,std::max(0.f,xx+.5f-float(x+w-r)));
-        float dy=std::max(float(y+r)-yy-.5f,std::max(0.f,yy+.5f-float(y+h-r)));
-        float coverage=std::max(0.f,std::min(1.f,r+.5f-std::sqrt(dx*dx+dy*dy)));
-        blend(f[size_t(yy)*pitch+xx],color,unsigned(coverage*255+.5f));
+    if(w<=0||h<=0)return;
+    const int x0=std::max(0,x),x1=std::min(1280,x+w);
+    const int y0=std::max(0,y),y1=std::min(720,y+h);
+    if(x0>=x1||y0>=y1)return;
+    const uint32_t opaque=color|0xff000000u;
+    const float r_in=std::max(0.f,float(r)-0.51f),r_out=float(r)+0.51f;
+    const float r_in_sq=r_in*r_in,r_out_sq=r_out*r_out;
+    if(r>=0&&r*2<=w&&r*2<=h) {
+        const int mid_y0=std::min(y1,std::max(y0,y+r));
+        const int mid_y1=std::max(mid_y0,std::min(y1,y+h-r));
+        const int mid_x0=std::min(x1,std::max(x0,x+r));
+        const int mid_x1=std::max(mid_x0,std::min(x1,x+w-r));
+        for(int yy=mid_y0;yy<mid_y1;++yy) {
+            uint32_t* row=f+size_t(yy)*pitch;
+            std::fill(row+size_t(x0),row+size_t(x1),opaque);
+        }
+        const auto paint_band_row=[&](int yy) {
+            const float dy=std::max(float(y+r)-yy-.5f,std::max(0.f,yy+.5f-float(y+h-r)));
+            const float dy2=dy*dy;
+            uint32_t* row=f+size_t(yy)*pitch;
+            if(mid_x0<mid_x1) {
+                if(dy<=r_in)std::fill(row+size_t(mid_x0),row+size_t(mid_x1),opaque);
+                else {
+                    const unsigned a=unsigned(std::max(0.f,std::min(1.f,float(r)+.5f-dy))*255.f+.5f);
+                    for(int xx=mid_x0;xx<mid_x1;++xx)blend(row[size_t(xx)],opaque,a);
+                }
+            }
+            const auto corner_span=[&](int sx,int ex) {
+                for(int xx=sx;xx<ex;++xx) {
+                    const float dx=std::max(float(x+r)-xx-.5f,std::max(0.f,xx+.5f-float(x+w-r)));
+                    const float d2=dx*dx+dy2;
+                    if(d2<=r_in_sq)row[size_t(xx)]=opaque;
+                    else if(d2<r_out_sq) {
+                        const float coverage=std::max(0.f,std::min(1.f,float(r)+.5f-std::sqrt(d2)));
+                        blend(row[size_t(xx)],opaque,unsigned(coverage*255.f+.5f));
+                    } else row[size_t(xx)]|=0xff000000u;
+                }
+            };
+            corner_span(x0,mid_x0);
+            corner_span(mid_x1,x1);
+        };
+        for(int yy=y0;yy<mid_y0;++yy)paint_band_row(yy);
+        for(int yy=mid_y1;yy<y1;++yy)paint_band_row(yy);
+        return;
+    }
+    for(int yy=y0;yy<y1;++yy) {
+        const float dy=std::max(float(y+r)-yy-.5f,std::max(0.f,yy+.5f-float(y+h-r)));
+        const float dy2=dy*dy;
+        uint32_t* row=f+size_t(yy)*pitch;
+        for(int xx=x0;xx<x1;++xx) {
+            const float dx=std::max(float(x+r)-xx-.5f,std::max(0.f,xx+.5f-float(x+w-r)));
+            const float d2=dx*dx+dy2;
+            if(d2<=r_in_sq)row[size_t(xx)]=opaque;
+            else if(d2<r_out_sq) {
+                const float coverage=std::max(0.f,std::min(1.f,float(r)+.5f-std::sqrt(d2)));
+                blend(row[size_t(xx)],opaque,unsigned(coverage*255.f+.5f));
+            } else row[size_t(xx)]|=0xff000000u;
+        }
     }
 }
 inline void prompt(uint32_t* f,size_t pitch,int cx,int cy,const std::string& key,int size,const host_menu::CenteredText& center) {
@@ -130,7 +188,18 @@ inline void render(uint32_t* f,size_t pitch,const Editor& e,
         for(int i=0;i<4;++i)
             render_action_card(f,pitch,191+i*106,84,i==e.save_selection,titles[i],subtitles[i],text);
         if(e.pending!=Pending::None) {
-            for(int y=82;y<625;++y)for(int x=0;x<1280;++x)blend(f[size_t(y)*pitch+x],color(0x15202b),104);
+            const uint32_t dim=color(0x15202b);
+            const unsigned sr=(dim&255u)*104u+128u,sg=((dim>>8)&255u)*104u+128u,sb=((dim>>16)&255u)*104u+128u;
+            for(int y=82;y<625;++y){
+                uint32_t* row=f+size_t(y)*pitch;
+                for(int x=0;x<1280;++x){
+                    const uint32_t d=row[x];
+                    const unsigned r=((sr+(d&255u)*151u)*257u)>>16;
+                    const unsigned g=((sg+((d>>8)&255u)*151u)*257u)>>16;
+                    const unsigned b=((sb+((d>>16)&255u)*151u)*257u)>>16;
+                    row[x]=0xff000000u|r|(g<<8)|(b<<16);
+                }
+            }
             const bool loading=e.pending==Pending::Load;
             rounded(f,pitch,loading?300:380,loading?244:274,loading?680:520,loading?216:156,16,white);
             if(text){

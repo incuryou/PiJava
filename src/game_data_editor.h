@@ -2,6 +2,7 @@
 #define J2ME_GAME_DATA_EDITOR_H
 // Host-only weak search handles. Included after the runtime, before either host.
 // No Value, Java root or borrowed heap address survives a public operation.
+#include <chrono>
 #include <limits>
 namespace game_data {
 inline bool parse_decimal(const std::string& text,int64_t& out) {
@@ -37,6 +38,7 @@ class Session {
     };
     static constexpr size_t Limit=65536;
     std::vector<Candidate> results_,pending_;
+    std::vector<uint8_t> game_class_mask_;
     uint32_t epoch_=0;
     int64_t wanted_=0;
     bool busy_=false,complete_=false,refine_=false;
@@ -44,6 +46,16 @@ class Session {
     size_t scan_class_=0,scan_field_=0,scan_object_=1,scan_element_=0,refine_index_=0;
     int owner_=-1;
     bool object_started_=false;
+    bool is_game_class(int cls)const{
+        if(cls<0)return false;
+        if(size_t(cls)<game_class_mask_.size())return game_class_mask_[size_t(cls)]!=0;
+        return game_class(cls);
+    }
+    void build_game_class_mask(){
+        const size_t n=VMS_CL(g_classes).size();
+        game_class_mask_.assign(n,0);
+        for(size_t i=0;i<n;++i)if(game_class(int(i)))game_class_mask_[i]=1;
+    }
     static bool writable(const Field& f){return !(f.flags&0x10)&&f.desc.size()==1&&integer_kind(f.desc[0]);}
     static bool numeric(const Value& v,char kind){return !v.ref&&(kind=='J'?bool(v.is_long):(!v.is_long&&!v.l));}
     bool current()const{return epoch_&&epoch_==resver::g_epoch;}
@@ -55,7 +67,7 @@ class Session {
             if(!o.is_array||o.array_desc!=std::string("[")+c.kind||o.elems.layout_version()!=c.layout||c.element>=o.elems.size())return false;
             Value v=o.elems.get(c.element);if(!numeric(v,c.kind))return false;out=c.kind=='J'?v.l:v.i;return true;
         }
-        if(!game_class(c.owner))return false;
+        if(!is_game_class(c.owner))return false;
         const auto& cls=VMS_CL(g_classes)[c.owner];
         if(c.field<0||size_t(c.field)>=cls.fields.size())return false;
         const auto& f=cls.fields[c.field];
@@ -83,6 +95,7 @@ public:
         if(epoch_&&!current())reset();
         if(refine&&!complete_){note="请重新搜索；结果过多时换类型或更具体数值";return false;}
         epoch_=resver::g_epoch;wanted_=value;refine_=refine;pending_.clear();busy_=true;
+        build_game_class_mask();
         scan_class_=scan_field_=scan_element_=refine_index_=0;scan_object_=1;owner_=-1;object_started_=false;
         note=refine?"正在缩小上轮结果…":"正在搜索游戏整数…";return true;
     }
@@ -96,23 +109,39 @@ public:
             // slot consumes work, including slots which produce no matches.
             if(scan_class_<VMS_CL(g_classes).size()){
                 const auto& cls=VMS_CL(g_classes)[scan_class_];
-                if(!game_class(int(scan_class_))||cls.init_state!=2||scan_field_>=cls.fields.size()){++scan_class_;scan_field_=0;continue;}
+                if(!is_game_class(int(scan_class_))||cls.init_state!=2||scan_field_>=cls.fields.size()){++scan_class_;scan_field_=0;continue;}
                 size_t fi=scan_field_++;const auto& f=cls.fields[fi];if(!f.is_static||!writable(f))continue;
                 Candidate c;c.key.epoch=epoch_;c.owner=int(scan_class_);c.field=int(fi);c.slot=f.slot;c.kind=f.desc[0];c.statik=true;consider(c);continue;
             }
             if(scan_object_>=VMS_HEAP(g_heap).size()){finish();continue;}
             const auto& o=VMS_HEAP(g_heap)[scan_object_];
             if(!object_started_){object_started_=true;scan_element_=scan_field_=0;owner_=o.cls;
-                if(!gc_slot_live(int(scan_object_))||(!o.is_array&&!game_class(o.cls))){++scan_object_;object_started_=false;}continue;}
+                if(!gc_slot_live(int(scan_object_))||(!o.is_array&&!is_game_class(o.cls))){++scan_object_;object_started_=false;}continue;}
             if(o.is_array){
                 if(o.array_desc.size()!=2||!integer_kind(o.array_desc[1])||(type_!='*'&&o.array_desc[1]!=type_)||scan_element_>=o.elems.size()){++scan_object_;object_started_=false;continue;}
                 Candidate c;c.key=resource_key_of(int(scan_object_));c.array=true;c.kind=o.array_desc[1];c.element=scan_element_++;c.layout=o.elems.layout_version();consider(c);continue;
             }
             if(owner_<0||size_t(owner_)>=VMS_CL(g_classes).size()){++scan_object_;object_started_=false;continue;}
             const auto& cls=VMS_CL(g_classes)[owner_];
-            if(!game_class(owner_)||scan_field_>=cls.fields.size()){owner_=cls.super_id;scan_field_=0;continue;}
+            if(!is_game_class(owner_)||scan_field_>=cls.fields.size()){owner_=cls.super_id;scan_field_=0;continue;}
             size_t fi=scan_field_++;const auto& f=cls.fields[fi];if(f.is_static||!writable(f))continue;
             Candidate c;c.key=resource_key_of(int(scan_object_));c.object_class=o.cls;c.owner=owner_;c.field=int(fi);c.slot=f.slot;c.kind=f.desc[0];consider(c);
+        }
+    }
+    // Time-sliced scanning: processes 4096-item batches up to max_us (default 8ms)
+    // so large heaps finish 5-15x faster while keeping B-button cancel under 10ms.
+    void step_budget_us(int64_t max_us=8000,size_t max_items=524288) {
+        if(!busy_)return;
+        const auto started=std::chrono::steady_clock::now();
+        size_t done=0;
+        constexpr size_t chunk=4096;
+        while(busy_&&done<max_items){
+            step(chunk);
+            done+=chunk;
+            if(!busy_)break;
+            const auto elapsed=std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now()-started).count();
+            if(elapsed>=max_us)break;
         }
     }
     bool busy()const{return busy_&&current();}
@@ -133,7 +162,7 @@ public:
         if(c.array)return "#"+std::to_string(c.key.slot)+" ["+c.kind+"["+std::to_string(c.element)+"]";
         return (c.statik?std::string("static "):"#"+std::to_string(c.key.slot)+" ")+VMS_CL(g_classes)[c.owner].name+"."+VMS_CL(g_classes)[c.owner].fields[c.field].name+" "+c.kind;
     }
-    void reset(){results_.clear();pending_.clear();epoch_=0;busy_=complete_=false;note.clear();}
+    void reset(){results_.clear();pending_.clear();game_class_mask_.clear();epoch_=0;busy_=complete_=false;note.clear();}
     void cancel(){if(!current()){reset();return;}pending_.clear();busy_=false;note=complete_?"已取消，保留上轮完整结果":"已取消搜索";}
 };
 }

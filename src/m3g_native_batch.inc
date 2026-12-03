@@ -2089,6 +2089,24 @@ static bool flush_async(m3g_raster_scope::Boundary) {
     return true;
 }
 
+// Only publish batches that depend on this backing image or own this raster plane.
+static void flush_for_resource(int ref) {
+    using m3g_raster_scope::Boundary;
+    if (g_async.open && (g_async.backing_stamp.slot == ref || g_async.color_stamp.slot == ref ||
+                         g_async.depth_stamp.slot == ref)) {
+        if (!flush_async(Boundary::Fallback)) die("M3G async target flush failed");
+    }
+    auto& contexts = m3g_cpu_raster_bridge::contexts;
+    for (auto it = contexts.begin(); it != contexts.end();) {
+        const auto& c = it->second;
+        const auto token = it++->first;
+        if (c.backing.slot == ref || c.color.slot == ref || c.depth.slot == ref) {
+            if (!m3g_cpu_raster_bridge::flush_one(token, Boundary::Fallback)) die("CPU_RASTER target flush failed");
+        }
+    }
+    if (g_async.open) m3g_raster_scope::has_pending = true;
+}
+
 static bool (*prev_scope_flush_all)(m3g_raster_scope::Boundary) = nullptr;
 static bool (*prev_scope_flush_one)(uint64_t, m3g_raster_scope::Boundary) = nullptr;
 static bool combined_scope_flush_all(m3g_raster_scope::Boundary reason) {

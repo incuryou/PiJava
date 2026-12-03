@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdint>
 #include <string>
 #include <vector>
 #include <sys/stat.h>
@@ -12,12 +13,19 @@ namespace instant_state_file {
 enum class Status { missing, readable, error };
 inline Status status(const std::string& path) {
     errno = 0;
+#ifdef __SWITCH__
+    // FAT on Switch has no Unix chmod bits; stat() avoids fopen+fgetc+fclose overhead.
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return errno == ENOENT ? Status::missing : Status::error;
+    return S_ISREG(st.st_mode) ? Status::readable : Status::error;
+#else
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return errno == ENOENT ? Status::missing : Status::error;
     std::fgetc(f);
     bool failed = std::ferror(f) != 0;
     failed = std::fclose(f) != 0 || failed;
     return failed ? Status::error : Status::readable;
+#endif
 }
 inline int rename_file(const std::string& a, const std::string& b) {
 #ifdef INSTANT_STATE_RENAME
@@ -70,7 +78,11 @@ inline bool read(const std::string& path, std::string& bytes, bool& missing) {
     if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && uint64_t(st.st_size) <= limit) {
         result.reserve(size_t(st.st_size));
     }
+#ifdef __SWITCH__
+    std::vector<char> block(524288);
+#else
     std::vector<char> block(262144);
+#endif
     std::setvbuf(f, nullptr, _IONBF, 0);
     size_t n;
     bool too_large = false;
@@ -99,7 +111,8 @@ inline bool save(const std::string& path, const std::string& bytes) {
         if (prior == Status::error ||
             (prior == Status::readable && rename_file(old, path) != 0)) return false;
     }
-    std::vector<char> io_buf(262144);
+    const size_t buf_cap = bytes.size() < 65536u ? 65536u : (bytes.size() > 1048576u ? 1048576u : bytes.size());
+    std::vector<char> io_buf(buf_cap);
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return false;
     (void)std::setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
@@ -107,6 +120,23 @@ inline bool save(const std::string& path, const std::string& bytes) {
     failed = flush_output(f) != 0 || failed;
     failed = close_output(f) != 0 || failed;
     if (failed) { std::remove(tmp.c_str()); return false; }
+    bool used_journal = false;
+#if defined(__SWITCH__) && !defined(INSTANT_STATE_RENAME)
+    if (main == Status::readable) {
+        // Switch SD FAT always rejects rename over an existing file with EEXIST.
+        // Skip the guaranteed-failing rename and swap via the .previous journal directly.
+        bool committed = false;
+        Status prior = status(old);
+        bool ready = prior == Status::missing ||
+            (prior == Status::readable && std::remove(old.c_str()) == 0);
+        if (ready && rename_file(path, old) == 0) {
+            used_journal = true;
+            if (rename_file(tmp, path) == 0) committed = true;
+            else rename_file(old, path);
+        }
+        if (!committed) { std::remove(tmp.c_str()); return false; }
+    } else
+#endif
     if (rename_file(tmp, path) != 0) {
         const int error = errno;
         bool committed = false;
@@ -115,13 +145,14 @@ inline bool save(const std::string& path, const std::string& bytes) {
             bool ready = prior == Status::missing ||
                 (prior == Status::readable && std::remove(old.c_str()) == 0);
             if (ready && rename_file(path, old) == 0) {
+                used_journal = true;
                 if (rename_file(tmp, path) == 0) committed = true;
                 else rename_file(old, path); // If rollback fails, load recovers old.
             }
         }
         if (!committed) { std::remove(tmp.c_str()); return false; }
     }
-    if (status(old) == Status::readable) std::remove(old.c_str());
+    if (used_journal || status(old) == Status::readable) std::remove(old.c_str());
     return true;
 }
 } // namespace instant_state_file

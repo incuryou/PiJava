@@ -5,6 +5,7 @@
 #include "suite_identity.h"
 #include <unordered_map>
 #include "menu_io.h"
+#include "ui/io_commit_hook.h"
 
 // Explicit, path-local presentation preferences. Reading never writes/migrates
 // files, and no game identity, filename profile or JAR contents affect choices.

@@ -1,6 +1,6 @@
 # 构建 Pi Java 模拟器
 
-当前公开源码版本为 `0.2.130-R53-fix`。源码、随包 Java 字节码和对应 Switch 产物的关系见[来源与校验](SOURCE_PROVENANCE.md)。
+当前公开源码版本为 `0.2.130-R53-f3d-V8-input`。源码、随包 Java 字节码和对应 Switch 产物的关系见[来源与校验](SOURCE_PROVENANCE.md)。
 
 ## Switch GPU 版 NRO
 
@@ -12,7 +12,7 @@ python3 -B tools/check_switch_env.py
 python3 -B tools/build.py --switch --frozen-java
 ```
 
-NRO 输出为 `build/J2me-vm-0.2.130-R53-fix.nro`。加入 `--switch-cpu-only` 可生成纯 CPU 版。两种构建使用同一默认输出路径。
+NRO 输出为 `build/J2me-vm-0.2.130-R53-f3d-V8-input.nro`。加入 `--switch-cpu-only` 可生成纯 CPU 版。两种构建使用同一默认输出路径。
 
 ## 重编 Java 类库
 
@@ -27,10 +27,10 @@ python3 -B tools/build.py --switch --javac /path/to/javac
 需要 GCC / G++（C++17 / C11）和 Python 3。桌面入口以无窗口诊断为主，压缩音频通过兼容的 FFmpeg 动态库解码。
 
 ```sh
-python3 -B tools/build.py --frozen-java
+sh BUILD-R6-DESKTOP.sh
 ```
 
-产物为 `build/j2mevm`。移除 `--frozen-java` 可用 JDK 重编类库。
+产物为 `build/j2mevm`。该脚本使用 V8 输入修正版桌面交付时的优化选项和冻结 Java 类库。使用 `python3 -B tools/build.py --frozen-java` 可构建默认配置，用于对照测试。两种配置在部分游戏的 60 帧档有性能差异。
 
 ## 独立 NSP
 

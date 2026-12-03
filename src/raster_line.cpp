@@ -12,7 +12,7 @@ void line(Surface& s,int64_t x0,int64_t y0,int64_t x1,int64_t y1,uint32_t color,
     int64_t end=std::min(dx,sx>0?high-1-x0:x0-low);
     if(begin>end) return;
     if(dx==0) {
-        s.put(x0,y0,color);
+        s.put_in_bounds(x0,y0,color,b);
         return;
     }
     // A common translation preserves the maximum distance between two Java
@@ -21,7 +21,7 @@ void line(Surface& s,int64_t x0,int64_t y0,int64_t x1,int64_t y1,uint32_t color,
         for(int64_t i=begin;i<=end;++i) {
             uint64_t minor=(uint64_t(i)*uint64_t(dy)+uint64_t(dx/2))/uint64_t(dx);
             int64_t xx=x0+sx*i,yy=y0+sy*int64_t(minor);
-            if(!dotted||!(i&1)) {if(swap)s.put(yy,xx,color);else s.put(xx,yy,color);}
+            if(!dotted||!(i&1)) {if(swap)s.put_in_bounds(yy,xx,color,b);else s.put_in_bounds(xx,yy,color,b);}
         }
         return;
     }
@@ -31,7 +31,7 @@ void line(Surface& s,int64_t x0,int64_t y0,int64_t x1,int64_t y1,uint32_t color,
     int64_t xx=x0+sx*begin, yy=y0+sy*int64_t(start/uint64_t(dx));
     uint64_t error=start%uint64_t(dx);
     for(int64_t i=begin;;++i) {
-        if(!dotted||!(i&1)) {if(swap)s.put(yy,xx,color);else s.put(xx,yy,color);}
+        if(!dotted||!(i&1)) {if(swap)s.put_in_bounds(yy,xx,color,b);else s.put_in_bounds(xx,yy,color,b);}
         if(i==end) break;
         xx+=sx;
         error+=uint64_t(dy);

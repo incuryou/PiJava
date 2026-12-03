@@ -74,7 +74,7 @@ static inline Method*& exec_g_repaint_yield_method() noexcept { return J2ME_VMS_
 static inline int& exec_g_repaint_yield_pc() noexcept { return J2ME_VMS_ROUTE(exec, ctx.g_repaint_yield_pc); }
 static inline SaveClockAnchor& exec_g_save_clock() noexcept { return J2ME_VMS_ROUTE(exec, g_save_clock); }
 static inline ExecutionContext& exec_g_exec_ctx() noexcept { return J2ME_VMS_ROUTE(exec, ctx); }
-static inline std::unordered_map<int, std::string>& diag_g_exception_traces() noexcept { return J2ME_VMS_ROUTE(diag, g_exception_traces); }
+static inline std::unordered_map<int, LazyExceptionTrace>& diag_g_exception_traces() noexcept { return J2ME_VMS_ROUTE(diag, g_exception_traces); }
 static inline bool& diag_g_log_draw() noexcept { return J2ME_VMS_ROUTE(diag, g_log_draw); }
 static inline P1M3GEpoch& diag_g_p1_m3g_base() noexcept { return J2ME_VMS_ROUTE(diag, g_p1_m3g_base); }
 static inline CityDiagnostics& diag_g_city_diag() noexcept { return J2ME_VMS_ROUTE(diag, g_city_diag); }

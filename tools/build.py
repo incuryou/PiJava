@@ -22,9 +22,9 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-VERSION = "0.2.130-R53-fix"
+VERSION = "0.2.130-R53-f3d-V8-input"
 # NACP has only 15 usable UTF-8 bytes.
-NACP_VERSION = "0.2.130-R53-fix"
+NACP_VERSION = "0.2.130-R53-f3d"
 # These legacy raw-opcode regression fixtures deliberately have no Java source.
 EXAMPLE_BYTECODE_FIXTURES = {"Mix.jar": ("Wide.class",), "Old.jar": ("Jsr.class",)}
 

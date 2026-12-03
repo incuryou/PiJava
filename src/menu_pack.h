@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 // One sequential packed cache: every game's 40x40 icon, display sidecars and
@@ -82,26 +84,31 @@ inline Entry* find(File& f, const std::string& path) {
 }
 
 // Keep only entries whose path+size+mtime match the catalog (scan-time stats,
-// no extra stat during this filter).
+// no extra stat during this filter). O(N) hash lookup instead of O(N^2).
 inline File filter_valid(const File& in, const std::vector<Identity>& catalog) {
     File out;
-    out.entries.reserve(in.entries.size());
+    if (in.entries.empty() || catalog.empty()) return out;
+    std::unordered_map<std::string_view, const Identity*> by_path;
+    by_path.reserve(catalog.size() * 2);
+    for (const auto& c : catalog) by_path.emplace(c.path, &c);
+    out.entries.reserve(std::min(in.entries.size(), catalog.size()));
     for (const auto& e : in.entries) {
-        for (const auto& c : catalog) {
-            if (identity_match(e.id, c)) { out.entries.push_back(e); break; }
-        }
+        const auto it = by_path.find(e.id.path);
+        if (it != by_path.end() && identity_match(e.id, *it->second)) out.entries.push_back(e);
     }
     return out;
 }
 
-// Catalog entries with no pack row, or a row whose icon was never loaded.
+// Catalog entries with no pack row, or a row whose icon was never loaded. O(N).
 inline size_t missing_icons(const File& valid, const std::vector<Identity>& catalog) {
+    if (catalog.empty()) return 0;
+    std::unordered_map<std::string_view, const Entry*> by_path;
+    by_path.reserve(valid.entries.size() * 2 + 1);
+    for (const auto& x : valid.entries) by_path.emplace(x.id.path, &x);
     size_t n = 0;
     for (const auto& c : catalog) {
-        const Entry* e = nullptr;
-        for (const auto& x : valid.entries) {
-            if (identity_match(x.id, c)) { e = &x; break; }
-        }
+        const auto it = by_path.find(c.path);
+        const Entry* e = (it != by_path.end() && identity_match(it->second->id, c)) ? it->second : nullptr;
         if (!e || !e->icon_resolved()) ++n;
     }
     return n;

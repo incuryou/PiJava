@@ -3,11 +3,42 @@
 #include "menu_directory.h"
 #include <algorithm>
 #include <set>
+#include <unordered_map>
 #include <vector>
 
 namespace instant_slots {
-enum class Result { Ready, Missing, Unreadable, WrongGame };
+enum class Result { Ready, Missing, Unreadable, WrongGame, WrongMidlet, Checking };
 struct Paths { std::string keyed, legacy; };
+// An immutable directory snapshot narrows discovery only. Opening, ownership,
+// journal precedence and ambiguity still go through the original inspector.
+struct LegacyCandidates {
+    std::unordered_map<std::string,std::vector<std::string>> by_identity;
+    std::vector<std::string> unknown;
+    void add(const std::string& identity,const std::string& base) {
+        (identity.empty()?unknown:by_identity[identity]).push_back(base);
+    }
+    void remove(const std::string& identity,const std::string& base) {
+        const auto erase_base=[&](std::vector<std::string>& paths){
+            paths.erase(std::remove(paths.begin(),paths.end(),base),paths.end());
+        };
+        if(identity.empty()){erase_base(unknown);return;}
+        auto it=by_identity.find(identity);
+        if(it!=by_identity.end()){
+            erase_base(it->second);
+            if(it->second.empty())by_identity.erase(it);
+        }
+    }
+    bool may_match(const std::string& identity)const {
+        return !unknown.empty()||by_identity.count(identity)!=0;
+    }
+    std::vector<std::string> candidates(const std::string& identity)const {
+        auto out=unknown;
+        const auto found=by_identity.find(identity);
+        if(found!=by_identity.end())out.insert(out.end(),found->second.begin(),found->second.end());
+        std::sort(out.begin(),out.end());out.erase(std::unique(out.begin(),out.end()),out.end());
+        return out;
+    }
+};
 
 // The .previous file is the reader's journal only when the main is absent.
 // An identifiable foreign old primary may share a basename with our journal.
@@ -60,17 +91,18 @@ inline bool other_basename(const Paths& paths,const std::string& file) {
 }
 
 template<class Inspect>
-Result locate(const Paths& paths, Inspect inspect) {
-    Result canonical = inspect_pair(paths.keyed, false, inspect);
-    if (canonical != Result::Missing || same_path(paths.keyed,paths.legacy)) return canonical;
+Result locate_legacy(const Paths& paths, Inspect inspect, const LegacyCandidates* index=nullptr,
+                     const std::string& identity={}) {
     Result named = inspect_pair(paths.legacy, true, inspect);
-    if (named == Result::Ready || named == Result::Unreadable) return named;
+    if (named != Result::Missing && named != Result::WrongGame) return named;
     std::vector<std::string> aliases;
-    if (!legacy_names(paths.legacy, aliases)) return Result::Unreadable;
+    if(index&&!identity.empty()) aliases=index->candidates(identity);
+    else if (!legacy_names(paths.legacy, aliases)) return Result::Unreadable;
     bool found = false;
     for (const auto& path : aliases) {
         if (same_path(path,paths.legacy)) continue;
         const auto candidate=inspect_pair(path,true,inspect);
+        if (candidate==Result::WrongMidlet) named=candidate;
         // Alias discovery has no claim on unreadable files of unknown ownership.
         if (candidate==Result::Ready) {
             if (found) return Result::Unreadable; // Multiple renamed originals are ambiguous.
@@ -80,16 +112,27 @@ Result locate(const Paths& paths, Inspect inspect) {
     return found ? Result::Ready : named;
 }
 
+template<class Inspect>
+Result locate(const Paths& paths, Inspect inspect, const LegacyCandidates* index=nullptr,
+              const std::string& identity={}) {
+    Result canonical = inspect_pair(paths.keyed, false, inspect);
+    if (canonical != Result::Missing || same_path(paths.keyed,paths.legacy)) return canonical;
+    return locate_legacy(paths,inspect,index,identity);
+}
+
 // Discover every owned persistent old copy before deleting the keyed copy.
 // A foreign basename collision is preserved, including mixed old journals.
 template<class Inspect>
-Result erase(const Paths& paths, Inspect inspect) {
+Result erase(const Paths& paths, Inspect inspect, const LegacyCandidates* index=nullptr,
+             const std::string& identity={},std::vector<std::string>* removed=nullptr) {
+    if(removed)removed->clear();
     std::vector<std::string> owned;
     auto collect = [&](const std::string& base, bool shared, bool direct) {
         for (const std::string suffix : {".previous", ".tmp", ""}) {
             const auto file = base + suffix;
             const Result result = inspect(file);
             if (result == Result::Ready) owned.push_back(file);
+            else if (result == Result::WrongMidlet) return result;
             else if (!shared && result == Result::WrongGame) return result;
             else if (result == Result::Unreadable && (!shared || direct)) return result;
         }
@@ -97,15 +140,23 @@ Result erase(const Paths& paths, Inspect inspect) {
     };
     if (!same_path(paths.keyed,paths.legacy)) {
         std::vector<std::string> aliases;
-        if (!legacy_names(paths.legacy, aliases)) return Result::Unreadable;
-        if (collect(paths.legacy, true, true) != Result::Ready) return Result::Unreadable;
-        for (const auto& path : aliases)
-            if (!same_path(path,paths.legacy)) collect(path,true,false);
+        if(index&&!identity.empty())aliases=index->candidates(identity);
+        else if(!legacy_names(paths.legacy,aliases))return Result::Unreadable;
+        const auto direct=collect(paths.legacy,true,true);
+        if (direct != Result::Ready) return direct;
+        for (const auto& path : aliases) {
+            if (same_path(path,paths.legacy)) continue;
+            const auto alias=collect(path,true,false);
+            if (alias != Result::Ready) return alias;
+        }
     }
     const auto result = collect(paths.keyed, false, true);
     if (result != Result::Ready) return result;
     if (owned.empty()) return Result::Missing;
-    for (const auto& file : owned) if (std::remove(file.c_str()) != 0) return Result::Unreadable;
+    for(const auto& file:owned){
+        if(std::remove(file.c_str())!=0)return Result::Unreadable;
+        if(removed)removed->push_back(file);
+    }
     return Result::Ready;
 }
 } // namespace instant_slots

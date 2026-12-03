@@ -8,6 +8,7 @@ public class ImageItem extends Item {
     String alt;
     public ImageItem(String label, Image image, int layout, String alt) {
         this.label = label;
+        super.setLayout(layout);
         this.image = image;
         this.alt = alt;
     }

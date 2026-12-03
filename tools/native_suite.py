@@ -15,7 +15,7 @@ def compiler_inputs(name, uses_puff, puff, raster_line):
         flags.append("-DJ2ME_SEPARATE_RASTER_LINE")
         objects.append(raster_line)
     if name in ("MenuAcquireLogChecks", "MenuIoChecks", "MenuPackChecks", "MenuBrowseIoChecks",
-                "MenuPackFillChecks", "MenuSubmitPolicyChecks", "MenuIconPageChecks", "MenuPageStressChecks"):
+                "M3GAsyncImageTargetChecks", "MenuPackFillChecks", "MenuSubmitPolicyChecks", "MenuIconPageChecks", "MenuPageStressChecks"):
         objects.append("-pthread")
     if name == "Compat217Checks":
         objects.append("-Wl,--wrap=statvfs")
@@ -31,6 +31,8 @@ def invocations(name, root, classes, directory):
         return [("", [str(classes), api, directory])]
     if name == "MenuSortChecks":
         return [("", [directory])]
+    if name == "M3GAsyncImageTargetChecks":
+        return [("", [str(classes), api])]
     if name == "Micro3DTargetBridgeChecks":
         return [("", [api])]
     if name == "J2S5PayloadChecks":

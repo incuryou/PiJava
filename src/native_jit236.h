@@ -22,7 +22,7 @@ namespace jit236 {
 constexpr unsigned MaxLocals=32,MaxStack=64,MaxCode=512,MaxOps=128;
 struct Site { uint64_t epoch=0; uint32_t calls=0; int entry=-1;
     uint64_t resource_generation=0;bool resource_wait=false; };
-struct Constant { bool integer=false; int32_t value=0; };
+struct Constant { bool integer=false; int32_t value=0; bool is_ref=false; };
 struct Spec {
     const uint8_t* code=nullptr;size_t size=0;
     const std::string* descriptor=nullptr;uint16_t flags=0,max_locals=0,max_stack=0;
@@ -227,6 +227,10 @@ public:
     void swap(Executable& o)noexcept{std::swap(fn,o.fn);std::swap(size,o.size);std::swap(id,o.id);memory_.swap(o.memory_);}
     void close(){memory_.close();fn=nullptr;size=0;id=0;}
     bool executable()const{return memory_.executable();}
+#if !defined(__SWITCH__) && defined(J2ME_TEST_MOCK_EXEC)
+    void test_attach_mock(Fn f,uint32_t code_id){memory_.test_attach_mock();fn=f;size=64;id=code_id;}
+    void test_detach_mock(){memory_.test_detach_mock();fn=nullptr;size=0;id=0;}
+#endif
     static const char*& last_error(){static const char* e="none";return e;}
     static uint32_t& last_result(){static uint32_t r=0;return r;}
     static int& fault(){static int f=0;return f;}

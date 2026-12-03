@@ -176,6 +176,10 @@ public:
     ~CodeSlice(){close();}
     void swap(CodeSlice& other){block.swap(other.block);std::swap(page,other.page);std::swap(pages,other.pages);}
     bool executable()const{return block && block->executable;}
+#if !defined(__SWITCH__) && defined(J2ME_TEST_MOCK_EXEC)
+    void test_attach_mock(){block=std::make_shared<CodeBlock>();block->executable=true;block->dedicated=true;pages=0;}
+    void test_detach_mock(){block.reset();pages=0;}
+#endif
     void* address()const{return block?block->rx(page*CodePage):nullptr;}
     void close(){
         if(!block)return;auto& s=code_pool_stats();--s.slices;s.used_bytes-=pages*CodePage;

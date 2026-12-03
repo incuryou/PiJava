@@ -4,6 +4,8 @@
 
 Pi Java is a J2ME / MIDP emulator for Nintendo Switch homebrew. It runs Java mobile game JARs with instant snapshots, per-game controls and display settings, and selected M3G, MascotCapsule Micro3D, and vendor APIs.
 
+The main branch contains **0.2.130-R53-f3d-V8-input**. The 30 and 60 FPS modes include long-press and double-tap timing corrections. [Input timing notes in Chinese](docs/V8-INPUT-WINDOWS-CN.md)
+
 [Latest release](https://github.com/incuryou/PiJava/releases/tag/v0.2.130-R53-fix) · [中文](README.md) · [Usage](docs/USAGE.md) · [Build](docs/BUILDING.md) · [Project status](docs/STATUS.md)
 
 ## Download and play

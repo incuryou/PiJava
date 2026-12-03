@@ -11,7 +11,11 @@
 #include "api_state_envelope.h"
 #include "api_sets_generated.h"
 #include "rebuilt_api_frames.h"
+#include "r53_fix_api_frames.h"
 #include "j2s5_payload.h"
+#include "ui/io_commit_hook.h"
+#include <atomic>
+#include <mutex>
 
 using j2s5::SavState;
 using j2s5::SavValue;
@@ -232,13 +236,14 @@ static bool sav_display_roots(const SavState& s) {
 static bool sav_read_api_envelope(const std::string& bytes, api_state_envelope::RecordView& record,
                                   std::string& error) {
     static const std::vector<std::string> ids{
-        api_sets::active_id, rebuilt_api_frames::id, previous_api_frames::id
+        api_sets::active_id, rebuilt_api_frames::id, r53_fix_api_frames::id, previous_api_frames::id
     };
     return api_state_envelope::decode_view(bytes,ids,record,error);
 }
-static bool sav_old_api_class_unsafe(const std::string& name) {
-    const auto& changed = rebuilt_api_frames::changed_classes;
-    return std::find(changed.begin(),changed.end(),name)!=changed.end();
+static bool sav_old_api_class_unsafe(const api_state_envelope::RecordView& record,const std::string& name) {
+    const auto has_name=[&](const auto& changed){return std::find(changed.begin(),changed.end(),name)!=changed.end();};
+    return record.api==r53_fix_api_frames::id ? has_name(r53_fix_api_frames::changed_classes)
+                                                : has_name(rebuilt_api_frames::changed_classes);
 }
 static bool sav_old_api_frame_unsafe(const api_state_envelope::RecordView& record,
                                      const std::string& cls, const std::string& name,
@@ -246,10 +251,14 @@ static bool sav_old_api_frame_unsafe(const api_state_envelope::RecordView& recor
     if(record.legacy && cls=="javax/microedition/lcdui/game/Sprite")return true;
     if((record.legacy||record.api==previous_api_frames::id) &&
        !previous_api_frames::compatible(cls,name,desc,pc,op_pc))return true;
-    if(sav_old_api_class_unsafe(cls))return true;
-    for(const auto& method:rebuilt_api_frames::changed)
-        if(cls==method.owner && name==method.name && desc==method.descriptor)return true;
-    return false;
+    if(sav_old_api_class_unsafe(record,cls))return true;
+    const auto has_frame=[&](const auto& changed){
+        return std::any_of(changed.begin(),changed.end(),[&](const auto& method){
+            return cls==method.owner && name==method.name && desc==method.descriptor;
+        });
+    };
+    return record.api==r53_fix_api_frames::id ? has_frame(r53_fix_api_frames::changed)
+                                                : has_frame(rebuilt_api_frames::changed);
 }
 static bool decode_state(const std::string& bytes, SavState& out) {
     SavState s;
@@ -265,7 +274,7 @@ static bool decode_state(const std::string& bytes, SavState& out) {
         }
     }
     if(record.api!=api_sets::active_id){
-        if(std::any_of(s.classes.begin(),s.classes.end(),[](const auto& cls){return sav_old_api_class_unsafe(cls.name);})){
+        if(std::any_of(s.classes.begin(),s.classes.end(),[&](const auto& cls){return sav_old_api_class_unsafe(record,cls.name);})){
             log_line("SAVE rejected: previous_api_class_changed");return false;
         }
         auto unsafe=[&](const SavThread& thread){
@@ -284,47 +293,97 @@ using InstantStateReadiness = instant_slots::Result;
 static instant_slots::Paths instant_slot_paths(const std::string& jar, const std::string& identity) {
     return {instant_state_path("sha256-" + sav_suite_fingerprint(identity)), instant_state_path(jar)};
 }
-// Session cache of J2S6 slots already fully validated on restore or written by save.
-// Re-verifying before overwrite checks stat(size, mtime) plus all 208 J2S6 header bytes
-// (including API id, jar SHA-256, payload length, and 64-hex payload SHA-256) in 0.1 ms.
+static const std::string& live_instant_midlet() {
+    static const std::string none;
+    const auto& heap=VMS_HEAP(g_heap);
+    const int root=VMS_EXEC(g_midlet);
+    if(root<=0 || size_t(root)>=heap.size())return none;
+    const int cls=heap[root].cls;
+    const auto& classes=VMS_CL(g_classes);
+    return cls>=0 && size_t(cls)<classes.size()?classes[cls].name:none;
+}
+// Session cache of J2S6 and bare J2S5 slots already fully validated on restore or written by save.
+// Re-verifying before overwrite checks stat(size, mtime) plus up to 208 prefix bytes
+// (all 208 J2S6 envelope bytes or the leading J2S5 prefix) in ~0.1 ms.
 struct VerifiedSaveSlot {
-    std::string path, identity;
+    std::string path, identity, midlet;
     uint64_t size = 0;
     int64_t mtime = 0;
+    size_t header_len = 0;
     char header[api_state_envelope::header_size] = {};
 };
+static std::mutex g_verified_save_slots_mu;
 static std::vector<VerifiedSaveSlot> g_verified_save_slots;
 static void verified_slot_erase(const std::string& path) {
+    std::lock_guard<std::mutex> lk(g_verified_save_slots_mu);
     g_verified_save_slots.erase(
         std::remove_if(g_verified_save_slots.begin(), g_verified_save_slots.end(),
                        [&](const VerifiedSaveSlot& e) { return e.path == path; }),
         g_verified_save_slots.end());
 }
-static void verified_slot_record(const std::string& path, const std::string& identity, const char* hdr, size_t hdr_len) {
-    if (path.empty() || identity.empty() || !hdr || hdr_len < api_state_envelope::header_size) return;
-    if (std::memcmp(hdr, "J2S6", 4) != 0) return;
+static void verified_slot_record(const std::string& path, const std::string& identity, const char* hdr, size_t hdr_len,
+                                 const std::string& midlet = {}) {
+    if (path.empty() || identity.empty() || !hdr || hdr_len < 4) return;
+    const bool is_j2s6 = (hdr_len >= api_state_envelope::header_size && std::memcmp(hdr, "J2S6", 4) == 0);
+    const bool is_j2s5 = (std::memcmp(hdr, "J2S5", 4) == 0);
+    if (!is_j2s6 && !is_j2s5) return;
     struct stat st{};
     if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
-    verified_slot_erase(path);
-    if (g_verified_save_slots.size() >= 16) g_verified_save_slots.erase(g_verified_save_slots.begin());
+    const size_t keep = std::min(hdr_len, api_state_envelope::header_size);
+    std::lock_guard<std::mutex> lk(g_verified_save_slots_mu);
+    g_verified_save_slots.erase(
+        std::remove_if(g_verified_save_slots.begin(), g_verified_save_slots.end(),
+                       [&](const VerifiedSaveSlot& e) { return e.path == path; }),
+        g_verified_save_slots.end());
+    if (g_verified_save_slots.size() >= 32) g_verified_save_slots.erase(g_verified_save_slots.begin());
     VerifiedSaveSlot e;
-    e.path = path; e.identity = identity;
+    e.path = path; e.identity = identity; e.midlet = midlet;
     e.size = uint64_t(st.st_size); e.mtime = int64_t(st.st_mtime);
-    std::memcpy(e.header, hdr, api_state_envelope::header_size);
+    e.header_len = keep;
+    std::memcpy(e.header, hdr, keep);
     g_verified_save_slots.push_back(std::move(e));
 }
-static bool verified_slot_matches(const std::string& path, const std::string& identity) {
-    for (const auto& e : g_verified_save_slots) {
-        if (e.path != path || e.identity != identity) continue;
-        struct stat st{};
-        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
-        if (uint64_t(st.st_size) != e.size || int64_t(st.st_mtime) != e.mtime) return false;
-        char buf[api_state_envelope::header_size];
-        size_t got = 0; bool missing = false;
-        if (!instant_state_file::read_prefix(path, buf, sizeof(buf), got, missing)) return false;
-        return got == sizeof(buf) && std::memcmp(buf, e.header, sizeof(buf)) == 0;
+static bool verified_slot_matches(const std::string& path, const std::string& identity,
+                                  const std::string& expected_midlet) {
+    VerifiedSaveSlot snap;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_verified_save_slots_mu);
+        for (const auto& e : g_verified_save_slots) {
+            if (e.path != path || e.identity != identity ||
+                (!expected_midlet.empty() && e.midlet != expected_midlet)) continue;
+            snap = e;
+            found = true;
+            break;
+        }
     }
-    return false;
+    if (!found || snap.header_len < 4) return false;
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if (uint64_t(st.st_size) != snap.size || int64_t(st.st_mtime) != snap.mtime) return false;
+    char buf[api_state_envelope::header_size];
+    size_t got = 0; bool missing = false;
+    if (!instant_state_file::read_prefix(path, buf, snap.header_len, got, missing)) return false;
+    return got == snap.header_len && std::memcmp(buf, snap.header, snap.header_len) == 0;
+}
+struct AsyncInstantSaveReport {
+    bool pending = false;
+    bool ok = false;
+    size_t raw_bytes = 0;
+    size_t stored_bytes = 0;
+    int64_t compress_sha_us = 0;
+    int64_t io_us = 0;
+    std::string path;
+};
+static std::atomic<uint64_t> g_instant_save_commit_gen{0};
+static std::mutex g_async_save_report_mu;
+static AsyncInstantSaveReport g_async_save_report;
+static bool take_async_instant_save_report(AsyncInstantSaveReport& out) {
+    std::lock_guard<std::mutex> lk(g_async_save_report_mu);
+    if (!g_async_save_report.pending) return false;
+    out = std::move(g_async_save_report);
+    g_async_save_report = AsyncInstantSaveReport{};
+    return true;
 }
 // Cheaply skip unrelated enveloped slots during legacy rename discovery. An
 // affirmative ownership decision always checks the complete payload and suite.
@@ -336,7 +395,7 @@ struct SlotReadTiming {
 };
 static InstantStateReadiness inspect_instant_file(const std::string& file, const std::string& identity,
                                                   SavState* out=nullptr, SlotReadTiming* timing=nullptr,
-                                                  bool skip_foreign=false) {
+                                                  bool skip_foreign=false, const std::string& expected_midlet={}) {
     using R = InstantStateReadiness;
     if (skip_foreign && api_state_envelope::fingerprint(identity)) {
         char prefix[136]{}; size_t got = 0; bool missing = false;
@@ -361,8 +420,9 @@ static InstantStateReadiness inspect_instant_file(const std::string& file, const
         auto frame_unsafe = [&](const std::string& fcls, const std::string& fname, const std::string& fdesc, int fpc, int fop_pc) {
             return sav_old_api_frame_unsafe(record,fcls,fname,fdesc,fpc,fop_pc);
         };
+        auto class_unsafe = [&](const std::string& name){return sav_old_api_class_unsafe(record,name);};
         if (!j2s5::inspect_state_payload(record.payload, record.payload_size, int(ThreadState::Terminated),
-                                         check_api, frame_unsafe, sav_old_api_class_unsafe, sum)) {
+                                         check_api, frame_unsafe, class_unsafe, sum, expected_midlet)) {
             return R::Unreadable;
         }
         if (!record.legacy && record.jar != sav_suite_fingerprint(sum.rms)) {
@@ -380,8 +440,10 @@ static InstantStateReadiness inspect_instant_file(const std::string& file, const
         }
         if (identity.empty() || sum.rms != identity) return R::WrongGame;
         if (!sum.display_roots_ok) return R::Unreadable;
-        if (bytes.size() >= api_state_envelope::header_size && bytes.compare(0, 4, "J2S6") == 0) {
-            verified_slot_record(file, identity, bytes.data(), api_state_envelope::header_size);
+        if (!sum.midlet_matches) return R::WrongMidlet;
+        if (bytes.size() >= 4 && (bytes.compare(0, 4, "J2S6") == 0 || bytes.compare(0, 4, "J2S5") == 0)) {
+            verified_slot_record(file, identity, bytes.data(),
+                                 std::min(bytes.size(), api_state_envelope::header_size), expected_midlet);
         }
         return R::Ready;
     }
@@ -389,23 +451,30 @@ static InstantStateReadiness inspect_instant_file(const std::string& file, const
     if (!decode_state(bytes,state)) return R::Unreadable;
     if (identity.empty() || state.rms != identity) return R::WrongGame;
     if (!sav_display_roots(state)) return R::Unreadable;
+    if (!expected_midlet.empty() && state.heap[state.midlet].cls != expected_midlet) return R::WrongMidlet;
     *out = std::move(state);
     if (timing) {
         timing->read_done = read_done;
         timing->format = bytes.substr(0,4);
         timing->matched_file = file;
-        timing->header208 = (bytes.size() >= api_state_envelope::header_size && bytes.compare(0, 4, "J2S6") == 0)
-            ? bytes.substr(0, api_state_envelope::header_size) : std::string{};
+        timing->header208 = (bytes.size() >= 4 && (bytes.compare(0, 4, "J2S6") == 0 || bytes.compare(0, 4, "J2S5") == 0))
+            ? bytes.substr(0, std::min(bytes.size(), api_state_envelope::header_size)) : std::string{};
     }
     return R::Ready;
 }
 static InstantStateReadiness read_instant_slot(const std::string& jar, const std::string& identity,
-                                               SavState& state, SlotReadTiming* timing=nullptr) {
+                                               SavState& state, SlotReadTiming* timing=nullptr,
+                                               const std::string& expected_midlet={}) {
+    host_io_hook::flush_domain(host_io_hook::InstantSave);
     if (identity.empty()) return InstantStateReadiness::WrongGame;
     const auto paths=instant_slot_paths(jar,identity);
     return instant_slots::locate(paths, [&](const std::string& file) {
-        return inspect_instant_file(file,identity,&state,timing,instant_slots::other_basename(paths,file));
+        return inspect_instant_file(file,identity,&state,timing,instant_slots::other_basename(paths,file),expected_midlet);
+#ifdef __SWITCH__
+    },current_legacy_index(),identity);
+#else
     });
+#endif
 }
 // Legacy class IDs refer to the saved class sequence, never today's load order.
 static std::string sav_wait_name(const SavState& s, const SavThread& t) {
@@ -425,9 +494,8 @@ static int sav_owner(const SavState& s, const SavClass& c) {
     for (size_t i = 0; i < s.threads.size(); ++i) inspect(s.threads[i], int(i + 1));
     return owner;
 }
-// Load fresh metadata in a private heap. ConstantValue strings may allocate
-// while preparing classes, and the live class cache may belong to another JAR.
-// Swapping deques preserves the live Method pointers held by suspended frames.
+// Validate against private class and heap tables. Swapping deques preserves
+// the live Method pointers held by suspended frames.
 struct SavPreparedClasses {
     std::deque<Class> classes;
     std::unordered_map<std::string, int> class_index;
@@ -482,7 +550,7 @@ static bool validate_state(const SavState& s,bool use_saved_size=false,SavPrepar
     auto tid = [&](int id) { return id >= 0 && size_t(id) <= s.threads.size(); };
     auto name = [&](const std::string& n) {
         if (n.empty() || n.size() > 65535 || n.find('\0') != std::string::npos || n.find('.') != std::string::npos) return false;
-        return load_class_file(n, false) >= 0;
+        return load_class_file(n, ClassLoadMode::Snapshot) >= 0;
     };
     if (!sav_display_roots(s)) return reject("display roots");
     std::unordered_map<std::string, const SavClass*> classes;
@@ -589,9 +657,9 @@ static bool validate_state(const SavState& s,bool use_saved_size=false,SavPrepar
     for (auto& c : s.clips) if (!ref(c.ref)) return reject("clip");
     for (int r : s.serial) if (!r || !ref(r)) return reject("serial callback");
     // Retain only this restore's freshly parsed, fully checked metadata. Every
-    // class must have saved statics so no private-heap ConstantValue reference
-    // can survive replacing that heap. Unusual incomplete states keep the
-    // original apply path and its class preparation order.
+    // class must have saved statics so the new heap gets the actual saved
+    // ConstantValue references. Incomplete states keep normal class loading
+    // and initialize constants during apply.
     if(prepared) {
         bool complete=true;
         for(const auto& c:VMS_CL(g_classes)) if(!classes.count(c.name)){complete=false;break;}
@@ -782,6 +850,7 @@ static bool apply_state(const SavState& s,bool use_saved_size=false,SavApplyTimi
     if (!validate_state(s,use_saved_size,&prepared)) return false;
     if(timing){timing->preflight_us=paint_clock_us()-preflight_begin;timing->metadata_reused=!prepared.classes.empty();}
     if(!host_render_lifecycle::barrier(m3g_raster_scope::Boundary::Save)||!host_render_lifecycle::epoch_changed(uint64_t(resver::g_epoch)+1))return false;
+    input_window_reset(); // The incoming state owns a different set of input observations.
     if (instant) {
         auto& clock = VMS_EXEC(g_save_clock);
         clock.valid = false;
@@ -941,8 +1010,9 @@ J2ME_ISP_DECL_LAUNCHED_PATH
 // Single-pass direct J2S6 serializer from live VM state: produces byte-for-byte
 // identical output to capture_state() + encode_state() + api_state_envelope::encode()
 // without deep-copying the heap or reallocating the output buffer.
-static bool encode_live_state_j2s6(const std::string& jar, std::string& out_bytes,
-                                   size_t& out_heap, size_t& out_threads, size_t& out_audio) {
+static bool capture_live_state_j2s5_buffer(const std::string& jar, std::string& out_bytes,
+                                           std::string& out_jar_fp,
+                                           size_t& out_heap, size_t& out_threads, size_t& out_audio) {
     out_heap = out_threads = out_audio = 0;
     for (const auto& t : VMS_EXEC(g_threads)) if (t.state == ThreadState::Terminated && t.executing) {
         log_line("SAVE invalid state: terminated worker is still executing"); return false;
@@ -1161,8 +1231,7 @@ static bool encode_live_state_j2s6(const std::string& jar, std::string& out_byte
         for (const auto& e : p.events) { w.i64(int64_t(e.at)); w.u32(e.order); w.u32(e.tempo); w.u8(e.status); w.u8(e.a); w.u8(e.b); }
     }
 
-    std::string error;
-    if (!api_state_envelope::encode_in_place(api_sets::active_id, sav_suite_fingerprint(rms), w.b, error)) return false;
+    out_jar_fp = sav_suite_fingerprint(rms);
     out_heap = heap.size();
     out_threads = threads.size();
     out_audio = audio.size();
@@ -1170,8 +1239,17 @@ static bool encode_live_state_j2s6(const std::string& jar, std::string& out_byte
     return true;
 }
 
-static bool save_instant_state(const std::string& jar, bool* audio_pending = nullptr) {
+static bool encode_live_state_j2s6(const std::string& jar, std::string& out_bytes,
+                                   size_t& out_heap, size_t& out_threads, size_t& out_audio) {
+    std::string jar_fp, error;
+    if (!capture_live_state_j2s5_buffer(jar, out_bytes, jar_fp, out_heap, out_threads, out_audio)) return false;
+    return api_state_envelope::encode_in_place_v2(api_sets::active_id, jar_fp, out_bytes, error);
+}
+
+static bool save_instant_state(const std::string& jar, bool* audio_pending = nullptr,
+                              const std::string& expected_midlet={}, bool* other_midlet=nullptr) {
     if(audio_pending)*audio_pending=false;
+    if(other_midlet)*other_midlet=false;
     if(startup_state_blocked()){log_line("STARTUP save_refused reason=initialization_pending");return false;}
     if(r4::state.active){log_line("R4 save unsupported before I/O");return false;}
     const int64_t save_t0 = paint_clock_us();
@@ -1191,14 +1269,29 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
       if (snapshot_freezable(reasons)) { ++g_snap_check.freezable; log_line("SAVE check freezable=1 gpu_fence=untracked"); }
       else { ++g_snap_check.would_refuse; log_line("SAVE check freezable=0 reasons="+reasons+" would_refuse=1 action=observe_only"); } }
     if (VMS_RS(g_current) <= 0) { log_line("SAVE refused: no current display"); return false; }
-    const auto paths = instant_slot_paths(jar,VMS_PLAT(g_rms_suite));
+    using R=InstantStateReadiness;
+    const auto& identity=VMS_PLAT(g_rms_suite);
+    const auto paths = instant_slot_paths(jar,identity);
     const auto& path = paths.keyed;
+    host_io_hook::flush_domain(host_io_hook::InstantSave);
     const int64_t inspect_t0 = paint_clock_us();
-    bool pre_hit = false;
+    bool pre_hit = false, keyed_present=false;
+    auto inspect_owned=[&](const std::string& file){
+        if (verified_slot_matches(file, identity, expected_midlet)) {
+            pre_hit = true;
+            return R::Ready;
+        }
+        return inspect_instant_file(file,identity,nullptr,nullptr,instant_slots::other_basename(paths,file),expected_midlet);
+    };
+    auto other_application=[&]{
+        if(other_midlet)*other_midlet=true;
+        log_line("SAVE refused: slot belongs to another application");
+        return false;
+    };
     for (const std::string suffix : {"", ".previous", ".tmp"}) {
         const std::string target = path + suffix;
-        if (suffix.empty() && verified_slot_matches(target, VMS_PLAT(g_rms_suite))) {
-            pre_hit = true;
+        if (suffix.empty() && verified_slot_matches(target, identity, expected_midlet)) {
+            pre_hit = true;keyed_present=true;
             continue;
         }
         if (!suffix.empty()) {
@@ -1206,21 +1299,98 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
             errno = 0;
             if (stat(target.c_str(), &st) != 0 && errno == ENOENT) continue;
         }
-        const auto owner = inspect_instant_file(target, VMS_PLAT(g_rms_suite));
-        if (owner != InstantStateReadiness::Ready && owner != InstantStateReadiness::Missing) return false;
+        const auto owner = inspect_owned(target);
+        if (owner == R::WrongMidlet) return other_application();
+        if (owner != R::Ready && owner != R::Missing) return false;
+        if (owner == R::Ready && suffix != ".tmp") keyed_present=true;
+    }
+    // With no readable keyed slot, keep a sibling's old basename slot visible
+    // to launcher X. Writing the keyed slot would otherwise hide that save.
+    if (!keyed_present && !expected_midlet.empty() && !instant_slots::same_path(paths.keyed,paths.legacy)) {
+#ifdef __SWITCH__
+        const auto* index=current_legacy_index();
+        if (!index && g_save_probe_available) {g_legacy_save_wait=true;return false;}
+        if(instant_slots::locate_legacy(paths,inspect_owned,index,identity)==R::WrongMidlet)return other_application();
+#else
+        if(instant_slots::locate_legacy(paths,inspect_owned)==R::WrongMidlet)return other_application();
+#endif
     }
     const int64_t encode_t0 = paint_clock_us();
-    std::string bytes;
+    std::string raw_buf, jar_fp;
     size_t saved_heap = 0, saved_threads = 0, saved_audio = 0;
-    if (!encode_live_state_j2s6(jar, bytes, saved_heap, saved_threads, saved_audio)) return false;
+    if (!capture_live_state_j2s5_buffer(jar, raw_buf, jar_fp, saved_heap, saved_threads, saved_audio)) return false;
+    const size_t raw_bytes = raw_buf.size();
+    const std::string midlet_name = live_instant_midlet();
+    const auto async_commit = host_io_hook::submit_p1();
+    if (async_commit) {
+        const int64_t queue_t0 = paint_clock_us();
+        verified_slot_erase(path);
+        const std::string api_id = api_sets::active_id;
+        const std::string save_path = path;
+        const std::string save_identity = identity;
+        auto buf_ptr = std::make_shared<std::string>(std::move(raw_buf));
+        const bool queued = async_commit(host_io_hook::InstantSave,
+            [buf_ptr, api_id, jar_fp, save_path, save_identity, midlet_name, raw_bytes]() -> bool {
+                const int64_t c0 = paint_clock_us();
+                std::string err;
+                if (!api_state_envelope::encode_in_place_v2(api_id, jar_fp, *buf_ptr, err)) {
+                    verified_slot_erase(save_path);
+                    std::lock_guard<std::mutex> lk(g_async_save_report_mu);
+                    g_async_save_report = {true, false, raw_bytes, 0, paint_clock_us() - c0, 0, save_path};
+                    return false;
+                }
+                const int64_t io0 = paint_clock_us();
+                mkdir("sdmc:/switch", 0777);
+                mkdir("sdmc:/switch/j2me", 0777);
+                mkdir("sdmc:/switch/j2me/state", 0777);
+                const bool ok = instant_state_file::save(save_path, *buf_ptr);
+                const int64_t done = paint_clock_us();
+                const size_t stored_bytes = buf_ptr->size();
+                if (ok) {
+                    verified_slot_record(save_path, save_identity, buf_ptr->data(), buf_ptr->size(), midlet_name);
+                    g_instant_save_commit_gen.fetch_add(1, std::memory_order_release);
+                } else {
+                    verified_slot_erase(save_path);
+                }
+                std::string().swap(*buf_ptr);
+                {
+                    std::lock_guard<std::mutex> lk(g_async_save_report_mu);
+                    g_async_save_report = {true, ok, raw_bytes, stored_bytes, io0 - c0, done - io0, save_path};
+                }
+                return ok;
+            },
+            "即时存档写入失败，请检查 SD 卡", 0);
+        if (queued) {
+            const int64_t done = paint_clock_us();
+            log_line("SAVE instant async=1 raw_bytes=" + std::to_string(raw_bytes) +
+                     " heap=" + std::to_string(saved_heap) +
+                     " threads=" + std::to_string(saved_threads) + " audio=" + std::to_string(saved_audio) +
+                     " path=" + path +
+                     " bezel=" + std::to_string(J2ME_ISP(g_menu_settings).bezel) +
+                     " show_fps=" + std::to_string(J2ME_ISP(g_menu_settings).show_fps ? 1 : 0) +
+                     " speed=" + host_speed::log_name(VMS_EXEC(g_speed_cap)));
+            log_line("SAVE_TIMING inspect_us=" + std::to_string(encode_t0 - inspect_t0) +
+                     " encode_sha_us=" + std::to_string(queue_t0 - encode_t0) +
+                     " io_us=" + std::to_string(done - queue_t0) +
+                     " total_us=" + std::to_string(done - save_t0) +
+                     " pre_cache=" + std::to_string(pre_hit ? 1 : 0) + " async=1");
+            p8_count_summary("save", false);
+            j2melog::request_flush();
+            return true;
+        }
+        raw_buf = std::move(*buf_ptr);
+    }
+    std::string encode_err;
+    if (!api_state_envelope::encode_in_place_v2(api_sets::active_id, jar_fp, raw_buf, encode_err)) return false;
     const int64_t io_t0 = paint_clock_us();
     mkdir("sdmc:/switch", 0777);
     mkdir("sdmc:/switch/j2me", 0777);
     mkdir("sdmc:/switch/j2me/state", 0777);
-    if (!instant_state_file::save(path, bytes)) { verified_slot_erase(path); return false; }
-    verified_slot_record(path, VMS_PLAT(g_rms_suite), bytes.data(), bytes.size());
+    if (!instant_state_file::save(path, raw_buf)) { verified_slot_erase(path); return false; }
+    verified_slot_record(path, identity, raw_buf.data(), raw_buf.size(), midlet_name);
     const int64_t io_done = paint_clock_us();
-    log_line("SAVE instant bytes=" + std::to_string(bytes.size()) + " heap=" + std::to_string(saved_heap) +
+    log_line("SAVE instant bytes=" + std::to_string(raw_buf.size()) + " raw_bytes=" + std::to_string(raw_bytes) +
+             " heap=" + std::to_string(saved_heap) +
              " threads=" + std::to_string(saved_threads) + " audio=" + std::to_string(saved_audio) +
              " path=" + path +
              " bezel=" + std::to_string(J2ME_ISP(g_menu_settings).bezel) +
@@ -1230,7 +1400,7 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
              " encode_sha_us=" + std::to_string(io_t0 - encode_t0) +
              " io_us=" + std::to_string(io_done - io_t0) +
              " total_us=" + std::to_string(io_done - save_t0) +
-             " pre_cache=" + std::to_string(pre_hit ? 1 : 0));
+             " pre_cache=" + std::to_string(pre_hit ? 1 : 0) + " async=0");
     p8_count_summary("save", false); // P8.2: HOME/close may follow; window stays open (cumulative)
     j2melog::request_flush(); // P8.7: wake async logger on Core 2 without stalling Core 0 UI
     return true;
@@ -1240,58 +1410,101 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
 // audio_suspend(true) -> SwitchAudioSink::suspend -> audoutStopAudioOut, which synchronizes
 // with the playing block before returning. The previous pause state is restored afterwards.
 // J2S5 bytes are unaffected (the engine pause flag is not part of the state), RMS is not touched.
-static bool sheet_save_instant_state(const std::string& jar, bool* audio_pending = nullptr) {
+static bool sheet_save_instant_state(const std::string& jar, bool* audio_pending = nullptr,
+                                    const std::string& expected_midlet={},bool* other_midlet=nullptr) {
     if(audio_pending)*audio_pending=false;
+    if(other_midlet)*other_midlet=false;
     if(r4::state.active)return false;
     const bool was_paused = VMS_PLAT(g_audio).paused();
     if (!was_paused) audio_suspend(true);
-    const bool ok = save_instant_state(jar,audio_pending);
+    const bool ok = save_instant_state(jar,audio_pending,expected_midlet,other_midlet);
     if (!was_paused) audio_suspend(false);
     return ok;
 }
-static InstantStateReadiness delete_owned_instant_state(const std::string& jar,const std::string& identity) {
-    if (jar.empty() || identity.empty()) return InstantStateReadiness::Unreadable;
+static InstantStateReadiness delete_owned_instant_state(const std::string& jar,const std::string& identity,
+                                                        const std::string& expected_midlet={}) {
+    using R=InstantStateReadiness;
+    host_io_hook::flush_domain(host_io_hook::InstantSave);
+    if (jar.empty() || identity.empty()) return R::Unreadable;
+#ifdef __SWITCH__
+    const auto* index=current_delete_index();
+    if(!index&&g_save_probe_available)return indexed_delete_wait();
+#endif
     const auto paths=instant_slot_paths(jar,identity);
+    const auto started=paint_clock_us();
     verified_slot_erase(paths.keyed);
     verified_slot_erase(paths.legacy);
-    return instant_slots::erase(paths, [&](const std::string& file) {
-        return inspect_instant_file(file,identity,nullptr,nullptr,instant_slots::other_basename(paths,file));
-    });
+    std::vector<std::string> removed;
+    const auto result=instant_slots::erase(paths, [&](const std::string& file) {
+        return inspect_instant_file(file,identity,nullptr,nullptr,instant_slots::other_basename(paths,file),expected_midlet);
+#ifdef __SWITCH__
+    },index,identity,&removed);
+    const auto checked=paint_clock_us();
+    publish_indexed_delete(paths,identity,result,removed);
+    log_line("SAVE_DELETE_TIMING indexed="+std::to_string(index!=nullptr)+
+        " delete_us="+std::to_string(checked-started)+
+        " mark_us="+std::to_string(paint_clock_us()-checked)+
+        " removed="+std::to_string(removed.size())+" result="+std::to_string(int(result)));
+#else
+    },nullptr,{},&removed);
+    (void)started;
+#endif
+    return result;
 }
 static InstantStateReadiness delete_selected_instant_state(const std::string& jar) {
+#ifdef __SWITCH__
+    if(g_save_probe_available&&!current_delete_index())return indexed_delete_wait();
+#endif
+    const auto begin=paint_clock_us();
     std::vector<uint8_t> bytes; std::string error;
     if (!read_jar(jar,bytes,error)) return InstantStateReadiness::Unreadable;
-    return delete_owned_instant_state(jar,rms_jar_identity(bytes.data(),bytes.size()));
+    const auto done=paint_clock_us();
+    auto r=delete_owned_instant_state(jar,rms_jar_identity(bytes.data(),bytes.size()));
+    log_line("SAVE_DELETE_REQUEST selected_jar_bytes="+std::to_string(bytes.size())+
+             " jar_read_us="+std::to_string(done-begin)+
+             " after_read_us="+std::to_string(paint_clock_us()-done));
+    return r;
 }
-// Safe in a frozen game; full class/heap preflight happens after retirement.
+// Fast ownership/status check for callers that do not apply a snapshot.
 static InstantStateReadiness check_instant_state(const std::string& jar,const std::string& identity) {
+    host_io_hook::flush_domain(host_io_hook::InstantSave);
     if (identity.empty()) return InstantStateReadiness::WrongGame;
     const auto paths = instant_slot_paths(jar, identity);
     return instant_slots::locate(paths, [&](const std::string& file) {
         return inspect_instant_file(file, identity, nullptr, nullptr, instant_slots::other_basename(paths, file));
     });
 }
-static bool restore_instant_state(const std::string& jar, const std::string& expected_identity = "",
-                                  InstantStateReadiness* reason=nullptr) {
-    if(reason)*reason=InstantStateReadiness::Unreadable;
-    if(startup_state_blocked()){log_line("STARTUP restore_refused reason=initialization_pending");return false;}
-    if(r4::state.active){log_line("R4 restore unsupported before I/O");return false;}
-    const int64_t read_begin=paint_clock_us();
+
+// Owns decoded save data, never live VM objects or class metadata.
+struct PreparedInstantState {
+    SavState state;
+    SlotReadTiming io;
+    int64_t read_begin=0, decode_done=0;
+};
+static InstantStateReadiness read_prepared_instant_state(const std::string& jar, const std::string& identity,
+                                                        PreparedInstantState& out,const std::string& expected_midlet={}) {
+    out.read_begin=paint_clock_us();
     log_line("LOAD restore_phase=state_read");
-    std::string identity = expected_identity;
-    if (identity.empty()) {
-        std::vector<uint8_t> jar_bytes;
-        std::string jar_error;
-        if (!read_jar(jar, jar_bytes, jar_error)) { log_line("SAVE jar identity unavailable: " + jar_error); return false; }
-        identity = rms_jar_identity(jar_bytes.data(), jar_bytes.size());
-    }
-    SavState state; SlotReadTiming io;
-    const auto result = read_instant_slot(jar,identity,state,&io);
-    if (result != InstantStateReadiness::Ready) {
-        if(reason)*reason=result;
-        log_line(result == InstantStateReadiness::WrongGame ? "SAVE jar identity mismatch" : "SAVE slot unavailable"); return false;
-    }
-    const int64_t decode_done=paint_clock_us();
+    const auto result=read_instant_slot(jar,identity,out.state,&out.io,expected_midlet);
+    out.decode_done=paint_clock_us();
+    return result;
+}
+// L3 must prove the state can be applied before it retires the current game.
+// On success the caller holds the exact state that was checked, across teardown.
+static InstantStateReadiness prepare_instant_reload(const std::string& jar, const std::string& identity,
+                                                    PreparedInstantState& out,const std::string& expected_midlet={}) {
+    if(startup_state_blocked()||r4::state.active)return InstantStateReadiness::Unreadable;
+    auto result=read_prepared_instant_state(jar,identity,out,expected_midlet);
+    if(result!=InstantStateReadiness::Ready)return result;
+    native_prep_runtime::Pause prep_pause;
+    p7::pool().drain();
+    return validate_state(out.state,true) ? InstantStateReadiness::Ready : InstantStateReadiness::Unreadable;
+}
+static bool restore_prepared_instant_state(const std::string& jar,const std::string& identity,
+                                           const PreparedInstantState& input) {
+    if(input.state.rms!=identity)return false;
+    const auto& state=input.state;
+    const auto& io=input.io;
     if (state.jar != jar) log_line("SAVE jar_moved from=" + state.jar + " to=" + jar + " sha256=" + identity);
     log_line("LOAD restore_phase=render_barrier");
     if(!host_render_lifecycle::barrier(m3g_raster_scope::Boundary::Save)){log_line("RESTORE deferred: renderer not quiescent");return false;}
@@ -1307,9 +1520,9 @@ static bool restore_instant_state(const std::string& jar, const std::string& exp
     log_line("LOAD restore_phase=validate_apply");
     if (!apply_state(state,true,&timing,&instant)) { log_line("SAVE apply failed"); return false; }
     if (!io.matched_file.empty() && !io.header208.empty()) {
-        verified_slot_record(io.matched_file, identity, io.header208.data(), io.header208.size());
+        verified_slot_record(io.matched_file, identity, io.header208.data(), io.header208.size(),state.heap[state.midlet].cls);
     }
-    log_line("SAVELOAD_TIMING read_us="+std::to_string(io.read_done-read_begin)+" decode_us="+std::to_string(decode_done-io.read_done)+
+    log_line("SAVELOAD_TIMING read_us="+std::to_string(io.read_done-input.read_begin)+" decode_us="+std::to_string(input.decode_done-io.read_done)+
         " preflight_us="+std::to_string(timing.preflight_us)+" apply_us="+std::to_string(paint_clock_us()-apply_begin-timing.preflight_us)+
         " metadata_reused="+std::to_string(timing.metadata_reused));
     log_line("CANVAS autosize_restore=disabled source=saved_snapshot");
@@ -1328,4 +1541,25 @@ static bool restore_instant_state(const std::string& jar, const std::string& exp
     p1_new_launch(identity,diagnostic_midlet>0&&size_t(diagnostic_midlet)<VMS_HEAP(g_heap).size()&&VMS_HEAP(g_heap)[diagnostic_midlet].cls>=0?VMS_CL(g_classes)[VMS_HEAP(g_heap)[diagnostic_midlet].cls].name:"restored_midlet");
     log_line("DIAGRESTORE identity_bound=1 saved_format="+io.format+" diagnostic_state=transient_only");
     return true;
+}
+static bool restore_instant_state(const std::string& jar, const std::string& expected_identity = "",
+                                  InstantStateReadiness* reason=nullptr) {
+    if(reason)*reason=InstantStateReadiness::Unreadable;
+    if(startup_state_blocked()){log_line("STARTUP restore_refused reason=initialization_pending");return false;}
+    if(r4::state.active){log_line("R4 restore unsupported before I/O");return false;}
+    std::string identity = expected_identity;
+    if (identity.empty()) {
+        std::vector<uint8_t> jar_bytes;
+        std::string jar_error;
+        if (!read_jar(jar, jar_bytes, jar_error)) { log_line("SAVE jar identity unavailable: " + jar_error); return false; }
+        identity = rms_jar_identity(jar_bytes.data(), jar_bytes.size());
+    }
+    PreparedInstantState input;
+    const auto result=read_prepared_instant_state(jar,identity,input);
+    if(result!=InstantStateReadiness::Ready){
+        if(reason)*reason=result;
+        log_line(result == InstantStateReadiness::WrongGame ? "SAVE jar identity mismatch" : "SAVE slot unavailable");
+        return false;
+    }
+    return restore_prepared_instant_state(jar,identity,input);
 }

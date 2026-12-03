@@ -144,13 +144,14 @@ int main(int argc, char** argv) {
     const int64_t key_script_start = monotonic_ms();
     if (replay) { replay->origin_us = paint_clock_us(); replay->window_us = diagnostic_started_us; }
     auto key_script_pump = [&] {
+        const int64_t sampled_us=paint_clock_us();
         const int64_t now = monotonic_ms() - key_script_start;
         while (key_script_next < key_script.size() && key_script[key_script_next].at_ms <= now) {
             const auto& k = key_script[key_script_next++];
             if (k.code >= 0 && k.code < 31) { if (k.release) VMS_PLAT(g_key_states) &= ~(1 << k.code); else VMS_PLAT(g_key_states) |= 1 << k.code; }
             log_line("KEYSCRIPT at_ms=" + std::to_string(k.at_ms) + " code=" + std::to_string(k.code) + " release=" + std::to_string(int(k.release)));
             if (replay) replay->key(key_script_next - 1, k.release);
-            dispatch_key(k.code, k.release);
+            dispatch_key(k.code, k.release,sampled_us);
         }
     };
     DesktopPresentFps fps;

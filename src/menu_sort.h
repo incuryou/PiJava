@@ -122,18 +122,94 @@ inline int compare_name(const std::string& a,const std::string& b){
     return syllables? (syllables<0?-1:1) : codepoints;
 }
 class Index {
+    struct CachedUnit {
+        NameUnit::Kind kind = NameUnit::Other;
+        unsigned char primary = 0;
+        const char* pinyin = "";
+        uint32_t cp = 0;
+        uint32_t digit_off = 0, digit_len = 0;
+    };
+    struct NameKey {
+        std::vector<CachedUnit> units;
+    };
+    static NameKey build_name_key(const std::string& s) {
+        NameKey out;
+        out.units.reserve(std::min<size_t>(s.size(), 32));
+        size_t i = 0;
+        while (i < s.size()) {
+            const NameUnit u = next_unit(s, i);
+            CachedUnit cu;
+            cu.kind = u.kind;
+            cu.primary = u.primary;
+            cu.pinyin = u.pinyin;
+            cu.cp = u.cp;
+            if (u.kind == NameUnit::Digit && u.digits && u.digit_len) {
+                cu.digit_off = uint32_t(u.digits - s.data());
+                cu.digit_len = uint32_t(u.digit_len);
+            }
+            out.units.push_back(cu);
+        }
+        return out;
+    }
+    static int compare_cached_key(const NameKey& a, const std::string& sa,
+                                  const NameKey& b, const std::string& sb) {
+        const size_t n = std::min(a.units.size(), b.units.size());
+        int syllables = 0, codepoints = 0;
+        for (size_t k = 0; k < n; ++k) {
+            const auto& x = a.units[k];
+            const auto& y = b.units[k];
+            int primary = 0;
+            if (x.kind == NameUnit::Digit && y.kind == NameUnit::Digit) {
+                if (x.digit_len != y.digit_len) primary = x.digit_len < y.digit_len ? -1 : 1;
+                else if (x.digit_len) {
+                    const int c = std::memcmp(sa.data() + x.digit_off, sb.data() + y.digit_off, x.digit_len);
+                    primary = c < 0 ? -1 : c > 0 ? 1 : 0;
+                }
+            } else {
+                const int rx = (x.kind == NameUnit::Digit || x.kind == NameUnit::Letter || x.cp < 128u) ? int(x.primary) : 0x100;
+                const int ry = (y.kind == NameUnit::Digit || y.kind == NameUnit::Letter || y.cp < 128u) ? int(y.primary) : 0x100;
+                primary = rx < ry ? -1 : rx > ry ? 1 : 0;
+            }
+            if (primary) return primary;
+            if (!syllables && x.pinyin != y.pinyin) syllables = std::strcmp(x.pinyin, y.pinyin);
+            if (!codepoints && x.kind != NameUnit::Digit && x.cp != y.cp)
+                codepoints = x.cp < y.cp ? -1 : 1;
+        }
+        if (a.units.size() != b.units.size()) return a.units.size() > b.units.size() ? 1 : -1;
+        return syllables ? (syllables < 0 ? -1 : 1) : codepoints;
+    }
     std::vector<std::string> labels_,paths_;
+    mutable std::vector<NameKey> name_keys_;
+    mutable std::vector<uint8_t> name_key_ready_;
     std::vector<Key> keys_;
     std::vector<uint64_t> versions_;
     std::vector<uint8_t> seen_;
     std::vector<size_t> order_,positions_;
+    std::vector<size_t> cached_order_[4];
+    bool cached_valid_[4]={false,false,false,false};
     size_t received_=0;
     Order applied_=Order::Default;
     bool changed_=false;
     bool retained_=false;
     bool pending_names_=false;
+    bool history_resync_needed_=false;
+    void invalidate_cached_orders(){for(bool& v:cached_valid_)v=false;}
+    void ensure_name_keys()const{
+        if(name_keys_.size()!=labels_.size()){name_keys_.resize(labels_.size());name_key_ready_.assign(labels_.size(),0);}
+        for(size_t i=0;i<labels_.size();++i)if(!name_key_ready_[i]){name_keys_[i]=build_name_key(labels_[i]);name_key_ready_[i]=1;}
+    }
+    void ensure_name_key(size_t i)const{
+        if(i<labels_.size()){
+            if(name_keys_.size()!=labels_.size()){name_keys_.resize(labels_.size());name_key_ready_.assign(labels_.size(),0);}
+            if(!name_key_ready_[i]){name_keys_[i]=build_name_key(labels_[i]);name_key_ready_[i]=1;}
+        }
+    }
     bool less(size_t a,size_t b)const{
-        if(applied_==Order::Name){const int cmp=compare_name(labels_[a],labels_[b]);if(cmp)return cmp<0;}
+        if(applied_==Order::Name){
+            ensure_name_key(a);ensure_name_key(b);
+            const int cmp=compare_cached_key(name_keys_[a],labels_[a],name_keys_[b],labels_[b]);
+            if(cmp)return cmp<0;
+        }
         else if(needs_history(applied_)){
             const auto& x=keys_[a];const auto& y=keys_[b];
             const int gx=!x.available?2:!x.played?1:0,gy=!y.available?2:!y.played?1:0;
@@ -156,6 +232,8 @@ public:
         std::vector<std::string> previous;
         if(preserve_order){previous.reserve(order_.size());for(size_t i:order_)previous.push_back(paths_[i]);}
         pending_names_=false;labels_.clear();labels_.reserve(items.size());for(const auto& item:items)labels_.push_back(item.label);
+        name_keys_.clear();name_key_ready_.clear();
+        invalidate_cached_orders();
         paths_.clear();paths_.reserve(items.size());for(const auto& item:items)paths_.push_back(item.path);
         keys_.assign(items.size(),{});versions_.assign(items.size(),0);seen_.assign(items.size(),0);received_=0;applied_=Order::Default;
         order_.clear();order_.reserve(items.size());retained_=!previous.empty();
@@ -169,6 +247,12 @@ public:
         positions_.resize(items.size());for(size_t i=0;i<order_.size();++i)positions_[order_[i]]=i;changed_=true;
     }
     bool history_ready()const{return received_==labels_.size();}
+    bool history_resync_needed()const{return history_resync_needed_;}
+    void mark_history_resync(){history_resync_needed_=true;}
+    void clear_history_resync(){history_resync_needed_=false;}
+    bool has_retry_history()const{
+        return std::any_of(keys_.begin(),keys_.end(),[](const Key& key){return !key.available||key.retry;});
+    }
     bool needs_history_read(Order requested)const{
         if(!needs_history(requested))return false;
         if(!history_ready())return true;
@@ -176,19 +260,22 @@ public:
         if(!needs_history(applied_))return true;
         // Recent and playtime use the same records. Retry failed reads on an
         // explicit sort change, including missing .time files that may recover.
-        return std::any_of(keys_.begin(),keys_.end(),[](const Key& key){return !key.available||key.retry;});
+        return has_retry_history();
     }
     // Remove one catalog row without reloading history or re-sorting survivors.
     void erase(size_t index){
         if(index>=labels_.size())return;
         if(seen_[index])--received_;
         labels_.erase(labels_.begin()+index);paths_.erase(paths_.begin()+index);
+        if(index<name_keys_.size())name_keys_.erase(name_keys_.begin()+index);
+        if(index<name_key_ready_.size())name_key_ready_.erase(name_key_ready_.begin()+index);
         keys_.erase(keys_.begin()+index);versions_.erase(versions_.begin()+index);
         seen_.erase(seen_.begin()+index);
         order_.erase(std::remove(order_.begin(),order_.end(),index),order_.end());
         for(auto& i:order_)if(i>index)--i;
         positions_.resize(order_.size());
         for(size_t i=0;i<order_.size();++i)positions_[order_[i]]=i;
+        invalidate_cached_orders();
         changed_=true;
     }
     Order applied()const{return applied_;}
@@ -196,13 +283,21 @@ public:
     const Key* history(size_t index)const{return index<keys_.size()&&seen_[index]?&keys_[index]:nullptr;}
     void update_label(size_t index,const std::string& label){
         if(index>=labels_.size()||labels_[index]==label)return;labels_[index]=label;
-        if(applied_==Order::Name)reposition(index);
+        if(index<name_key_ready_.size())name_key_ready_[index]=0;
+        cached_valid_[int(Order::Name)]=false;
+        if(applied_==Order::Name){
+            reposition(index);
+            cached_order_[int(Order::Name)]=order_;
+            cached_valid_[int(Order::Name)]=true;
+        }
     }
     // Async title completion changes text in place. Only an explicit view
     // change publishes a newly sorted index, so the current page stays put.
     void stage_label(size_t index,const std::string& label){
         if(index>=labels_.size()||labels_[index]==label)return;
         labels_[index]=label;
+        if(index<name_key_ready_.size())name_key_ready_[index]=0;
+        cached_valid_[int(Order::Name)]=false;
         if(applied_==Order::Name)pending_names_=true;
     }
     bool set_history(size_t index,Key key,uint64_t version=0){
@@ -210,14 +305,30 @@ public:
         const bool was_ready=history_ready();const bool different=!equal(keys_[index],key);
         versions_[index]=version;
         if(!seen_[index]){seen_[index]=1;++received_;}keys_[index]=key;
-        if(different&&was_ready&&needs_history(applied_))reposition(index);return true;
+        if(different){
+            cached_valid_[int(Order::Recent)]=false;
+            cached_valid_[int(Order::Playtime)]=false;
+            if(was_ready&&needs_history(applied_))reposition(index);
+        }
+        return true;
     }
     bool apply(Order requested){
         if(needs_history(requested)&&!history_ready())return false;
         if(applied_==requested&&!retained_&&!(pending_names_&&requested==Order::Name))return false;
+        const bool names_pending=pending_names_&&requested==Order::Name;
         applied_=requested;retained_=false;pending_names_=false;
-        if(requested==Order::Default)std::iota(order_.begin(),order_.end(),size_t(0));
-        else std::sort(order_.begin(),order_.end(),[&](size_t a,size_t b){return less(a,b);});
+        const int slot=int(requested);
+        if(slot>=0&&slot<4&&cached_valid_[slot]&&!names_pending&&cached_order_[slot].size()==labels_.size()){
+            order_=cached_order_[slot];
+        }else if(requested==Order::Default){
+            order_.resize(labels_.size());
+            std::iota(order_.begin(),order_.end(),size_t(0));
+            cached_order_[slot]=order_;cached_valid_[slot]=true;
+        }else {
+            if(requested==Order::Name)ensure_name_keys();
+            std::sort(order_.begin(),order_.end(),[&](size_t a,size_t b){return less(a,b);});
+            if(slot>=0&&slot<4){cached_order_[slot]=order_;cached_valid_[slot]=true;}
+        }
         for(size_t i=0;i<order_.size();++i)positions_[order_[i]]=i;changed_=true;return true;
     }
     bool take_changed(){const bool value=changed_;changed_=false;return value;}

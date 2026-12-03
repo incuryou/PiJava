@@ -11,6 +11,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <sys/stat.h>
 #include "host_speed.h"
 #include "suite_identity.h"
@@ -77,18 +78,44 @@ inline void load_cache(State& s) {
     }
 }
 
+inline std::string serialize_cache(const State& s) {
+    std::string data;
+    data.reserve(24 + s.cache.size() * 160);
+    data.append("J2ME_HASHCACHE 1\n");
+    for (const auto& kv : s.cache) {
+        data.append(kv.first);
+        data.push_back('\t');
+        data.append(std::to_string(kv.second.size));
+        data.push_back('\t');
+        data.append(std::to_string(kv.second.mtime));
+        data.push_back('\t');
+        data.append(kv.second.sha);
+        data.push_back('\n');
+    }
+    return data;
+}
+
+inline bool save_cache_bytes(const std::string& cache_path, const std::string& data) {
+    if (cache_path.empty()) return false;
+    const std::string tmp = cache_path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    std::vector<char> io_buf(262144);
+    (void)std::setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
+    bool failed = std::fwrite(data.data(), 1, data.size(), f) != data.size();
+    failed = std::fflush(f) != 0 || failed;
+    failed = std::fclose(f) != 0 || failed;
+    if (failed) { std::remove(tmp.c_str()); return false; }
+    if (std::rename(tmp.c_str(), cache_path.c_str()) != 0) {
+        std::remove(cache_path.c_str());
+        if (std::rename(tmp.c_str(), cache_path.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
+    }
+    return true;
+}
+
 inline bool save_cache(State& s) {
     if (!s.cache_dirty) return true;
-    const std::string tmp = s.cache_path() + ".tmp";
-    { std::ofstream out(tmp.c_str(), std::ios::binary | std::ios::trunc);
-      if (!out) return false;
-      out << "J2ME_HASHCACHE 1\n";
-      for (auto& kv : s.cache) out << kv.first << '\t' << kv.second.size << '\t' << kv.second.mtime << '\t' << kv.second.sha << '\n';
-      out.close(); if (out.fail()) { std::remove(tmp.c_str()); return false; } }
-    if (std::rename(tmp.c_str(), s.cache_path().c_str()) != 0) {
-        std::remove(s.cache_path().c_str());
-        if (std::rename(tmp.c_str(), s.cache_path().c_str()) != 0) { std::remove(tmp.c_str()); return false; }
-    }
+    if (!save_cache_bytes(s.cache_path(), serialize_cache(s))) return false;
     s.cache_dirty = false;
     return true;
 }

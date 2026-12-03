@@ -341,6 +341,7 @@ static void update_thread_live() {
     for(auto& t:VMS_EXEC(g_threads)) if(t.state!=ThreadState::Terminated) { VMS_EXEC(g_thread_live)=true; break; }
 }
 static void finish_thread(JavaThreadContext& t) {
+    input_window_forget_thread(t);
     if(serial_worker_end_wait(t))t.wake_us=0;
     speed_local_sleep_cancel(t);
     if(t.nested_canvas_sleep.loop)speed_nested_canvas_sleep_cancel(t);
@@ -537,6 +538,7 @@ static bool pump_one_thread() {
         if (hidden_canvas_worker_idle60(t)) continue;
         t.hidden_canvas_idle.parked = false;
 #endif
+        input_window_dispatch(t);
         diag_sleep_dispatch(t);
         if(t.sleep_sample_due) {VMS_EXEC(g_wake_stats).dispatched(t.sleep_sample_due,monotonic_ms());t.sleep_sample_due=0;}
         VMS_EXEC(g_round_robin)=(index+1)%count;
@@ -860,6 +862,8 @@ static void thread_native(Method* method,Frame& fr) {
             receipt->expects(stack->back().op_pc);
         const int site=bracket?stack->back().op_pc:-1;
         const int64_t began=bracket?paint_clock_us():0;
+        if(!join && (t.wake_us>0 || diagnostic_route==runtime_cause::Route::Frame))
+            input_window_sleep(t,p84_req_ms,diagnostic_owned);
         suspend_current(ms==0&&!deferred_deadline&&!paint_prefix_paid);
         if(bracket&&receipt==VMS_EXEC(g_exec_ctx).paint_bracket_sleep&&stack==VMS_EXEC(g_active_stack)&&
            stack->size()==1&&stack->back().method==receipt->paint&&stack->back().pc==site+3&&

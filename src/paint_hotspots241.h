@@ -51,7 +51,7 @@ static void finish(int64_t wall_us,const RuntimePaintAttribution& attribution={}
 static std::string label(Method* m){return m?VMS_CL(g_classes)[m->class_id].name+"."+m->name+m->desc:"none";}
 static void report(){
     uint64_t calls=0,fallbacks=0,methods=0;
-    for(const auto& c:VMS_CL(g_classes))for(const auto& m:c.methods){calls+=m.read_leaf_calls;fallbacks+=m.read_leaf_fallbacks;if(m.read_leaf_kind==1)++methods;}
+    for(const auto& c:VMS_CL(g_classes))for(const auto& m:c.methods){calls+=m.read_leaf_calls;fallbacks+=m.read_leaf_fallbacks;if(m.read_leaf_kind==1||m.read_leaf_kind==5)++methods;}
     log_line("READLEAF calls="+std::to_string(calls)+" fallbacks="+std::to_string(fallbacks)+" methods="+std::to_string(methods)+" scope=suite_cumulative pure_reads_only=1 exact_bytecode_budget=1");
     std::sort(worker.hits,worker.hits+worker.used,[](const Hit& a,const Hit& b){return a.count>b.count;});
     log_line("WORKERCHECK samples="+std::to_string(worker.samples)+" dropped="+std::to_string(worker.dropped)+" scope=since_report sampling=existing_interpreter_checkpoints not_method_CPU_time=1");

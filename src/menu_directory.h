@@ -52,11 +52,16 @@ bool entries(const std::string& directory, const Visit& visit) {
         errno = 0;
         const dirent* entry = readdir(dir);
         if (!entry) { complete = errno == 0; break; }
+#ifdef _WIN32
+        struct stat st{};
+        bool regular = stat((directory + "/" + entry->d_name).c_str(), &st) == 0 && S_ISREG(st.st_mode);
+#else
         bool regular = entry->d_type == DT_REG;
         if (entry->d_type == DT_UNKNOWN || entry->d_type == DT_LNK) {
             struct stat st{};
             regular = stat((directory + "/" + entry->d_name).c_str(), &st) == 0 && S_ISREG(st.st_mode);
         }
+#endif
         visit(entry->d_name, regular);
     }
     return closedir(dir) == 0 && complete;

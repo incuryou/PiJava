@@ -6,7 +6,7 @@
 namespace j2me_vmstate {
 // c1-a — Diagnostics module (inventory module "Other"); initial values copied 1:1 from the old declarations.
 struct DiagnosticsStorage {
-    std::unordered_map<int, std::string> g_exception_traces;  // was src/exception_trace.h:3
+    std::unordered_map<int, LazyExceptionTrace> g_exception_traces;  // was src/exception_trace.h:3
     bool g_log_draw = true;                                     // was src/j2mevm.cpp:65
     P1M3GEpoch g_p1_m3g_base;                                   // was src/j2mevm.cpp:1713
     CityDiagnostics g_city_diag;                                // was src/p1_city_diagnostics.inc:14

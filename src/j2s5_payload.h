@@ -290,6 +290,7 @@ inline bool decode_state_payload(const std::string& bytes, SavState& out) {
 struct InspectSummary {
     std::string rms;
     bool display_roots_ok = false;
+    bool midlet_matches = true;
     bool api_frames_ok = true;
     bool api_classes_ok = true;
 };
@@ -300,7 +301,7 @@ struct InspectSummary {
 template <typename FrameUnsafeFn, typename ClassUnsafeFn>
 inline bool inspect_state_payload(const char* data, size_t size, int terminated_state_value,
                                   bool check_api, FrameUnsafeFn&& frame_unsafe, ClassUnsafeFn&& class_unsafe,
-                                  InspectSummary& out) {
+                                  InspectSummary& out, const std::string& expected_midlet = {}) {
     out = InspectSummary{};
     if (!data || size < 4 || std::memcmp(data, "J2S5", 4) != 0) return false;
     BinR r{reinterpret_cast<const uint8_t*>(data) + 4, reinterpret_cast<const uint8_t*>(data) + size};
@@ -311,9 +312,12 @@ inline bool inspect_state_payload(const char* data, size_t size, int terminated_
 
     const uint32_t nheap = r.count(2000000, 41);
     if (!r.ok) return false;
+    constexpr uint8_t display_root=1, matching_midlet=2;
     std::vector<uint8_t> root_eligible(nheap, 0);
     for (uint32_t i = 0; i < nheap && r.ok; ++i) {
         const uint32_t cls_len = r.skip_str();
+        const bool class_matches=cls_len>0 && cls_len==expected_midlet.size() &&
+            std::memcmp(r.p-cls_len,expected_midlet.data(),cls_len)==0;
         r.skip_vals();
         r.skip_str(); // text
         r.skip_str(); // array_desc
@@ -323,7 +327,8 @@ inline bool inspect_state_payload(const char* data, size_t size, int terminated_
         r.skip_raw(); // pixels
         r.skip_raw(); // alpha
         r.skip_bytes(8); // width, height
-        if (cls_len > 0 && !is_arr) root_eligible[i] = 1;
+        if (cls_len > 0 && !is_arr)
+            root_eligible[i] = display_root | (class_matches ? matching_midlet : 0);
     }
     if (!r.ok) return false;
 
@@ -403,10 +408,9 @@ inline bool inspect_state_payload(const char* data, size_t size, int terminated_
     };
 
     const bool has_main = r.u8() != 0;
-    if (has_main) {
-        bool dummy = false;
-        if (!inspect_thread(false, dummy) || !r.ok) return false;
-    }
+    if (!has_main) return false;
+    bool dummy = false;
+    if (!inspect_thread(false, dummy) || !r.ok) return false;
     const uint32_t nthread = r.count(100000, 64);
     if (!r.ok) return false;
     std::vector<int> ids(size_t(nthread) + 1, -1);
@@ -485,6 +489,7 @@ inline bool inspect_state_payload(const char* data, size_t size, int terminated_
         }
     }
     out.display_roots_ok = roots_ok;
+    out.midlet_matches = expected_midlet.empty() || (roots_ok && (root_eligible[midlet]&matching_midlet));
     return true;
 }
 

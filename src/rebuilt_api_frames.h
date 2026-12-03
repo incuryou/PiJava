@@ -6,7 +6,7 @@ namespace rebuilt_api_frames {
 inline constexpr const char* id = "d167ae6cea4f9ea479e71ccdbff60b50eb98c5871f242593b7057c3a868a15ba";
 inline constexpr std::array<const char*, 0> changed_classes{{
 }};
-inline constexpr std::array<previous_api_frames::Method, 46> changed{{
+inline constexpr std::array<previous_api_frames::Method, 51> changed{{
     {"com/mascotcapsule/micro3d/v3/Figure", "readPolyV1", "(Lcom/mascotcapsule/micro3d/v3/Loader;II)V"},
     {"com/mascotcapsule/micro3d/v3/Figure", "readPolyV2and3", "(Lcom/mascotcapsule/micro3d/v3/Loader;III)V"},
     {"com/mascotcapsule/micro3d/v3/Figure", "readBones", "(Lcom/mascotcapsule/micro3d/v3/Loader;)V"},
@@ -40,6 +40,11 @@ inline constexpr std::array<previous_api_frames::Method, 46> changed{{
     {"com/mascotcapsule/micro3d/v3/Rasterizer", "fillTriangleAffineCLE_add", "([IIIIIIIIIIIIIIIIILcom/mascotcapsule/micro3d/v3/Texture;IIII)V"},
     {"com/mascotcapsule/micro3d/v3/Rasterizer", "fillTriangleAffineCLE_sub", "([IIIIIIIIIIIIIIIIILcom/mascotcapsule/micro3d/v3/Texture;IIII)V"},
     {"com/mascotcapsule/micro3d/v3/Texture", "dispose", "()V"},
+    {"javax/microedition/lcdui/Form", "layoutCustom", "()V"},
+    {"javax/microedition/lcdui/Form", "paintCustomForm", "(Ljavax/microedition/lcdui/Graphics;)V"},
+    {"javax/microedition/lcdui/Form", "paintItem", "(Ljavax/microedition/lcdui/Graphics;Ljavax/microedition/lcdui/Item;I)V"},
+    {"javax/microedition/lcdui/Form", "paint", "(Ljavax/microedition/lcdui/Graphics;)V"},
+    {"javax/microedition/lcdui/ImageItem", "<init>", "(Ljava/lang/String;Ljavax/microedition/lcdui/Image;ILjava/lang/String;)V"},
     {"javax/microedition/m3g/Graphics3D", "bindTarget", "(Ljava/lang/Object;ZI)V"},
     {"javax/microedition/m3g/Graphics3D", "clear", "(Ljavax/microedition/m3g/Background;)V"},
     {"javax/microedition/m3g/Graphics3D", "getLight", "(ILjavax/microedition/m3g/Transform;)Ljavax/microedition/m3g/Light;"},

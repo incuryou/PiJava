@@ -4,6 +4,8 @@
 
 Pi Java 是面向 Nintendo Switch 自制软件环境的 J2ME / MIDP 模拟器。它可以加载 Java 手机游戏的 JAR，支持即时存档、按游戏设置按键和画面，并兼容部分 M3G、MascotCapsule Micro3D 和厂商扩展接口。
 
+当前主分支源码为 **0.2.130-R53-f3d-V8-input**。30 和 60 帧档内置长按与双击的时序修正。[输入判定说明](docs/V8-INPUT-WINDOWS-CN.md)
+
 [下载最新版](https://github.com/incuryou/PiJava/releases/tag/v0.2.130-R53-fix) · [English](README.en.md) · [使用说明](docs/USAGE.md) · [构建](docs/BUILDING.md) · [当前状态](docs/STATUS.md)
 
 ## 下载与开始使用

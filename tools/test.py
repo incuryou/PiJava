@@ -215,7 +215,8 @@ for test_index, (name, source, link_puff) in enumerate([('CooperativeSleepBudget
                                 ('Micro3DTargetBridgeChecks', 'runtime_fit32/micro3d_bridge_checks.cpp', True),
                                 ('J2S5PayloadChecks', 'j2s5_payload_checks.cpp', False),
                                 ('JitFallthroughChecks', 'jit_fallthrough_checks.cpp', False),
-                                ('InputEdgeIdle60Checks', 'input_edge_idle60_checks.cpp', True)]):
+                                ('InputEdgeIdle60Checks', 'input_edge_idle60_checks.cpp', True),
+                                ('M3GAsyncImageTargetChecks', 'runtime_cpu_raster/async_image_target_checks.cpp', True)]):
     if not selected(test_index, args.shard_index, args.shard_count):
         continue
     binary = build.BUILD / (name + ('-san' if args.sanitize else ''))

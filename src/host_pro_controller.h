@@ -5,7 +5,9 @@
 namespace host_pro {
 class Preview {
     bool attempted_=false;
-    std::vector<uint32_t> pixels_;
+    std::vector<uint32_t> pixels_,precomp_;
+    std::vector<std::pair<int,int>> row_spans_;
+    static constexpr uint32_t kPrecompBg=0xfff7f4f2u; // host_menu::color(0xf2f4f7)
     host_controller::Legends labels_;
     std::array<host_controller::FittedInk,16> fitted_;
     host_controller::InkMeasure measure_=nullptr;
@@ -17,7 +19,27 @@ public:
         pixels_.resize(size_t(image_w)*image_h);
         bool ok=std::fread(pixels_.data(),4,pixels_.size(),file)==pixels_.size()&&std::fgetc(file)==EOF&&!std::ferror(file);
         if(std::fclose(file)!=0)ok=false;
-        if(!ok)std::vector<uint32_t>{}.swap(pixels_);
+        if(!ok){std::vector<uint32_t>{}.swap(pixels_);return false;}
+        precomp_.resize(pixels_.size());
+        row_spans_.assign(size_t(image_h),{image_w,0});
+        const uint32_t bg=host_menu::color(0xf2f4f7);
+        for(int y=0;y<image_h;++y){
+            int first=image_w,last=0;
+            for(int x=0;x<image_w;++x){
+                const size_t idx=size_t(y)*image_w+size_t(x);
+                const uint32_t src=pixels_[idx];const unsigned a=src>>24;
+                if(!a){precomp_[idx]=bg;continue;}
+                if(first==image_w)first=x;
+                last=x+1;
+                if(a==255u){precomp_[idx]=src|0xff000000u;continue;}
+                const unsigned inv=255u-a;
+                const unsigned r=(((src&255u)*a+(bg&255u)*inv+128u)*257u)>>16;
+                const unsigned g=((((src>>8)&255u)*a+((bg>>8)&255u)*inv+128u)*257u)>>16;
+                const unsigned b=((((src>>16)&255u)*a+((bg>>16)&255u)*inv+128u)*257u)>>16;
+                precomp_[idx]=0xff000000u|r|(g<<8)|(b<<16);
+            }
+            row_spans_[size_t(y)]={first,last};
+        }
         return ok;
     }
     const host_controller::Legends& labels()const{return labels_;}
@@ -25,11 +47,25 @@ public:
                 const host_menu::Text& text,const host_menu::CenteredText& center,host_controller::InkMeasure measure=nullptr,int offset_x=0){
         if(!frame||pitch<1280||image_x+offset_x<0||image_x+offset_x+image_w>1280)return;
         if(pixels_.empty())host_menu::rect(frame,pitch,image_x+offset_x+35,image_y+70,image_w-70,image_h-95,host_menu::color(0x343a42));
-        else for(int y=0;y<image_h;++y)for(int x=0;x<image_w;++x){
-            const uint32_t src=pixels_[size_t(y)*image_w+x];const unsigned alpha=src>>24;if(!alpha)continue;
-            uint32_t& dst=frame[size_t(image_y+y)*pitch+image_x+offset_x+x];uint32_t mixed=0xff000000u;
-            for(int shift=0;shift<24;shift+=8)mixed|=((((src>>shift)&255)*alpha+((dst>>shift)&255)*(255-alpha)+127)/255)<<shift;
-            dst=mixed;
+        else {
+            const uint32_t bg=host_menu::color(0xf2f4f7);
+            for(int y=0;y<image_h;++y){
+                const auto span=row_spans_[size_t(y)];
+                if(span.first>=span.second)continue;
+                const uint32_t* src_row=pixels_.data()+size_t(y)*image_w;
+                const uint32_t* pre_row=precomp_.data()+size_t(y)*image_w;
+                uint32_t* dst_row=frame+size_t(image_y+y)*pitch+size_t(image_x+offset_x);
+                for(int x=span.first;x<span.second;++x){
+                    const uint32_t src=src_row[x];const unsigned alpha=src>>24;if(!alpha)continue;
+                    if(alpha==255u){dst_row[x]=src|0xff000000u;continue;}
+                    if(dst_row[x]==bg){dst_row[x]=pre_row[x];continue;}
+                    const uint32_t dst=dst_row[x];const unsigned inv=255u-alpha;
+                    const unsigned r=(((src&255u)*alpha+(dst&255u)*inv+128u)*257u)>>16;
+                    const unsigned g=((((src>>8)&255u)*alpha+((dst>>8)&255u)*inv+128u)*257u)>>16;
+                    const unsigned b=((((src>>16)&255u)*alpha+((dst>>16)&255u)*inv+128u)*257u)>>16;
+                    dst_row[x]=0xff000000u|r|(g<<8)|(b<<16);
+                }
+            }
         }
         const bool changed=labels_.update(config,standard,0);
         if(changed||!fitted_ready_||measure_!=measure){
