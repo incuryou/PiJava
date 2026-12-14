@@ -17,6 +17,9 @@ struct StartupRuntime {
     bool pause_host=false,pause_notify=false,delivering_input=false;
     bool host_close_signal_delivered=false;
     bool in_destroy_callback=false;
+    // Ordinary-mode host exit blocked on a VM/render boundary. Unlike
+    // notifyDestroyed it still owes destroyApp(true). Reset with this suite.
+    bool deferred_host_destroy=false;
     struct Input {int code=0;bool release=false;int canvas=0;startup_compat::StartupToken token;};
     std::deque<Input> inputs,cleanup_releases;
     int64_t last_input_us=0;

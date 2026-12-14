@@ -2,6 +2,7 @@
 """Reproduce only the reviewed Sprite class; never recompile another API class."""
 import argparse,hashlib,json,os,re,shutil,subprocess,tempfile
 from pathlib import Path
+from generate_library_manifest import matches_reviewed_source
 
 ROOT=Path(__file__).resolve().parents[1]
 NAME='javax/microedition/lcdui/game/Sprite.class'
@@ -16,7 +17,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--root',type=Path,default=ROOT);parser.add_argument('--javac',default=os.environ.get('JAVAC','javac'));args=parser.parse_args()
     root=args.root.resolve();source=root/'java/javax/microedition/lcdui/game/Sprite.java'
     pin=json.loads((root/'tools/reviewed_sprite_api.json').read_text(encoding='utf-8'))
-    if sha(source)!=pin['source_sha256']:raise SystemExit('Sprite source differs from reviewed contract')
+    if not matches_reviewed_source(source.read_bytes(),pin['source_sha256']):raise SystemExit('Sprite source differs from reviewed contract')
     sets=json.loads((root/'romfs/api-sets.json').read_text(encoding='utf-8'))
     expected=sets['active']['files'].get(NAME)
     if expected!=pin['class_sha256']:raise SystemExit('Sprite active API pin is inconsistent')

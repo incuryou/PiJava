@@ -1,4 +1,4 @@
-PiJava NSP 构建（Fit25）
+PiJava NSP 构建（R53-fit12）
 
 这是独立应用安装包，程序取自本轮 Switch ELF；不需要在 SD 卡另放一个 NRO。
 沿用历史 Title ID 05004A324D450000。图标来自 assets/nsp/control，生产 ROMFS

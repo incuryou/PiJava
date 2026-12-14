@@ -4,24 +4,24 @@
 
 Pi Java 是面向 Nintendo Switch 自制软件环境的 J2ME / MIDP 模拟器。它可以加载 Java 手机游戏的 JAR，支持即时存档、按游戏设置按键和画面，并兼容部分 M3G、MascotCapsule Micro3D 和厂商扩展接口。
 
-当前主分支源码为 **0.2.130-R53-f3d-V8-input**。30 和 60 帧档内置长按与双击的时序修正。[输入判定说明](docs/V8-INPUT-WINDOWS-CN.md)
+**R53-fit12**（`0.2.130-R53-f3d-V8-menu-r4-fit12`）修正了读档后游戏提前运行，以及按住组合键时误解除暂停的问题。[验证范围](docs/STATUS.md)
 
-[下载最新版](https://github.com/incuryou/PiJava/releases/tag/v0.2.130-R53-fix) · [English](README.en.md) · [使用说明](docs/USAGE.md) · [构建](docs/BUILDING.md) · [当前状态](docs/STATUS.md)
+[下载 R53-fit12](https://github.com/incuryou/PiJava/releases/tag/v0.2.130-R53-fit12) · [English](README.en.md) · [使用说明](docs/USAGE.md) · [构建](docs/BUILDING.md) · [当前状态](docs/STATUS.md)
 
 ## 下载与开始使用
 
-当前版本为 **0.2.130-R53-fix**。发行页提供 Switch GPU 版 NRO、独立 NSP 和公开源码包。NRO 从 Homebrew Menu 启动。NSP 安装后直接打开，沿用 Title ID `05004A324D450000`。[下载 R53-fix](https://github.com/incuryou/PiJava/releases/tag/v0.2.130-R53-fix)
+发行页提供独立 NSP 和对应的公开源码包。安装后可直接启动，无需外置 NRO。**升级前请备份原安装包、游戏 JAR 和整个 `/switch/j2me/` 目录。** 本版沿用 Title ID `05004A324D450000`，安装可能替换旧版。带新暂停记录的即时档不能用 fit10 读取，回退时请用升级前的备份。
 
 1. 将你有权使用的游戏 JAR 放入 SD 卡的 `switch/j2me/games/`。
 2. 在列表按 **A** 正常启动，按 **X** 继续该游戏的即时存档。按 **Y** 切换收藏和全部游戏，按 **−** 收藏选中项，按 **+** 打开搜索、重命名等操作。
 3. 进入游戏后按 **L3** 打开菜单，使用 **L / R** 切换存档与退出、本游戏设置、按键映射和内存修改。
 4. 旧即时存档仍放在 `switch/j2me/state/`。恢复时使用与存档匹配的原始 JAR。跨章节继承使用游戏内 RMS，完成后按 **A** 正常进入目标游戏。[存档和操作说明](docs/USAGE.md)
 
-## R53-fix 更新
+## 即时读档与暂停
 
-- 从同一次 Java 类库重编的实际产物生成 API 指纹和 M3G 类哈希，随包类库可通过 `--frozen-java` 直接核对和复用。
-- 保留可继续执行的旧即时存档。旧存档里的活动栈帧如果停在已变化的方法，恢复会在应用存档前停止。
-- 四份旧游戏即时存档在 Windows 宿主 VM 中恢复成功，首帧与存档一致，并继续完成绘制。Fit22 样本通过恢复、重存和再恢复。Switch NRO 与 NSP 已完成构建和内容校验，Switch 实机仍待测试。[完整更新与验证](docs/R53-fix.md)
+- 从列表按 **X** 或在 **L3 → 存档与退出** 中读档。游戏自主暂停时，由游戏请求恢复，开关菜单不会强制唤醒。
+- 如果菜单提示「X 解除宿主暂停」，先松开 L3、其他按键并离开触摸屏，再单独新按 **X**。按住 X 只松开其他按键不会解除暂停。
+- 宿主测试使用合成程序，不能代替实体 Switch 的安装、手柄和帧率测试。[构建与核验](docs/BUILDING.md) · [前版 R53-fix 说明](docs/R53-fix.md)
 
 ## 主要功能
 

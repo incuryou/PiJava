@@ -51,15 +51,21 @@ inline void render(uint32_t* f,size_t pitch,const Editor& e,const View& v,
         text(48,132,"位置",muted,17,820);text(920,132,"当前值",muted,17,300);
     }
     const size_t first=e.first();
-    for(size_t row=0;row<visible_rows;++row) {
-        int y=160+int(row)*44;
-        const bool present=row<v.rows.size(),selected=present&&first+row==e.selection;
-        host_keymap::rounded(f,pitch,48,y,1184,40,7,selected?color(0xffe7ed):white);
-        if(selected)rect(f,pitch,48,y+6,4,28,red);
-        if(present&&text) {
-            text(64,y+9,std::to_string(first+row+1)+". "+v.rows[row].location,selected?red:ink,18,832);
-            text(920,y+9,v.rows[row].value,selected?red:ink,18,296);
-        }
+    const size_t rows=std::min(visible_rows,v.rows.size()),chosen=e.selection-first;
+    const int delta=host_menu_motion::offset(host_menu_motion::Lane::Data);
+    for(size_t row=0;row<visible_rows;++row)
+        if(row!=chosen||chosen>=rows||delta)host_keymap::rounded(f,pitch,48,160+int(row)*44,1184,40,7,white);
+    if(chosen<rows){
+        const int dy=std::clamp(delta,-int(chosen)*44,int(rows-1-chosen)*44);
+        const int y=160+int(chosen)*44+dy;
+        host_keymap::rounded(f,pitch,48,y,1184,40,7,color(0xffe7ed));
+        rect(f,pitch,48,y+6,4,28,red);
+    }
+    if(text)for(size_t row=0;row<rows;++row) {
+        const int y=160+int(row)*44;
+        const bool selected=row==chosen;
+        text(64,y+9,std::to_string(first+row+1)+". "+v.rows[row].location,selected?red:ink,18,832);
+        text(920,y+9,v.rows[row].value,selected?red:ink,18,296);
     }
     if(text) {
         if(v.rows.empty())text(64,177,v.busy?"正在扫描，请稍候；按 B 取消":v.ready?"没有匹配结果；按 + 重新搜索":"按 + 输入游戏中显示的整数，开始首次搜索",muted,20,1150);

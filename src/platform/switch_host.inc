@@ -2,6 +2,7 @@
 #include "../present_fps.h"
 #include "../menu_diagnostics.h"
 #include "../host_render_lifecycle.h"
+#include "../host_menu_motion.h"
 #include <switch.h>
 #include <dirent.h>
 #include "../n1_paths.h"
@@ -26,11 +27,13 @@
 #include "../launcher_library.h"
 #include "../menu_sort_settings.h"
 #include "../menu_catalog.h"
+#include "../launch_archive_status.h"
 #include "../game_title_cache.h"
 #include "../host_menu_settings.h"
 #include "../host_display_preferences.h"
 #include "../host_display_menu.h"
 #include "../ordinary_retry.h"
+#include "../game_failure_notice.h"
 #include "../host_keymap_ui.h"
 #include "../instant_reload_request.h"
 #include "../host_data_editor.h"
@@ -51,6 +54,7 @@ static host_controller::Legends g_controller_legends;
 static host_menu::UniversalLayout g_universal_layout;
 static auto g_universal_legend_layout=host_controller::universal_game_layout(g_universal_layout);
 static bool standard_game_keys();
+static bool l3_host_resume_available();
 static host_keymap::Tracker g_keymap_tracker;
 static std::string g_keymap_id, g_keymap_name;
 static bool g_keymap_pro_attempted=false;
@@ -63,6 +67,7 @@ static speed_keys::State g_speed_keys; // P8.3: SHA256-keyed speed.cfg
 #include "../host_font.h"
 #include "../playtime.h"
 #include "../chapter_save_ui.h"
+#include "../chapter_save_worker.h"
 #ifdef J2ME_ENABLE_DEKO3D
 #include "../switch_gpu_present.h"
 #include "../switch_gpu_owner.h"
@@ -95,6 +100,7 @@ struct GpuHostLayerCache {
     std::shared_ptr<const j2me_present::FpsBand> fps_band;
     j2me_present::Viewport fps_box{0,0,0,0};
     j2me_present::gpu_filter::FrameCache raw_frame;
+    host_menu::VisiblePage menu_page;
     int logged_path=-1,logged_filter=-1,logged_w=0,logged_h=0;uint64_t logged_epoch=0;
     int bezel=-1,fps=-1,source_w=0,source_h=0; uint64_t mapping_generation=0; uint32_t ui_surface_tag=0; uint64_t canvas_content_rev=0; uint64_t canvas_page_rev=0; int rendered_sel=-1; host_menu::Focus rendered_focus=host_menu::Focus::Games; bool rendered_scrolled_nonzero=false; int rendered_bezel=-1,rendered_filter=-1,rendered_rotation=-1,rendered_speed=-1,rendered_order=-1,rendered_fav_count=-1,rendered_total_count=-1; bool rendered_fps=false,rendered_favorites_tab=false,rendered_search_empty=true; render_owner::DirtyBand last_dirty_band{}; bool was_layered=false,was_menu=false; std::string previous_label;
     void clear(){*this=GpuHostLayerCache{};}
@@ -189,7 +195,12 @@ static host_startup_ui::Confirmation g_startup_confirmation;
 static OrdinaryRetry g_ordinary_retry;
 static bool g_switch_exit_requested=false;
 // Host history has a lifetime independent of VM resets and instant snapshots.
-static playtime::Store& history_store(){static auto* value=new playtime::Store("sdmc:/switch/j2me/playtime");return *value;}
+static playtime::Store& history_store(){
+    static auto* value=new playtime::Store("sdmc:/switch/j2me/playtime",[](){
+        return g_io_broker.flush_domain(host_io::Domain::PlaytimeSuspend);
+    });
+    return *value;
+}
 static playtime::Session& history_session(){static auto* value=new playtime::Session(history_store());return *value;}
 static std::vector<uint8_t> g_history_font_bytes;
 static host_font::Font g_history_font;
@@ -211,9 +222,11 @@ static void history_suspend(){
     if(g_io_broker.running()){
         std::string p,t;
         if(history_session().suspend_async(playtime::real_ms(),playtime::utc_seconds(),p,t)){
-            if(!p.empty())g_io_broker.submit_p1(host_io::Domain::PlaytimeSuspend,
+            if(p.empty()||g_io_broker.submit_p1(host_io::Domain::PlaytimeSuspend,
                 [p=std::move(p),t=std::move(t)](){return host_menu::save_record(p,t);},
-                "游玩记录保存失败",250);
+                "游玩记录保存失败",250))return;
+            // Queue closed after running(): the timer is already suspended.
+            history_note(history_session().flush_suspended());
             return;
         }
     }
@@ -295,6 +308,7 @@ static std::string menu_order_label(){return menu_sort::name(g_menu_order);}
 static int g_launcher_total_count=0,g_launcher_favorite_count=0;
 static menu_actions::Repeat g_menu_repeat;
 static chapter_ui::State g_chapter_import;
+static chapter_ui::DiscoveryWorker g_chapter_discovery;
 static u64 g_chapter_blocked=0;
 static const char* g_chapter_rms_root="sdmc:/switch/j2me/rms";
 static bool g_menu_note_error=false,g_menu_note_neutral=true;
@@ -322,6 +336,9 @@ static bool refresh_menu_defaults() {
 }
 static bool select_display_preferences(const std::string& path) {
     if(!host_render_lifecycle::barrier())return false;
+    // An immediate launch must not reload the previous defaults while the
+    // option is still in the broker debounce window. Reads remain durable.
+    host_io_hook::flush_domain(host_io_hook::GlobalDefaults);
     refresh_menu_defaults();
     auto choice=g_menu_defaults;
     host_display::load_into(path,choice,true,g_menu_defaults);
@@ -404,6 +421,18 @@ static host_menu::ClipText host_clip_text_callback(u32* frame, u32 pitch) {
             host_text_bitmap(frame, pitch, origin_x, y, text, color, size, std::max(0, clip_right - origin_x));
     };
 }
+static host_menu::dialog::Game menu_dialog_game(const std::string& path, const std::string& label) {
+    host_menu::dialog::Game game{label, {}, {}};
+    game_titles::Record record;
+    if (g_title_service.find(path, record)) {
+        const auto end = record.detail.rfind(" · ");
+        const auto split = end == std::string::npos || !end ? std::string::npos :
+            record.detail.rfind(" · ", end - 1);
+        game.details = split == std::string::npos ? record.detail : record.detail.substr(split + 4);
+    }
+    game.icon = g_title_service.find_icon(path);
+    return game;
+}
 static void sync_controller_legends() {
     // Check source geometry before the GPU decides whether to reuse its chrome.
     // Dimensions are a key even when their aspect ratio and frame ID repeat.
@@ -441,11 +470,15 @@ static bool change_global_default(host_menu::Focus focus) {
     default: return false;
     }
     if(async_commit){
-        g_menu_defaults=choice;
         const std::string path=g_menu_defaults_path;
-        async_commit(host_io_hook::GlobalDefaults,
-            [path,choice](){return host_menu::save_settings(path,choice,true);},
-            "保存失败，请检查 SD 卡",250);
+        if(!async_commit(host_io_hook::GlobalDefaults,
+            [path,choice](){
+                // Match the synchronous path: an existing unreadable or
+                // future-version config must not be overwritten by defaults.
+                host_menu::Settings durable;
+                return host_menu::load_settings(path,durable,true)&&host_menu::save_settings(path,choice,true);
+            },"全局默认设置保存失败，已保留原配置，请检查 SD 卡",250))return false;
+        g_menu_defaults=choice;
         return true;
     }
     if(!host_menu::save_settings(g_menu_defaults_path,choice,true))return false;
@@ -489,6 +522,7 @@ static void render_owner_report(bool force) {
         " producer_credit_wait_us="+std::to_string(g_render_credit_us)+" latest_sequence="+std::to_string(has_completion?completed.sequence:0)+
         " rgb_snapshot_copies="+std::to_string(render_rgb().copies)+" rgb_snapshot_bytes="+std::to_string(render_rgb().copy_bytes)+
         " rgb_snapshot_reuses="+std::to_string(render_rgb().reuses)+
+        " rgb_identical_redraws="+std::to_string(render_rgb().identical)+
         " latest_epoch="+std::to_string(has_completion?completed.epoch:0)+" latest_owner_us="+std::to_string(has_completion?completed.total_us:0)+
         " latest_gpu_acquire_us="+std::to_string(has_completion?completed.acquire_wait_us:0)+
         " latest_slot_fence_wait_us="+std::to_string(has_completion?completed.gpu_wait_us:0)+
@@ -678,8 +712,103 @@ static j2me_present::Viewport draw_host_fps(u32* frame,u32 pitch,const std::stri
         slot.ok?slot.w:0,slot.ok?slot.h:0,slot.ok?slot.x:0,slot.ok?slot.y:0);
     return {box.x,box.y,std::min(box.w,1280-box.x),std::min(box.h,720-box.y)};
 }
+// Selection effects are sampled from the already-updated UI model. Only the
+// painted rectangle interpolates; the A/B/hold handlers stay synchronous.
+static host_menu_motion::Target switch_selection_target(){
+    using host_menu_motion::Lane;
+    if(g_keymap_editor.open){
+        using host_keymap::Page;using host_keymap::Phase;
+        if(g_keymap_editor.page==Page::GameSettings){
+            const int row=int(g_keymap_editor.game_setting);
+            if(row>=0&&row<int(host_keymap::GameSetting::Count))return {Lane::GameSettings,0,row,191+row*85};
+        }else if(g_data_editor.open){
+            if(!g_data_session.busy()&&g_data_editor.selection<g_data_session.count()){
+                const int row=int(g_data_editor.selection-g_data_editor.first());
+                return {Lane::Data,int(g_data_editor.first()/host_data::visible_rows),row,160+row*44};
+            }
+        }else if(g_keymap_editor.page==Page::SaveExit&&g_keymap_editor.pending==host_keymap::Pending::None){
+            const int row=g_keymap_editor.save_selection;
+            if(row>=0&&row<4)return {Lane::SaveExit,0,row,191+row*106};
+        }else if(g_keymap_editor.page==Page::Keymap){
+            if(g_keymap_editor.phase==Phase::Phone&&g_keymap_editor.phone>=0&&g_keymap_editor.phone<host_keymap::PhoneCount){
+                const auto pos=host_keymap::position(g_keymap_editor.phone);
+                return {Lane::KeymapList,pos.first,pos.second,155+pos.second*62};
+            }
+            if(g_keymap_editor.phase==Phase::Choice){
+                const int choice=g_keymap_editor.choice;
+                if(choice>=0&&choice<=host_keymap::InputCount){
+                    const int first=std::max(0,std::min(choice-2,host_keymap::InputCount-5));
+                    return {Lane::KeymapChoice,g_keymap_editor.slot,choice,310+(choice-first)*48};
+                }
+            }
+        }
+        return {};
+    }
+    if(VMS_PLAT(g_host_surface)!=HostSurface::Menu)return {};
+    if(g_menu_delete.open){
+        const int row=g_menu_delete.selection;
+        if(!g_menu_delete.confirming&&row>=0&&row<3)return {Lane::Delete,0,row,207+row*57};
+        return {};
+    }
+    if(g_display_menu.open){
+        const int row=g_display_menu.selection;
+        if(row>=0&&row<host_display_menu::option_count)return {Lane::More,0,row,207+row*49};
+        return {};
+    }
+    if(g_chapter_import.open){
+        const int selected=g_chapter_import.selected,rows=chapter_ui::State::rows;
+        if(!g_chapter_import.confirming&&selected>=0&&size_t(selected)<g_chapter_import.sources.size())
+            return {Lane::Chapter,selected/rows,selected,215+(selected%rows)*52};
+        return {};
+    }
+    if(g_startup_confirmation.open){
+        const int row=g_startup_confirmation.application;
+        if(!g_startup_confirmation.choosing_mode&&g_startup_confirmation.reason.empty()&&
+           g_startup_confirmation.applications.size()>1&&row>=0&&size_t(row)<g_startup_confirmation.applications.size())
+            return {Lane::Startup,row/4,row,215+(row%4)*53};
+        return {};
+    }
+    if(VMS_PLAT(g_menu_focus)==host_menu::Focus::Games){
+        const int row=VMS_PLAT(g_menu_selected);
+        if(row>=0&&size_t(row)<VMS_PLAT(g_menu_labels).size()){
+            const int page=row/host_menu::visible_rows;
+            const int kind=int(g_launcher_view.favorites_only)*2+int(!g_launcher_view.query.empty());
+            return {Lane::Library,page*4+kind,row,91+(row%host_menu::visible_rows)*50};
+        }
+        return {};
+    }
+    constexpr host_menu::Focus focus[]={host_menu::Focus::Bezel,host_menu::Focus::Filter,host_menu::Focus::Rotation,
+                                      host_menu::Focus::Speed,host_menu::Focus::Fps,host_menu::Focus::Order};
+    constexpr int y[]={93,176,264,352,440,528};
+    for(int i=0;i<6;++i)if(VMS_PLAT(g_menu_focus)==focus[i])return {Lane::Options,0,i,y[i]};
+    return {};
+}
+static host_menu_motion::Cursor g_selection_cursor;
+static host_menu_motion::Frame g_selection_frame;
+static host_menu_motion::Target g_selection_requested;
+static bool g_selection_paint_pending=false;
+static int64_t g_selection_tick=-1;
+static void step_selection_effect(){
+    const auto target=switch_selection_target();
+    const bool same=target.lane==g_selection_requested.lane&&target.group==g_selection_requested.group&&
+        target.index==g_selection_requested.index&&target.y==g_selection_requested.y;
+    if(same&&!g_selection_frame.delta)return; // no clock or redraw during steady play/browse
+    const auto now=monotonic_ms();
+    if(same&&g_selection_tick>=0&&now>=g_selection_tick&&now-g_selection_tick<16)return;
+    g_selection_requested=target;g_selection_tick=now;
+    const auto next=g_selection_cursor.sample(target,now);
+    if(next!=g_selection_frame&&(next.delta||g_selection_frame.delta)){
+        // Also repaint exactly once when the highlight reaches zero.
+        VMS_PLAT(g_cpu_cleared)=0;
+        g_selection_paint_pending=true;
+    }
+    g_selection_frame=next;
+}
+
 static void compose_host_surface(u32* frame,u32 pitch,const std::string& label,
-                                 bool include_game,bool force_chrome,bool include_fps=true) {
+                                 bool include_game,bool force_chrome,bool include_fps=true,
+                                 host_menu::VisiblePage* menu_page=nullptr) {
+    const host_menu_motion::Scope selection_scope(g_selection_frame.lane,g_selection_frame.delta);
     MENU_DIAG_SCOPE_IF(menu_compose,Compose,VMS_PLAT(g_host_surface)==HostSurface::Menu);
     if (g_keymap_editor.open) {
         const auto text_right=[](const std::string& label,int size) {
@@ -703,7 +832,8 @@ static void compose_host_surface(u32* frame,u32 pitch,const std::string& label,
             return;
         }
         host_keymap::render(frame,pitch,g_keymap_editor,host_text_callback(frame,pitch),host_text_callback(frame,pitch,true),
-            text_right,&g_keymap_pro,[](const std::string& label,int size){const auto m=VMS_PLAT(g_host_font).measure(label,size);return host_controller::Ink{m.w,m.h,m.ok};});
+            text_right,&g_keymap_pro,[](const std::string& label,int size){const auto m=VMS_PLAT(g_host_font).measure(label,size);return host_controller::Ink{m.w,m.h,m.ok};},
+            l3_host_resume_available());
         return;
     }
     if (VMS_PLAT(g_host_surface) == HostSurface::Menu) {
@@ -736,14 +866,32 @@ static void compose_host_surface(u32* frame,u32 pitch,const std::string& label,
                                        return g_visible_page_snap[index-vis_first].icon;
                                    const auto& paths=VMS_PLAT(g_menu_paths);
                                    return index<paths.size()?g_title_service.find_icon(paths[index]):game_icons::Ptr{};
-                               },[](const std::string& s,int px){const auto m=VMS_PLAT(g_host_font).measure(s,px);return m.ok?m.x+m.w:host_menu::text_advance(s,px);},g_menu_history,history_text_callback(frame,pitch),history_advance,menu_order_label(),host_clip_text_callback(frame,pitch));
+                               },[](const std::string& s,int px){const auto m=VMS_PLAT(g_host_font).measure(s,px);return m.ok?m.x+m.w:host_menu::text_advance(s,px);},g_menu_history,history_text_callback(frame,pitch),history_advance,menu_order_label(),host_clip_text_callback(frame,pitch),menu_page);
         host_menu::g_compose_split_on=false;
         if(menu_fps_plain)g_menu_fps.add_split(host_menu::g_compose_split.clear_us,host_menu::g_compose_split.rows_us,
             host_menu::g_compose_split.text_us,host_menu::g_compose_split.icons_us,host_menu::g_compose_split.oblique_us);
-        host_menu::render_delete(frame,pitch,g_menu_delete,host_text_callback(frame,pitch),host_text_callback(frame,pitch,true));
-        host_display_menu::render(frame,pitch,g_display_menu,VMS_PLAT(g_menu_settings),host_text_callback(frame,pitch),host_text_callback(frame,pitch,true));
-        chapter_ui::render(frame,pitch,g_chapter_import,host_text_callback(frame,pitch));
-        host_startup_ui::render_confirmation(frame,pitch,g_startup_confirmation,host_text_callback(frame,pitch));
+        if (!menu_fps_plain) {
+            const auto text = host_text_callback(frame, pitch);
+            const auto centered = host_text_callback(frame, pitch, true);
+            if (g_menu_delete.open) {
+                host_menu::render_delete(frame, pitch, g_menu_delete, text, centered,
+                                         menu_dialog_game(g_menu_delete.path, g_menu_delete.label));
+            } else if (g_display_menu.open) {
+                const size_t selected = size_t(std::max(0, VMS_PLAT(g_menu_selected)));
+                const auto& labels = VMS_PLAT(g_menu_labels);
+                const auto game = selected < menu_paths.size() && selected < labels.size() ?
+                    menu_dialog_game(menu_paths[selected], labels[selected]) : host_menu::dialog::Game{};
+                host_display_menu::render(frame, pitch, g_display_menu, VMS_PLAT(g_menu_settings),
+                                          text, centered, game, g_launcher_total_count);
+            } else if (g_chapter_import.open) {
+                chapter_ui::render(frame, pitch, g_chapter_import, text, centered,
+                                   menu_dialog_game(g_chapter_import.target_path, g_chapter_import.target_label),
+                                   [](const std::string& path) { return g_title_service.find_icon(path); });
+            } else if (g_startup_confirmation.open) {
+                host_startup_ui::render_confirmation(frame, pitch, g_startup_confirmation, text, centered,
+                    menu_dialog_game(g_startup_confirmation.path, g_startup_confirmation.label));
+            }
+        }
     } else if (VMS_PLAT(g_host_surface) == HostSurface::Import) {
         host_menu::rect(frame, pitch, 0, 0, 1280, 720, host_menu::color(0x1c201f));
         const auto text = host_text_callback(frame, pitch);
@@ -809,6 +957,7 @@ static void present(){
     // Keep the last submitted window frame through ordinary retirement. This
     // borrows no Java pixels and requires no screenshot cache across restore.
     if(g_switch_exit_requested||g_instant_reload.hold_surface())return;
+    step_selection_effect();
     MENU_DIAG_SCOPE_IF(menu_present,HostPresent,VMS_PLAT(g_host_surface)==HostSurface::Menu);
     menu_stall::main(menu_stall::Stage::Present);const auto phase=diag_phase_enter(runtime_diag::Phase::Present);present_impl();diag_native_leave(phase);menu_stall::main(menu_stall::Stage::PresentDone);
 #if J2ME_MENU_DIAGNOSTICS
@@ -879,9 +1028,9 @@ static void present_impl() {
             const auto compose_started=paint_clock_us();
             render_owner::DirtyBand patch_band{};
             bool patched=false;
-            const bool can_scroll_patch=plain_menu_surface&&!surface_switched&&cache.was_menu&&!layered&&
+            const bool can_scroll_patch=!g_selection_paint_pending&&!g_selection_frame.delta&&plain_menu_surface&&!surface_switched&&cache.was_menu&&!layered&&
                 g_menu_name_ui.scroll_patch_only&&cache.canvas_content_rev==g_menu_name_ui.content_rev;
-            const bool can_sel_patch=!can_scroll_patch&&plain_menu_surface&&!surface_switched&&cache.was_menu&&!layered&&
+            const bool can_sel_patch=!g_selection_paint_pending&&!g_selection_frame.delta&&!can_scroll_patch&&plain_menu_surface&&!surface_switched&&cache.was_menu&&!layered&&
                 !cache.rendered_scrolled_nonzero&&cache.canvas_page_rev==g_menu_name_ui.page_rev&&
                 cache.rendered_focus==host_menu::Focus::Games&&VMS_PLAT(g_menu_focus)==host_menu::Focus::Games&&
                 cache.rendered_sel>=0&&cache.rendered_sel!=VMS_PLAT(g_menu_selected)&&
@@ -948,8 +1097,15 @@ static void present_impl() {
                     cache.rendered_scrolled_nonzero=false;
                 }
             }
+            // Only an uninterrupted plain-menu composition owns this snapshot.
+            // Selection/marquee code writes directly to canvas; never reuse a
+            // previous row snapshot across those writers or a modal/surface change.
+            if(patched||!plain_menu_surface||surface_switched)cache.menu_page.invalidate();
             if(!patched){
-                compose_host_surface(canvas.data(),1280,label,!layered,true,!layered);
+                compose_host_surface(canvas.data(),1280,label,!layered,true,!layered,
+                                     plain_menu_surface?&cache.menu_page:nullptr);
+                if(cache.menu_page.y1>cache.menu_page.y0)
+                    patch_band={cache.menu_page.y0,cache.menu_page.y1,true};
                 if(plain_menu_surface){
                     cache.rendered_sel=VMS_PLAT(g_menu_selected);
                     cache.rendered_focus=VMS_PLAT(g_menu_focus);
@@ -970,6 +1126,7 @@ static void present_impl() {
                     cache.rendered_scrolled_nonzero=false;
                 }
             }
+            g_selection_paint_pending=false;
             menu_stall::main(menu_stall::Stage::ComposeDone);
             if(plain_menu_surface)g_menu_fps.add_compose(paint_clock_us()-compose_started);
             ++generation;bezel=VMS_PLAT(g_menu_settings).bezel;fps=int(VMS_PLAT(g_menu_settings).show_fps);
@@ -1037,9 +1194,9 @@ static void present_impl() {
             frame.key=frame_key;frame.layered=layered;frame.shader=shader;frame.adaptive=adaptive;frame.menu=use_menu_lane;
             frame.dirty_band=rebuild?cache.last_dirty_band:render_owner::DirtyBand{};
             frame.rotation=VMS_PLAT(g_menu_settings).rotation;frame.overlay=fps_overlay;
-            frame.invalidate=VMS_RS(g_fb_dirty)||!shader;
             if(layered&&g_display_pixels)
-                frame.rgb=render_rgb().freeze(*g_display_pixels,frame_key,frame.rotation,VMS_RS(g_fb_dirty));
+                render_rgb().stage(frame,*g_display_pixels,VMS_RS(g_fb_dirty));
+            else frame.invalidate=true;
             const auto credit_started=paint_clock_us();
             menu_stall::main(menu_stall::Stage::OwnerCredit);
             const bool credit=valid&&(use_menu_lane||render_owner::acquire_for_present(g_render_owner->queue));
@@ -1136,6 +1293,7 @@ static void present_impl() {
     const u32 stride_bytes=VMS_PLAT(g_cpu_stride);
     u32 pitch = stride_bytes / 4;
     menu_stall::main(menu_stall::Stage::Compose);compose_host_surface(frame,pitch,label,true,false);menu_stall::main(menu_stall::Stage::ComposeDone);
+    g_selection_paint_pending=false;
     if(ui_cacheable && VMS_PLAT(g_cpu_cleared)<3) ++VMS_PLAT(g_cpu_cleared);
     const int64_t prepared=paint_clock_us();
     menu_stall::main(menu_stall::Stage::CpuPresent);framebufferEnd(&VMS_PLAT(g_win));VMS_PLAT(g_cpu_frame)=nullptr;VMS_PLAT(g_cpu_stride)=0;
@@ -1274,7 +1432,7 @@ static void pump_idle_fill(int64_t now_ms) {
     }
 }
 
-// Values for the automatic read live outside the setjmp-controlled C++ stack.
+// Values for the automatic read live outside the individual host turn.
 // Clear them on normal completion, another launch, error and applet exit.
 static instant_reload::Value g_instant_reload_reading;
 static std::vector<Entry> g_launcher_catalog;
@@ -1284,18 +1442,19 @@ static void history_prefetch_catalog(const std::vector<Entry>& items){
     const bool initial=!g_menu_sort_index.history_ready();
     const bool resync=g_menu_sort_index.history_resync_needed();
     if(initial||resync)history_store().invalidate_record_stamps();
-    for(size_t i=0;i<items.size();++i){
+    g_menu_sort_index.refresh_history(items.size(),[&](size_t i,menu_sort::Key& key){
         const auto* existing=g_menu_sort_index.history(i);
         const bool known=history_store().known_path(items[i].path);
-        if(!initial&&!resync&&existing&&existing->available&&!existing->retry&&!known)continue;
+        if(!initial&&!resync&&existing&&existing->available&&!existing->retry&&!known)return false;
 #ifdef __SWITCH__
         const auto record=(!resync&&known)?history_store().lookup_stored(items[i].path)
             :history_record(items[i].path,playtime::Refresh::IfChanged);
 #else
         const auto record=history_record(items[i].path,playtime::Refresh::IfChanged);
 #endif
-        g_menu_sort_index.set_history(i,{record.available,record.played,record.last_utc,record.elapsed_ms,record.retry});
-    }
+        key={record.available,record.played,record.last_utc,record.elapsed_ms,record.retry};
+        return true;
+    });
     g_menu_sort_index.clear_history_resync();
     g_history_order_primed=true;
 }
@@ -1311,14 +1470,35 @@ static void rebuild_launcher(std::vector<Entry>& items,int& selected){
         g_history_page_paths.clear();
     }
     g_menu_sort_index.apply(g_menu_order);
-    g_launcher_view.rebuild(g_launcher_catalog,[](const std::string& path){return g_game_favorites.contains(path);},items,selected,&g_menu_sort_index.indices(),g_menu_interacted);
-    g_menu_sort_index.take_changed();
     g_launcher_total_count=int(g_launcher_catalog.size());g_launcher_favorite_count=0;
-    if(!g_game_favorites.empty()){
+    // A favorite can outlive its JAR. Count the intersection, not the
+    // persisted size. Sparse favorite views can use that same walk: order
+    // the matches by the current inverse permutation, never by saved rank.
+    const auto& favorites=g_game_favorites.favorite_paths();
+    const auto& order=g_menu_sort_index.indices();
+    const bool sparse=g_launcher_view.favorites_only&&favorites.size()<=g_launcher_catalog.size()/8;
+    std::vector<size_t> subset;
+    if(sparse)subset.reserve(favorites.size());
+    if(favorites.size()<=g_launcher_catalog.size()){
+        for(const auto& path:favorites){
+            const auto at=g_launcher_catalog_indices.find(path);
+            if(at==g_launcher_catalog_indices.end())continue;
+            ++g_launcher_favorite_count;
+            if(sparse)subset.push_back(at->second);
+        }
+    }else{
         for(const auto& item:g_launcher_catalog)if(g_game_favorites.contains(item.path))++g_launcher_favorite_count;
     }
+    if(sparse)std::sort(subset.begin(),subset.end(),[](size_t a,size_t b){
+        return g_menu_sort_index.position_of(a)<g_menu_sort_index.position_of(b);
+    });
+    g_launcher_view.rebuild(g_launcher_catalog,[](const std::string& path){return g_game_favorites.contains(path);},
+                            items,selected,sparse?&subset:&order,g_menu_interacted);
+    g_menu_sort_index.take_changed();
     g_menu_name_ui.catalog.preserve_cache=true;
-    g_menu_name_ui.catalog.dirty=true;g_menu_repeat.reset();
+    // Background title/history refreshes run between input samples. Only
+    // the input owner may reset repeat, double-tap or the release barrier.
+    g_menu_name_ui.catalog.dirty=true;
 }
 static bool begin_chapter_import(const std::vector<Entry>& items,int selected){
     if(selected<0||size_t(selected)>=items.size())return false;
@@ -1454,16 +1634,20 @@ static std::vector<Entry> scan_games(n1paths::MenuListing listing=n1paths::list_
     g_idle_fill_cursor=0;
     g_menu_identities.clear();
     items.reserve(listing.games.size());paths.reserve(listing.games.size());
-    for (const auto& game : listing.games) {
+    for (auto& game : listing.games) {
         game_titles::Record record;
         const bool known=g_title_worker_available&&g_title_service.find(game.path,record);
-        items.push_back({g_game_aliases.label(game.path,known&&!record.name.empty()?record.name:game.label),game.path});
         paths.push_back(game.path);
         if(!g_page_assets)g_menu_identities.push_back({game.path,game.size,game.mtime});
+        auto& label=known&&!record.name.empty()?record.name:game.label;
+        if(!g_game_aliases.values.empty())label=g_game_aliases.label(game.path,label);
+        items.push_back({std::move(label),std::move(game.path)});
     }
     g_title_service.reset(paths,g_page_assets);
     if(!g_page_assets)load_menu_pack_at_start(monotonic_ms());
-    if(!g_save_probe_available)g_saved_marks.refresh("sdmc:/switch/j2me/state");
+    // Leave first-frame browsing free of save-directory I/O even if worker
+    // creation failed. Explicit continue/delete still use full validation.
+    if(!g_save_probe_available&&g_saved_marks.complete())g_saved_marks.refresh("sdmc:/switch/j2me/state");
     g_saved_marks.clear_bindings();
     g_games_dir_stamp=listing.stamp;
     log_line("MENU_CATALOG rows="+std::to_string(items.size())+" complete="+std::to_string(listing.complete)+
@@ -1471,7 +1655,10 @@ static std::vector<Entry> scan_games(n1paths::MenuListing listing=n1paths::list_
              " icon_disk_entries="+std::to_string(game_icon_cache::menu_disk_limits.entries)+
              " icon_disk_mib="+std::to_string(game_icon_cache::menu_disk_limits.live_bytes/(1024*1024)));
     log_line("GAMES scan=games_only dir=sdmc:/switch/j2me/games count=" + std::to_string(items.size()));
-    g_launcher_catalog=items;g_launcher_catalog_indices.clear();g_launcher_catalog_indices.reserve(items.size());
+    // rebuild_launcher materializes the visible view. Transfer ownership of
+    // the scan instead of copying every path and label to a third vector.
+    g_launcher_catalog=std::move(items);items.clear();
+    g_launcher_catalog_indices.clear();g_launcher_catalog_indices.reserve(g_launcher_catalog.size());
     for(size_t i=0;i<g_launcher_catalog.size();++i)g_launcher_catalog_indices.emplace(g_launcher_catalog[i].path,i);
     g_collected_title_ver=0;
     g_menu_sort_index.reset(g_launcher_catalog);
@@ -1548,7 +1735,8 @@ static bool prepare_history_page(const std::vector<Entry>& items,int selected,in
 static void return_items_to_menu(std::vector<Entry>& items,int& sel,const std::string& retired_path,bool returning=true){
     if(returning)g_menu_repeat.block();
     const int64_t started=paint_clock_us();
-    const auto now=g_catalog_scan_pending?menu_scan_policy::Stamp{}:menu_scan_policy::inspect(k_games_dir);
+    const auto now=g_catalog_scan_pending||g_launcher_catalog.empty()?menu_scan_policy::Stamp{}:
+        menu_scan_policy::inspect(k_games_dir,&g_games_dir_stamp);
     const int64_t checked=paint_clock_us();
     const auto timing=[&](const char* result,int64_t discovered){
         if(returning)log_line(std::string("MENU_RETURN_CATALOG result=")+result+
@@ -1606,6 +1794,29 @@ static menu_save_probe::Worker g_save_probe;
 static bool g_save_index_queued=false,g_save_index_ready=false,g_save_index_failed=false;
 static const char* k_save_dir="sdmc:/switch/j2me/state";
 static void refresh_saved_mark(const std::string&);
+// Owner-thread only. A successful queue operation is not a disk commit.
+// There is one report slot, so consume it before another L3 save can start.
+struct PendingL3Save {
+    uint64_t request=0;
+    std::string path, suite, midlet;
+};
+static PendingL3Save g_pending_l3_save;
+static const char* g_l3_write_error=nullptr;
+static constexpr const char* k_l3_saving="正在写入即时存档";
+static constexpr const char* k_l3_save_error="上次即时存档写入失败，请检查 SD 卡";
+static constexpr const char* k_l3_save_changed="即时存档已变化，本次未写入";
+static const char* take_l3_write_error(){
+    const auto* message=g_l3_write_error;
+    g_l3_write_error=nullptr;
+    return message;
+}
+static void mark_committed_l3_save(const std::string& path,const std::string& suite){
+    if(g_save_index_ready&&api_state_envelope::fingerprint(suite)){
+        g_saved_marks.note_saved_identity(path,suite);
+        g_saved_marks.note_internal_write(k_save_dir);
+    }else refresh_saved_mark(path);
+    g_menu_name_ui.catalog.invalidate_saved();
+}
 static uint64_t g_instant_save_seen_gen=0;
 static void poll_async_instant_save_report() {
     const uint64_t gen=g_instant_save_commit_gen.load(std::memory_order_acquire);
@@ -1615,7 +1826,28 @@ static void poll_async_instant_save_report() {
     }
     AsyncInstantSaveReport rep;
     if(take_async_instant_save_report(rep)){
+        if(rep.request&&rep.request==g_pending_l3_save.request){
+            auto job=std::move(g_pending_l3_save);
+            g_pending_l3_save={};
+            if(rep.ok&&rep.path==instant_slot_paths(job.path,job.suite).keyed){
+                mark_committed_l3_save(job.path,job.suite);
+                if(g_keymap_editor.open&&(g_keymap_editor.save_note==k_l3_saving||g_keymap_editor.save_note.empty())&&
+                   VMS_PLAT(g_launched_path)==job.path&&g_keymap_id==job.suite&&
+                   VMS_PLAT(g_rms_suite)==job.suite&&live_instant_midlet()==job.midlet){
+                    g_keymap_editor.save_note="已保存即时存档";
+                    g_keymap_editor.save_note_error=g_keymap_editor.save_note_neutral=false;
+                    VMS_PLAT(g_cpu_cleared)=0;
+                }
+            }else{
+                g_l3_write_error=rep.slot_changed?k_l3_save_changed:k_l3_save_error;
+                refresh_saved_mark("");
+            }
+        }else if(!rep.ok&&!g_pending_l3_save.request){
+            g_l3_write_error=rep.slot_changed?k_l3_save_changed:k_l3_save_error;
+            refresh_saved_mark("");
+        }
         log_line("SAVE_ASYNC_DONE ok="+std::to_string(rep.ok?1:0)+
+                 (rep.slot_changed?" reason=slot_changed":"")+
                  " raw_bytes="+std::to_string(rep.raw_bytes)+
                  " stored_bytes="+std::to_string(rep.stored_bytes)+
                  " compress_sha_us="+std::to_string(rep.compress_sha_us)+
@@ -1663,6 +1895,7 @@ static void probe_save_jar(menu_save_probe::Digest& out) {
 }
 static void refresh_saved_mark(const std::string&) {
     if(!g_save_probe_available){
+        g_save_index_queued=true;
         g_saved_marks.refresh("sdmc:/switch/j2me/state");
         g_menu_name_ui.catalog.invalidate_saved();g_title_service.clear_hash_seen();
         return;
@@ -1694,13 +1927,12 @@ static void publish_indexed_delete(const instant_slots::Paths& paths,const std::
 }
 static bool poll_save_index(){
     if(!g_save_probe_available)return false;
-    auto batch=g_save_probe.poll();
+    auto batch=g_save_probe.poll(&g_saved_marks);
     if(!batch.digest.path.empty()&&batch.digest.path==g_save_x_pending)
         g_save_x_result=std::move(batch.digest);
     if(!batch.scanned)return false;
     g_save_index_failed=!batch.success;
     if(!batch.success)return false;
-    g_saved_marks=std::move(batch.index);
     g_save_index_ready=true;
     g_menu_name_ui.catalog.invalidate_saved();
     g_title_service.clear_hash_seen();
@@ -1713,12 +1945,99 @@ static std::unique_ptr<PreparedInstantState> g_instant_reload_state;
 struct L3ReloadPreflight {
     std::mutex mu;
     bool active = false, done = false;
-    uint64_t token = 0;
-    std::string path, id;
+    uint64_t token = 0, generation = 0;
+    std::string path, id, midlet, diagnostic;
     InstantStateReadiness readiness = InstantStateReadiness::Missing;
     std::unique_ptr<PreparedInstantState> state;
 };
 static L3ReloadPreflight g_l3_reload_preflight;
+
+static bool cancel_l3_preflight() {
+    auto& job=g_l3_reload_preflight;
+    std::lock_guard<std::mutex> lk(job.mu);
+    if(!job.active)return false;
+    if(job.token)g_io_broker.cancel_p0_through(job.token);
+    job.token=0;job.active=false;job.done=false;
+    job.state.reset();job.diagnostic.clear();
+    return true;
+}
+
+// P0 may keep running after cancellation. It owns file bytes and a narrowed
+// copy of the index only; no live VM hooks, log counters or broker waits.
+static bool start_l3_preflight(const std::string& path,const std::string& id) {
+    using R=InstantStateReadiness;
+    if(!g_io_broker.running())return false;
+    g_io_broker.flush_domain(host_io::Domain::InstantSave);
+    const std::string midlet=live_instant_midlet();
+    if(midlet.empty()||id.empty()||id!=VMS_PLAT(g_rms_suite)||startup_state_blocked()||r4::state.active)return false;
+    const auto paths=instant_slot_paths(path,id);
+    std::shared_ptr<instant_slots::LegacyCandidates> index;
+    if(const auto* live=current_legacy_index()){
+        index=std::make_shared<instant_slots::LegacyCandidates>();
+        index->unknown=live->candidates(id);
+    }
+    auto& job=g_l3_reload_preflight;
+    (void)cancel_l3_preflight();
+    std::lock_guard<std::mutex> lk(job.mu);
+    const auto generation=++job.generation;
+    job.active=true;job.done=false;
+    job.path=path;job.id=id;job.midlet=midlet;
+    job.state.reset();job.diagnostic.clear();
+    job.token=g_io_broker.submit_p0([path,id,midlet,paths,index,generation](){
+        auto prepared=std::make_unique<PreparedInstantState>();
+        R rd=R::Unreadable;
+        std::string diagnostic;
+        bool matched=false;
+        {
+            std::vector<uint8_t> bytes;std::string err;
+            if(read_jar(path,bytes,err)){
+                matched=rms_jar_identity(bytes.data(),bytes.size())==id;
+                if(!matched)rd=R::WrongGame;
+            }
+        }
+        auto& result=g_l3_reload_preflight;
+        if(matched){
+            {
+                std::lock_guard<std::mutex> guard(result.mu);
+                if(!result.active||result.generation!=generation)return;
+            }
+            prepared->read_begin=paint_clock_us();
+            rd=instant_slots::locate(paths,[&](const std::string& file){
+                return inspect_instant_file(file,id,&prepared->state,&prepared->io,
+                    instant_slots::other_basename(paths,file),midlet,SavReport{&diagnostic});
+            },index.get(),id);
+            prepared->decode_done=paint_clock_us();
+        }
+        std::lock_guard<std::mutex> guard(result.mu);
+        if(!result.active||result.generation!=generation)return;
+        result.readiness=rd;result.diagnostic=std::move(diagnostic);
+        if(rd==R::Ready)result.state=std::move(prepared);
+        result.done=true;
+    });
+    if(!job.token)job.active=false; // Fall through to synchronous preflight.
+    return job.active;
+}
+enum class L3Poll { Idle, Waiting, Done };
+static L3Poll poll_l3_preflight(InstantStateReadiness& rd,std::unique_ptr<PreparedInstantState>& state) {
+    using R=InstantStateReadiness;
+    auto& job=g_l3_reload_preflight;
+    std::string path,id,midlet,diagnostic;
+    {
+        std::lock_guard<std::mutex> lk(job.mu);
+        if(!job.active)return L3Poll::Idle;
+        if(!job.done)return L3Poll::Waiting;
+        path=job.path;id=job.id;midlet=job.midlet;diagnostic=std::move(job.diagnostic);
+        rd=job.readiness;state=std::move(job.state);
+        job.token=0;job.active=false;job.done=false;
+    }
+    if(!diagnostic.empty())log_line(diagnostic);
+    // Only the owner may validate, and only for the exact still-live game.
+    if(path!=VMS_PLAT(g_launched_path)||id!=g_keymap_id||id!=VMS_PLAT(g_rms_suite))rd=R::WrongGame;
+    else if(midlet!=live_instant_midlet())rd=R::WrongMidlet;
+    else if(rd==R::Ready)rd=state?validate_instant_reload(*state):R::Unreadable;
+    if(rd!=R::Ready)state.reset();
+    return L3Poll::Done;
+}
 
 static InstantStateReadiness prepare_game_reload(const std::string& path,const std::string& identity,
                                                  PreparedInstantState& out) {
@@ -1745,6 +2064,9 @@ static void draw_menu(const std::vector<Entry>& items, int sel, const std::strin
     const int prev_selected = VMS_PLAT(g_menu_selected);
     VMS_PLAT(g_menu_selected) = std::max(0, std::min(sel, std::max(0, int(items.size()) - 1)));
     VMS_PLAT(g_menu_status) = g_catalog_scan_pending?"游戏目录暂时无法读取，正在重试":status;
+    // A late metadata result may populate an initially empty search.
+    auto& note=VMS_PLAT(g_menu_status);
+    if(!items.empty()&&(note=="没有匹配的游戏"||note=="暂无收藏游戏"))note.clear();
     const int selected=VMS_PLAT(g_menu_selected);
     auto& catalog = g_menu_name_ui.catalog;
     bool page_dirty = catalog.dirty || prev_selected < 0 ||
@@ -1754,12 +2076,19 @@ static void draw_menu(const std::vector<Entry>& items, int sel, const std::strin
         catalog.rebuild(items, VMS_PLAT(g_menu_labels), VMS_PLAT(g_menu_paths), VMS_PLAT(g_menu_saved));
         g_title_indices.clear();
         catalog.indices_dirty = true;
-        if (g_launcher_view.favorites_only || g_game_favorites.empty()) {
-            g_menu_favorite_marks.assign(items.size(), 0);
-        } else {
-            g_menu_favorite_marks.clear();
-            g_menu_favorite_marks.reserve(items.size());
-            for(const auto& item:items)g_menu_favorite_marks.push_back(g_game_favorites.contains(item.path)?1:0);
+        g_menu_favorite_marks.assign(items.size(),0);
+        if(!g_launcher_view.favorites_only&&!g_game_favorites.empty()){
+            const auto& favorites=g_game_favorites.favorite_paths();
+            bool sparse=g_launcher_view.query.empty()&&items.size()==g_launcher_catalog.size()&&favorites.size()<=items.size();
+            if(sparse)for(const auto& path:favorites){
+                const auto at=g_launcher_catalog_indices.find(path);
+                if(at==g_launcher_catalog_indices.end())continue;
+                const size_t row=g_menu_sort_index.position_of(at->second);
+                if(row>=items.size()||items[row].path!=path){sparse=false;break;}
+                g_menu_favorite_marks[row]=1;
+            }
+            if(!sparse)for(size_t i=0;i<items.size();++i)
+                g_menu_favorite_marks[i]=g_game_favorites.contains(items[i].path)?1:0;
         }
         g_menu_name_ui.last_sel = -1;
     }
@@ -1806,16 +2135,18 @@ static void search_launcher(std::vector<Entry>& items,int& selected,std::string&
     swkbdConfigSetInitialText(&keyboard,g_launcher_view.query.c_str());
     swkbdConfigSetStringLenMax(&keyboard,game_aliases::max_chars);swkbdConfigSetStringLenMin(&keyboard,0);
     char answer[game_aliases::max_chars*4+1]{};
-    if(host_render_lifecycle::barrier()){menu_stall::Pause modal;rc=swkbdShow(&keyboard,answer,sizeof(answer));}else rc=MAKERESULT(Module_Libnx,LibnxError_BadInput);
+    const bool ready=host_render_lifecycle::barrier();
+    if(ready){menu_stall::Pause modal;rc=swkbdShow(&keyboard,answer,sizeof(answer));host_ui::surface_input.resume();}
     swkbdClose(&keyboard);g_title_service.enable(true);g_menu_repeat.reset();
-    if(R_SUCCEEDED(rc)){
+    if(!ready){status="显示切换尚未完成，请稍后重试";g_menu_note_error=true;g_menu_note_neutral=false;}
+    else if(R_SUCCEEDED(rc)){
         std::string normalized;
         if(game_aliases::normalize(answer,normalized)){
             if(!normalized.empty())collect_cached_menu_names();
             g_launcher_view.query=std::move(normalized);rebuild_launcher(items,selected);
             status=items.empty()?"没有匹配的游戏":"";g_menu_note_error=false;g_menu_note_neutral=true;
         }else{status="搜索内容无效，请重新输入";g_menu_note_error=true;g_menu_note_neutral=false;}
-    }
+    }else{status="未更改搜索条件";g_menu_note_error=false;g_menu_note_neutral=true;}
     draw_menu(items,selected,status);
 }
 static void toggle_launcher_favorite(std::vector<Entry>& items,int& selected,std::string& status){
@@ -1837,19 +2168,20 @@ static void toggle_launcher_favorite(std::vector<Entry>& items,int& selected,std
 // The main header has only favorite/all tabs; Search belongs to More Settings.
 static bool update_launcher_navigation(u64 down,bool touch,int tx,int ty,std::vector<Entry>& items,int& selected,std::string& status,
         const std::function<int(const std::string&,int)>& advance={}){
-    if(down&HidNpadButton_Minus){toggle_launcher_favorite(items,selected,status);return true;}
+    // Back owns an active search; never edit favorites while clearing it.
     if((down&HidNpadButton_B)&&!g_launcher_view.query.empty()){
-        g_launcher_view.query.clear();rebuild_launcher(items,selected);
+        g_launcher_view.query.clear();rebuild_launcher(items,selected);g_menu_repeat.reset();
         VMS_PLAT(g_menu_focus)=host_menu::Focus::Games;
         status=items.empty()&&g_launcher_view.favorites_only?"暂无收藏游戏":"";
         g_menu_note_error=false;g_menu_note_neutral=true;draw_menu(items,selected,status);return true;
     }
+    if(down&HidNpadButton_Minus){toggle_launcher_favorite(items,selected,status);return true;}
     const int tab=touch?host_menu::library_tab_hit(tx,ty):-1;
     if((down&HidNpadButton_Y)||tab>=0||(touch&&host_menu::library_toggle_hit(tx,ty,g_launcher_favorite_count,g_launcher_total_count,advance))){
         g_launcher_view.favorites_only=tab>=0?tab==0:!g_launcher_view.favorites_only;
         rebuild_launcher(items,selected);
         g_menu_repeat.reset();VMS_PLAT(g_menu_focus)=host_menu::Focus::Games;
-        status=items.empty()?(g_launcher_view.favorites_only?"暂无收藏游戏":"没有匹配的游戏"):"";
+        status=items.empty()?(g_launcher_view.favorites_only&&g_launcher_view.query.empty()?"暂无收藏游戏":"没有匹配的游戏"):"";
         g_menu_note_error=false;g_menu_note_neutral=true;draw_menu(items,selected,status);return true;
     }
     return false;
@@ -1873,15 +2205,28 @@ static void poll_menu_name(std::vector<Entry>& items,int& sel) {
         const bool was_empty=items.empty();
         const auto polled_titles=g_title_service.poll(8);
         const auto polled_hashes=g_title_service.poll_hashes(8);
-        if(catalog.indices_dirty&&(!polled_titles.empty()||!polled_hashes.empty())){
-            catalog.indices_dirty=false;
-            g_title_indices.clear();
-            menu_catalog::reserve_index(g_title_indices,items.size(),0);
-            for(size_t i=0;i<items.size();++i)g_title_indices.emplace(items[i].path,i);
-        }
+        // For an unfiltered view the existing inverse sort permutation is
+        // already a path-to-row index. Check the row before use: history
+        // updates can advance the permutation ahead of the displayed view.
+        const auto row_for=[&](const std::string& path)->size_t{
+            if(catalog.indices_dirty){
+                if(!g_launcher_view.favorites_only&&g_launcher_view.query.empty()&&items.size()==g_launcher_catalog.size()){
+                    const auto at=g_launcher_catalog_indices.find(path);
+                    if(at!=g_launcher_catalog_indices.end()){
+                        const size_t row=g_menu_sort_index.position_of(at->second);
+                        if(row<items.size()&&items[row].path==path)return row;
+                    }
+                }
+                catalog.indices_dirty=false;
+                g_title_indices.clear();
+                menu_catalog::reserve_index(g_title_indices,items.size(),0);
+                for(size_t i=0;i<items.size();++i)g_title_indices.emplace(items[i].path,i);
+            }
+            const auto found=g_title_indices.find(path);
+            return found==g_title_indices.end()?size_t(-1):found->second;
+        };
         for(const auto& record:polled_titles){
-            const auto found=g_title_indices.find(record.path);
-            size_t index=found==g_title_indices.end()?size_t(-1):found->second;
+            size_t index=row_for(record.path);
             // Newly discovered search matches join at the bottom. Existing
             // row numbers and the highlighted path stay fixed until the user
             // explicitly changes search, favorites or sort order.
@@ -1912,9 +2257,8 @@ static void poll_menu_name(std::vector<Entry>& items,int& sel) {
             speed_keys::install(g_speed_keys,hr.path,hr.size,hr.mtime,hr.sha);
             g_speed_keys.cache_dirty=true;
             g_saved_marks.bind(hr.path,hr.sha);
-            const auto found=g_title_indices.find(hr.path);
-            if(found!=g_title_indices.end()&&found->second<VMS_PLAT(g_menu_saved).size()){
-                const size_t idx=found->second;
+            const size_t idx=row_for(hr.path);
+            if(idx<VMS_PLAT(g_menu_saved).size()){
                 const uint8_t next_mark=g_saved_marks.verified(hr.path,g_speed_keys)?1:0;
                 if(idx<catalog.saved_known.size())catalog.saved_known[idx]=1;
                 if(VMS_PLAT(g_menu_saved)[idx]!=next_mark){
@@ -1942,8 +2286,57 @@ static void draw_import_prompt(const Entry& entry) {
     VMS_PLAT(g_cpu_cleared) = 0;
     VMS_PLAT(g_import_label) = entry.label;
 }
+static void discover_chapter_sources() {
+    chapter_ui::DiscoveryRequest request{g_chapter_rms_root, g_chapter_import.target_path, {},
+                                         g_chapter_import.search_unmatched};
+    request.candidates.reserve(g_launcher_catalog.size());
+    for (const auto& entry : g_launcher_catalog) {
+        chapter_ui::Candidate item{entry.label, entry.path, {}};
+        if (const auto* existing = speed_keys::find_cached(g_speed_keys, entry.path)) item.cached = *existing;
+        else {
+            playtime::Fingerprint history;
+            if (history_store().cached_binding(entry.path, history, item.cached.sha)) {
+                item.cached.size = history.size;
+                item.cached.mtime = history.mtime;
+            }
+        }
+        request.candidates.push_back(std::move(item));
+    }
+    if (!g_chapter_discovery.submit(std::move(request))) {
+        chapter_ui::Discovery failure;
+        failure.error = "无法启动存档检查";
+        g_chapter_import.publish(std::move(failure));
+    }
+}
+static void refresh_chapter_icons() {
+    if (!g_chapter_import.open || !g_title_worker_available) return;
+    if (g_chapter_import.update_icon_page())
+        g_title_service.prioritize(g_chapter_import.icon_page);
+    // The modal input loop bypasses poll_menu_name. Consume the same
+    // notifications here so thumbnails appear even if the user holds still.
+    bool visible_changed = false;
+    if (g_title_service.poll_icons(&visible_changed)) queue_menu_pack_refresh(monotonic_ms());
+    if (visible_changed) VMS_PLAT(g_cpu_cleared) = 0;
+}
 static void update_chapter_import(u64 down,u64 held,const std::vector<Entry>& items,int sel,std::string& status) {
     g_chapter_blocked&=held;down&=~g_chapter_blocked;held&=~g_chapter_blocked;
+    if (g_chapter_import.checking && !g_chapter_import.confirming && !(down & HidNpadButton_B)) {
+        if (!g_chapter_import.scan_requested) {
+            g_chapter_import.scan_requested = true;
+            discover_chapter_sources();
+        }
+        if (auto result = g_chapter_discovery.poll()) {
+            for (const auto& item : result->learned) {
+                const auto& fresh = item.cached;
+                const auto* old = speed_keys::find_cached(g_speed_keys, item.path);
+                if (old && old->sha == fresh.sha && old->size == fresh.size && old->mtime == fresh.mtime) continue;
+                speed_keys::install(g_speed_keys, item.path, fresh.size, fresh.mtime, fresh.sha);
+                g_speed_keys.cache_dirty = true;
+            }
+            g_chapter_import.publish(std::move(*result));
+            VMS_PLAT(g_cpu_cleared) = 0;
+        }
+    }
     const bool up=held&HidNpadButton_AnyUp,down_held=held&HidNpadButton_AnyDown;
     const bool left=held&(HidNpadButton_L|HidNpadButton_ZL),right=held&(HidNpadButton_R|HidNpadButton_ZR);
     const int64_t chapter_now=monotonic_ms();
@@ -1960,20 +2353,34 @@ static void update_chapter_import(u64 down,u64 held,const std::vector<Entry>& it
     Event event=Event::None;
     if(down&HidNpadButton_B)g_chapter_import.act(Action::Back);
     else if(down&HidNpadButton_A)event=g_chapter_import.act(Action::Confirm);
+    else if(down&HidNpadButton_X)g_chapter_import.act(Action::SearchUnmatched);
     else if(chapter_lr_jump<0)g_chapter_import.act(Action::First);
     else if(repeated)g_chapter_import.act(repeated==chapter_ui::State::rows?Action::NextPage:
         repeated==-chapter_ui::State::rows?Action::PreviousPage:repeated>0?Action::Down:Action::Up);
-    if(event==Event::Prepare)g_chapter_import.prepare("sdmc:/switch/j2me/rms",g_chapter_import.note);
+    if (event == Event::Retry) begin_chapter_import(items, sel);
+    if (event == Event::Prepare) g_chapter_import.prepare(g_chapter_rms_root, g_chapter_import.note);
     if(event==Event::Import){
+        if (g_chapter_import.checking) {
+            g_chapter_discovery.cancel();
+            g_chapter_import.checking = false;
+        }
         g_chapter_import.busy=true;VMS_PLAT(g_cpu_cleared)=0;present();
-        const auto result=g_chapter_import.execute("sdmc:/switch/j2me/rms");
+        const auto result=g_chapter_import.execute(g_chapter_rms_root);
         g_menu_note_error=!result.ok;g_menu_note_neutral=false;
         status=result.ok?"已继承游戏内存档；按 A 开始，勿用 X 继续旧即时存档":result.error;
         log_line("CHAPTER import ok="+std::to_string(result.ok)+" stores="+std::to_string(result.stores)+
             " source="+g_chapter_import.source_id+" target="+g_chapter_import.target_id+" backup="+result.backup+" error="+result.error);
     }
     if(down||repeated||event!=Event::None)VMS_PLAT(g_cpu_cleared)=0;
-    if(!g_chapter_import.open){g_menu_repeat.reset();draw_menu(items,sel,status);}
+    if (!g_chapter_import.open) {
+        if (event != Event::Import) {
+            g_chapter_discovery.cancel();
+            g_display_menu.reopen(host_display_menu::Action::Inherit);
+        }
+        g_menu_repeat.reset();
+        if (held & (HidNpadButton_AnyUp | HidNpadButton_AnyDown)) g_menu_repeat.block();
+        draw_menu(items, sel, status);
+    }
 }
 // The selected JAR was unlinked successfully. Keep this update in RAM: a full
 // scan here used to stat every JAR and reload/copy the entire menu pack while
@@ -2013,14 +2420,16 @@ static void update_menu_delete(u64 down,std::vector<Entry>& items,int& sel,std::
     if(down&HidNpadButton_B){
         const int selected=g_menu_delete.selection;
         g_menu_delete.open=false;g_menu_delete.confirming=false;
-        g_display_menu.open=true;g_display_menu.selection=selected==2?2:selected==0?3:4;
+        using MoreAction = host_display_menu::Action;
+        g_display_menu.reopen(selected == 2 ? MoreAction::Inherit :
+                              selected == 0 ? MoreAction::DeleteGame : MoreAction::DeleteInstant);
     }
     else if(down&HidNpadButton_AnyUp)result=g_menu_delete.act(Action::Up);
     else if(down&HidNpadButton_AnyDown)result=g_menu_delete.act(Action::Down);
     else if(down&HidNpadButton_A)result=g_menu_delete.act(Action::Confirm);
     if(result==Result::InheritSave) {
         g_menu_repeat.reset();g_chapter_blocked=held;
-        if(!begin_chapter_import(items,sel))status="至少需要两款游戏，才能选择来源章节";
+        if(!begin_chapter_import(items,sel))status="先选择一款目标游戏";
         if(down)draw_menu(items,sel,status);
         return;
     }
@@ -2039,9 +2448,11 @@ static void update_menu_delete(u64 down,std::vector<Entry>& items,int& sel,std::
         }else {
             const auto result=delete_selected_instant_state(path);
             const bool checking=result==InstantStateReadiness::Checking;
-            const bool exists=result!=InstantStateReadiness::Missing && result!=InstantStateReadiness::WrongGame;
+            const bool exists=result!=InstantStateReadiness::Missing;
             ok=result==InstantStateReadiness::Ready;
             status=checking?"正在检查旧存档，稍后重新确认删除":
+                result==InstantStateReadiness::Partial?"仅删除了部分即时存档文件，请重试":
+                result==InstantStateReadiness::WrongGame?"即时存档不属于当前游戏，未删除":
                 !exists?"没有即时存档":ok?"即时存档删除成功":"即时存档删除失败，请重试";
             g_menu_note_neutral=checking||!exists;
         }
@@ -2051,6 +2462,7 @@ static void update_menu_delete(u64 down,std::vector<Entry>& items,int& sel,std::
     if(down)draw_menu(items,sel,status);
 }
 static bool begin_compat_launch(const Entry& entry,std::string& status);
+static void edit_game_canvas(const std::string& path,std::string& status);
 static void update_display_menu(u64 down,u64 held,std::vector<Entry>& items,int& sel,std::string& status) {
     using host_display_menu::Action;
     if(down&HidNpadButton_B){
@@ -2061,14 +2473,23 @@ static void update_display_menu(u64 down,u64 held,std::vector<Entry>& items,int&
     const bool up=(held|down)&HidNpadButton_AnyUp,downward=(held|down)&HidNpadButton_AnyDown;
     const int moved=g_menu_repeat.update(!(down&HidNpadButton_A)&&up!=downward?(downward?1:-1):0,monotonic_ms(),up||downward);
     if(moved)g_display_menu.move(moved);
-    if(!(down&HidNpadButton_A)){if(down||moved)draw_menu(items,sel,status);return;}
+    if (!(down & HidNpadButton_A)) {
+        if (moved) VMS_PLAT(g_cpu_cleared) = 0;
+        return;
+    }
     g_menu_repeat.reset();
     if(held&(HidNpadButton_AnyUp|HidNpadButton_AnyDown))g_menu_repeat.block();
     const auto action=g_display_menu.selected();
     if(action==Action::Back){g_display_menu.open=false;draw_menu(items,sel,status);return;}
     if(action==Action::Search){g_display_menu.open=false;search_launcher(items,sel,status);return;}
-    if(items.empty()){g_display_menu.open=false;status="先选择一款游戏";draw_menu(items,sel,status);return;}
-    if(action==Action::StartupCompat) {
+    if(sel<0||size_t(sel)>=items.size()){
+        g_display_menu.open=false;status="先选择一款游戏";
+        g_menu_note_error=false;g_menu_note_neutral=true;draw_menu(items,sel,status);return;
+    }
+    if(action==Action::Canvas) {
+        g_display_menu.open=false;
+        edit_game_canvas(items[sel].path,status);
+    } else if(action==Action::StartupCompat) {
         g_display_menu.open=false;
         if(!begin_compat_launch(items[sel],status)){
             g_menu_note_error=true;g_menu_note_neutral=false;
@@ -2090,14 +2511,22 @@ static void update_display_menu(u64 down,u64 held,std::vector<Entry>& items,int&
         swkbdConfigSetHeaderText(&keyboard,"重命名游戏");
         swkbdConfigSetGuideText(&keyboard,"可切换中文输入；留空恢复自动名称");
         std::string initial;
-        const auto current_name=aliases.label(path,g_menu_name_ui.catalog.title(path,filename_label(path)));
+        // A late page may already show an owned title from the full catalog
+        // without an entry in the visible cache. Never seed from a removed alias.
+        const auto& visible=items[sel].label;
+        const auto current_name=aliases.label(path,g_menu_name_ui.catalog.title(path,
+            visible.empty()||g_game_aliases.values.count(path)?filename_label(path):visible));
         if(!game_aliases::normalize(current_name,initial))initial.clear();
         swkbdConfigSetInitialText(&keyboard,initial.c_str());
         swkbdConfigSetStringLenMax(&keyboard,game_aliases::max_chars);
         swkbdConfigSetStringLenMin(&keyboard,0);
         char name[game_aliases::max_chars*4+1]={};
-        host_render_lifecycle::barrier();{menu_stall::Pause modal;rc=swkbdShow(&keyboard,name,sizeof(name));}swkbdClose(&keyboard);g_title_service.enable(true);
-        if(R_SUCCEEDED(rc)) {
+        const bool display_ready=host_render_lifecycle::barrier();
+        if(display_ready){menu_stall::Pause modal;rc=swkbdShow(&keyboard,name,sizeof(name));host_ui::surface_input.resume();}
+        swkbdClose(&keyboard);g_title_service.enable(true);
+        if(!display_ready){
+            status="显示切换尚未完成，请稍后重试";g_menu_note_error=true;g_menu_note_neutral=false;
+        }else if(R_SUCCEEDED(rc)) {
             const bool ready=aliases.load(g_game_aliases_path);
             const bool ok=ready&&aliases.set(g_game_aliases_path,path,name);
             if(!ready)g_game_aliases_loaded=false;
@@ -2111,7 +2540,7 @@ static void update_display_menu(u64 down,u64 held,std::vector<Entry>& items,int&
         g_menu_repeat.reset();
     } else if(action==Action::Inherit) {
         g_display_menu.open=false;g_menu_repeat.reset();g_chapter_blocked=held;
-        if(!begin_chapter_import(items,sel))status="至少需要两款游戏，才能选择来源章节";
+        if(!begin_chapter_import(items,sel))status="先选择一款目标游戏";
     } else if(action==Action::DeleteGame||action==Action::DeleteInstant) {
         g_display_menu.open=false;
         g_menu_delete.begin(items[sel].path,items[sel].label);
@@ -2136,6 +2565,52 @@ static std::string button_names(u64 down) {
     if (s.empty()) s = "?" + std::to_string(down);
     return s;
 }
+// Set the original Java drawing size before the next fresh launch. A running
+// Canvas and a restored instant state own their buffers and must not be resized.
+static void edit_game_canvas(const std::string& path,std::string& status) {
+    auto fail=[&](const char* note){status=note;g_menu_note_error=true;g_menu_note_neutral=false;};
+    if(!host_display::valid_path(path)){fail("游戏路径无效");return;}
+    if(!host_render_lifecycle::barrier()){fail("显示切换尚未完成，请稍后重试");return;}
+    int w=0,h=0;
+    const int previous=logical_screen::sidecar(path,w,h);
+    const std::string initial=previous==1?std::to_string(w)+"x"+std::to_string(h):"";
+    g_title_service.enable(false);
+    SwkbdConfig keyboard{};Result rc=swkbdCreate(&keyboard,0);
+    if(R_FAILED(rc)){g_title_service.enable(true);fail("系统键盘不可用，请重试");return;}
+    swkbdConfigMakePresetDefault(&keyboard);
+    swkbdConfigSetType(&keyboard,SwkbdType_All);
+    swkbdConfigSetReturnButtonFlag(&keyboard,0);
+    swkbdConfigSetHeaderText(&keyboard,previous<0?"修正游戏画布":"游戏画布");
+    swkbdConfigSetGuideText(&keyboard,"旋转前的宽x高，例如 640x360。输入 0 恢复自动");
+    swkbdConfigSetInitialText(&keyboard,initial.c_str());
+    swkbdConfigSetStringLenMin(&keyboard,1);swkbdConfigSetStringLenMax(&keyboard,16);
+    char answer[128]{};
+    {menu_stall::Pause modal;rc=swkbdShow(&keyboard,answer,sizeof(answer));host_ui::surface_input.resume();}
+    swkbdClose(&keyboard);g_title_service.enable(true);g_menu_repeat.reset();
+    if(R_FAILED(rc)){status="未更改游戏画布";g_menu_note_error=false;g_menu_note_neutral=true;return;}
+
+    const auto* end=std::find(std::begin(answer),std::end(answer),'\0');
+    if(end==std::end(answer)){fail("尺寸无效，请输入宽x高或 0");return;}
+    const auto value=logical_screen::narrow_dimension_text(std::string(answer,size_t(end-answer)));
+    if(value=="0"){w=0;h=0;}
+    else if(!logical_screen::parse(value,w,h)){fail("尺寸无效，请输入宽x高或 0");return;}
+    const bool saved=host_display::save_screen(path,w,h);
+    // save_screen updates the path-local preference cache. Keep the menu pack
+    // consistent without creating an incomplete entry or touching view/rotation.
+    if(auto* packed=menu_pack::find(g_menu_pack_ram,path)){
+        if(packed->has_display){
+            if(saved){
+                packed->display.screen_state=w?1:0;
+                packed->display.w=w?w:240;packed->display.h=h?h:320;
+            }else packed->has_display=false;
+            g_menu_pack_dirty=true;
+        }
+    }
+    queue_menu_pack_refresh(monotonic_ms());
+    if(!saved){fail("画布保存失败，请检查游戏目录是否可写");return;}
+    status=w?"已设置画布 "+std::to_string(w)+"×"+std::to_string(h)+"，请重新启动游戏":"已恢复自动画布，请重新启动游戏";
+    g_menu_note_error=false;g_menu_note_neutral=false;
+}
 static bool standard_game_keys() {
     return VMS_CL(g_jar_files).count("BioMain.class") && VMS_CL(g_jar_files).count("BioCanvas.class") && VMS_CL(g_jar_files).count("BioCtrl.class");
 }
@@ -2150,7 +2625,12 @@ static uint32_t mapped_buttons(u64 held) {
     return result;
 }
 static std::set<int> mapped_codes(u64 held) {
-    return host_keymap::codes(g_keymap_active,standard_game_keys(),mapped_buttons(held & ~g_keymap_blocked));
+    const u64 available=held & ~g_keymap_blocked;
+    // Still return an empty set to the tracker: releases must not be skipped.
+    if(!available)return {};
+    const uint32_t buttons=mapped_buttons(available);
+    if(!buttons)return {};
+    return host_keymap::codes(g_keymap_active,g_keymap_active.automatic&&standard_game_keys(),buttons);
 }
 static void block_game_keys(u64 held) {
     g_keymap_tracker.clear();g_keymap_blocked|=held;
@@ -2220,29 +2700,39 @@ static void change_current_game_setting() {
         if(!speed_keys::is_hash_key(key))return;
         auto& speeds=VMS_PLAT(g_game_speeds);
         if(async_commit){
-            if(!sess.speed_primed){
+            auto base=sess.speed_base;
+            int current=sess.selected_speed;
+            if(!base){
                 std::map<std::string,int> loaded;
                 const auto file=g_speed_keys.cfg();
                 if(!host_speed::load(file,loaded)&&!host_menu::record_missing(file))return;
                 auto existing=loaded.find(key);
                 if(existing==loaded.end())existing=loaded.find(path);
                 if(existing==loaded.end()&&!refresh_menu_defaults())return;
-                sess.speeds=std::move(loaded);
-                sess.speed_primed=true;
+                current=existing!=loaded.end()?existing->second:g_menu_defaults.default_speed;
+                base=std::make_shared<const std::map<std::string,int>>(std::move(loaded));
             }
-            auto existing=sess.speeds.find(key);
-            if(existing==sess.speeds.end())existing=sess.speeds.find(path);
-            const int chosen=host_speed::next(existing!=sess.speeds.end()?existing->second:g_menu_defaults.default_speed);
-            sess.speeds[key]=chosen;
-            speeds=sess.speeds;
+            const int chosen=host_speed::next(current);
+            const std::string speed_dir=g_speed_keys.dir;
+            // No mutable session or VM pointers cross to the worker. Rapid
+            // toggles replace the pending delta, not a full map on the UI.
+            if(!async_commit(host_io_hook::SpeedConfig,[speed_dir,base,key,chosen](){
+                speed_keys::State st;st.dir=speed_dir;
+                auto snapshot=*base;
+                snapshot[key]=chosen;
+                return speed_keys::rewrite(st,snapshot);
+            },"保存失败，请检查 SD 卡",250))return;
+            if(!sess.speed_base){
+                speeds=*base;
+                sess.speed_base=std::move(base);
+            }
+            sess.selected_speed=chosen;
+            speeds[key]=chosen;
             if(VMS_EXEC(g_speed_cap)!=chosen)VMS_EXEC(g_exec_ctx).frozen_frame_sleep={};
             VMS_EXEC(g_speed_cap)=chosen;
-            const std::string speed_dir=g_speed_keys.dir;
-            const auto snapshot=sess.speeds;
-            async_commit(host_io_hook::SpeedConfig,[speed_dir,snapshot](){
-                speed_keys::State st;st.dir=speed_dir;
-                return speed_keys::rewrite(st,snapshot);
-            },"保存失败，请检查 SD 卡",250);
+            editor.game_settings_error=false;
+            editor.game_settings_note="本游戏设置已应用，待保存";
+            return;
         } else {
             std::map<std::string,int> next;
             const auto file=g_speed_keys.cfg();
@@ -2308,21 +2798,21 @@ static void change_current_game_setting() {
         }
         if(async_commit){
             if(rotation){
-                prefs.has_rotation=true;prefs.rotation=choice.rotation;
-                sess.has_rotation=true;sess.rotation=choice.rotation;
                 const std::string rot_file=path+".rotation";
                 const std::string payload=std::to_string(choice.rotation)+"\n";
-                async_commit(host_io_hook::DisplayRotation,[rot_file,payload](){
+                if(!async_commit(host_io_hook::DisplayRotation,[rot_file,payload](){
                     return host_menu::save_record(rot_file,payload);
-                },"保存失败，请检查 SD 卡",250);
+                },"旋转保存失败，暂时仅在本次运行生效",250))return;
+                prefs.has_rotation=true;prefs.rotation=choice.rotation;
+                sess.has_rotation=true;sess.rotation=choice.rotation;
             } else {
-                prefs.has_view=true;prefs.view=choice;
-                sess.has_view=true;sess.view_bezel=choice.bezel;sess.view_filter=int(choice.filter);sess.view_show_fps=choice.show_fps;
                 const std::string view_file=host_display::view_path(path);
                 auto view_snap=choice;view_snap.rotation=0;view_snap.canvas=0;
-                async_commit(host_io_hook::DisplayView,[view_file,view_snap](){
+                if(!async_commit(host_io_hook::DisplayView,[view_file,view_snap](){
                     return host_menu::save_settings(view_file,view_snap);
-                },"保存失败，请检查 SD 卡",250);
+                },"画面设置保存失败，暂时仅在本次运行生效",250))return;
+                prefs.has_view=true;prefs.view=choice;
+                sess.has_view=true;sess.view_bezel=choice.bezel;sess.view_filter=int(choice.filter);sess.view_show_fps=choice.show_fps;
             }
         } else {
             if(rotation) {
@@ -2333,6 +2823,9 @@ static void change_current_game_setting() {
                 prefs.has_view=true;prefs.view=choice;
             }
         }
+        // This cache feeds the durable menu pack. An asynchronous preview is
+        // not durable until the worker completes; let future disk reads refill it.
+        cacheable=cacheable&&!async_commit;
         if(cacheable)host_display::install(path,prefs);
         else host_display::cache().erase(path);
         apply_display_preferences(choice);
@@ -2344,7 +2837,30 @@ static void change_current_game_setting() {
         }
     }
     editor.game_settings_error=false;
-    editor.game_settings_note="本游戏设置已保存";
+    editor.game_settings_note=async_commit?"本游戏设置已应用，待保存":"本游戏设置已保存";
+}
+static void close_keymap(u64 held,bool focus_paused);
+// Closing an overlay never claims a MIDlet's own pause. A restored host
+// pause, however, needs an explicit release even without a live host event.
+static bool l3_host_resume_available() {
+    if(!g_keymap_editor.open||!g_keymap_editor.was_paused||
+       g_keymap_editor.page!=host_keymap::Page::SaveExit||
+       g_keymap_editor.pending!=host_keymap::Pending::None||
+       !VMS_PLAT(g_host_paused)||VMS_PLAT(g_host_frozen236)||
+       VMS_EXEC(g_midlet_state)!=MidletState::Paused||VMS_EXEC(g_notify_destroyed)||
+       startup_runtime().state.policy!=startup_compat::StartupPolicy::PreserveDefault||
+       startup_state_blocked()||g_switch_exit_requested||g_instant_reload.hold_surface()||
+       g_pending_l3_save.request||g_legacy_save_wait)return false;
+    std::lock_guard<std::mutex> lk(g_l3_reload_preflight.mu);
+    return !g_l3_reload_preflight.active;
+}
+static bool resume_host_from_l3(u64 down,u64 held,bool focus_paused) {
+    const auto& input=host_ui::surface_input;
+    if(focus_paused||!input.game||input.last!=host_ui::ActiveModal::L3Menu||
+       !input.isolated_press(HidNpadButton_X,down,held)||!l3_host_resume_available())return false;
+    close_keymap(held|down,false); // Consume X until release, never a game key.
+    lifecycle_resume();
+    return true;
 }
 static const char* l3_page_name(host_keymap::Page page) {
     switch(page) {
@@ -2363,6 +2879,7 @@ static void close_keymap(u64 held,bool focus_paused) {
     log_line("KEYMAP close blocked_until_release=1");
 }
 static void open_keymap(u64 held) {
+    g_legacy_save_wait=false;
     const bool paused=VMS_PLAT(g_host_paused);
     if(!freeze_game_keys(held))return;
     history_suspend();
@@ -2389,7 +2906,10 @@ static host_data::InputResult request_game_data_value(const char* title,const st
     swkbdConfigSetGuideText(&keyboard,guide.c_str());
     swkbdConfigSetInitialText(&keyboard,initial.c_str());
     swkbdConfigSetStringLenMin(&keyboard,1);swkbdConfigSetStringLenMax(&keyboard,20);
-    char answer[128]{};host_render_lifecycle::barrier();{menu_stall::Pause modal;rc=swkbdShow(&keyboard,answer,sizeof answer);}swkbdClose(&keyboard);
+    char answer[128]{};
+    if(!host_render_lifecycle::barrier()){swkbdClose(&keyboard);return host_data::InputResult::Unavailable;}
+    {menu_stall::Pause modal;rc=swkbdShow(&keyboard,answer,sizeof answer);host_ui::surface_input.resume();}
+    swkbdClose(&keyboard);
     g_keymap_blocked=~u64(0); // Applet dismissal buttons must be released before game input.
     if(R_FAILED(rc))return host_data::InputResult::Cancelled;
     return game_data::parse_decimal(answer,value)?host_data::InputResult::Accepted:host_data::InputResult::Invalid;
@@ -2450,6 +2970,10 @@ static host_data::Result update_game_data_editor(u64 down,u64 held) {
     return host_data::Result::None;
 }
 static bool update_keymap_editor(u64 down,u64 held,bool focus_paused) {
+    // Back/close must win over a simultaneous tab or mapping shortcut.
+    // Keep the complete held mask for the release barrier on return.
+    const u64 cancel=down&(HidNpadButton_B|HidNpadButton_StickL);
+    if(cancel)down=cancel;
     if((down&(HidNpadButton_L|HidNpadButton_R))&&g_keymap_editor.pending==host_keymap::Pending::None) {
         if(g_data_session.busy())g_data_session.cancel();
         host_keymap::act(g_keymap_editor,down&HidNpadButton_L?host_keymap::Action::PreviousPage:host_keymap::Action::NextPage);
@@ -2536,6 +3060,18 @@ static bool update_keymap_editor(u64 down,u64 held,bool focus_paused) {
         g_keymap_pro_attempted=true;
         log_line("KEYMAP pro_loaded="+std::to_string(g_keymap_pro.load("romfs:/ui/pro-controller.rgba")));
     }
+    // A failed P1 must be acknowledged before the old save can be acted on.
+    if(g_pending_l3_save.request&&
+       (result==host_keymap::Result::SaveInstant||result==host_keymap::Result::LoadInstant||
+        result==host_keymap::Result::DeleteInstant||g_keymap_editor.pending==host_keymap::Pending::Load||
+        g_keymap_editor.pending==host_keymap::Pending::Delete)){
+        g_keymap_editor.pending=host_keymap::Pending::None;
+        g_keymap_editor.save_note=k_l3_saving;
+        g_keymap_editor.save_note_neutral=true;g_keymap_editor.save_note_error=false;
+        return false;
+    }
+    if(result==host_keymap::Result::LoadInstant||result==host_keymap::Result::DeleteInstant)
+        g_legacy_save_wait=false;
     if(result==host_keymap::Result::Save) {
         const bool ready=host_keymap::load(g_keymap_path,g_keymaps);
         const bool ok=ready&&host_keymap::commit(g_keymap_path,g_keymaps,g_keymap_id,g_keymap_editor.merged(g_keymaps),g_keymap_editor.global);
@@ -2583,10 +3119,11 @@ static bool update_keymap_editor(u64 down,u64 held,bool focus_paused) {
             g_keymap_editor.save_note_error=false;g_keymap_editor.save_note_neutral=true;
             log_line("SWITCH_STARTUP save_refused reason=initialization_or_exit_pending");return false;
         }
-        bool audio_pending=false,other_midlet=false;
+        uint64_t queued_request=0;
+        bool audio_pending=false,other_midlet=false,slot_changed=false;
         g_legacy_save_wait=false;
         const auto& midlet=live_instant_midlet();
-        const bool ok=!midlet.empty()&&sheet_save_instant_state(VMS_PLAT(g_launched_path),&audio_pending,midlet,&other_midlet);
+        const bool ok=!midlet.empty()&&sheet_save_instant_state(VMS_PLAT(g_launched_path),&audio_pending,midlet,&other_midlet,&queued_request,&slot_changed);
         if(g_legacy_save_wait){
             g_keymap_editor.save_note=g_save_index_failed?"旧存档检查失败，未写入":"正在检查旧存档，请稍后再按 A";
             g_keymap_editor.save_note_neutral=!g_save_index_failed;g_keymap_editor.save_note_error=g_save_index_failed;
@@ -2605,27 +3142,27 @@ static bool update_keymap_editor(u64 down,u64 held,bool focus_paused) {
                 speed_keys::save_cache(g_speed_keys);
             }
         }
-        if(ok && api_state_envelope::fingerprint(VMS_PLAT(g_rms_suite))) {
-            if(g_save_index_ready){
-                g_saved_marks.note_saved_identity(VMS_PLAT(g_launched_path),VMS_PLAT(g_rms_suite));
-                g_saved_marks.note_internal_write(k_save_dir);
-            }else refresh_saved_mark(VMS_PLAT(g_launched_path)); // Do not publish a pre-write snapshot.
-            g_menu_name_ui.catalog.invalidate_saved();
-        } else {
-            refresh_saved_mark(VMS_PLAT(g_launched_path));
-        }
+        if(ok&&queued_request){
+            g_pending_l3_save={queued_request,VMS_PLAT(g_launched_path),VMS_PLAT(g_rms_suite),midlet};
+        }else if(ok){
+            mark_committed_l3_save(VMS_PLAT(g_launched_path),VMS_PLAT(g_rms_suite));
+        }else refresh_saved_mark(VMS_PLAT(g_launched_path));
         g_keymap_editor.save_note=audio_pending?"音频事件待处理，请返回游戏后重试":
-            other_midlet?"即时存档属于本套件的其他应用":ok?"已保存即时存档":"即时存档失败";
-        g_keymap_editor.save_note_error=!ok&&!audio_pending;g_keymap_editor.save_note_neutral=audio_pending;
+            other_midlet?"即时存档属于本套件的其他应用":slot_changed?k_l3_save_changed:
+            queued_request?k_l3_saving:ok?"已保存即时存档":"即时存档失败";
+        g_keymap_editor.save_note_error=!ok&&!audio_pending;
+        g_keymap_editor.save_note_neutral=audio_pending||queued_request!=0;
         log_line("L3MENU save_instant ok="+std::to_string(ok)+" audio_pending="+std::to_string(audio_pending));
     } else if(result==host_keymap::Result::DeleteInstant) {
         const auto& midlet=live_instant_midlet();
         const auto removed=midlet.empty()?InstantStateReadiness::Unreadable:
             delete_owned_instant_state(VMS_PLAT(g_launched_path),g_keymap_id,midlet);
         const bool checking=removed==InstantStateReadiness::Checking;
-        const bool existed=removed!=InstantStateReadiness::Missing && removed!=InstantStateReadiness::WrongGame;
+        const bool existed=removed!=InstantStateReadiness::Missing;
         const bool ok=removed==InstantStateReadiness::Ready;
         g_keymap_editor.save_note=checking?"正在检查旧存档，稍后重新确认删除":
+            removed==InstantStateReadiness::Partial?"仅删除了部分即时存档文件，请重试":
+            removed==InstantStateReadiness::WrongGame?"即时存档不属于当前游戏，未删除":
             removed==InstantStateReadiness::WrongMidlet?"即时存档属于本套件的其他应用":
             !existed?"没有即时存档":ok?"已删除即时存档":"删除即时存档失败";
         g_keymap_editor.save_note_error=!checking&&existed&&!ok;g_keymap_editor.save_note_neutral=checking||!existed;
@@ -2657,6 +3194,7 @@ struct PreparedCompatArchive {
     std::unordered_map<std::string,std::string> props;
     std::unordered_set<std::string> bad_entries;
     ZipRecoveryReport recovery;
+    std::string jad_identity;
 
     // Use the ordinary JAR, nested JAR and JAD loaders. No VM callback
     // runs while the launcher temporarily owns the archive tables.
@@ -2669,15 +3207,31 @@ struct PreparedCompatArchive {
 };
 static std::unique_ptr<PreparedCompatArchive> g_prepared_compat;
 
+// Use exactly the launcher's selection and naming rules. Do not reject a
+// manifest-less MIDlet found by the legacy fallback, or a ROM class. No
+// Java callbacks, display switch or RMS recovery run during this check.
+static const char* launch_midlet_problem(std::string& main) {
+    if(main.empty())main=manifest_midlet();
+    if(main.empty())main=find_midlet_class();
+    if(main.empty())return launch_archive::no_midlet;
+    for(char& c:main)if(c=='.')c='/';
+    const auto path=main+".class";
+    if(VMS_CL(g_jar_files).count(path))return nullptr;
+    if(!classpath_fs_unsafe(main)&&std::ifstream("romfs:/classes/"+path,std::ios::binary))return nullptr;
+    return p125zip::g_bad.count(path)?launch_archive::damaged:launch_archive::missing_class;
+}
+
 static bool begin_compat_launch(const Entry& entry,std::string& status) {
     g_prepared_compat.reset();
     g_startup_confirmation.cancel();
     if(startup_state_blocked()){status=switch_startup_block_reason();return false;}
+    g_ordinary_retry.clear();
     menu_stall::Pause modal;
     std::vector<uint8_t> bytes;
     std::string error;
     if(!read_jar(entry.path,bytes,error)){
-        status="无法读取游戏文件。"+error;
+        status=launch_archive::read_notice(entry.path,error);
+        log_line("COMPAT read_failed "+error);
         return false;
     }
     auto prepared=std::make_unique<PreparedCompatArchive>();
@@ -2687,16 +3241,21 @@ static bool begin_compat_launch(const Entry& entry,std::string& status) {
     const bool expanded=unzip(bytes,VMS_CL(g_jar_files),error,kJarLoadLimits,budget)
                      && unpack_nested_jars(budget,error);
     std::vector<host_midlet::Choice> applications;
+    std::string main;
+    const char* problem=nullptr;
     if(expanded){
         load_props();
-        load_sidecar_jad(entry.path);
+        load_sidecar_jad(entry.path,&prepared->jad_identity);
         applications=host_midlet::choices(VMS_CL(g_props),[](const std::string& name){
             return VMS_CL(g_jar_files).count(name+".class")!=0;
         });
+        if(applications.size()<2)problem=launch_midlet_problem(main);
     }
     prepared->exchange_with_vm();
-    if(!expanded){status="游戏文件无法载入。"+error;return false;}
+    if(!expanded){status=launch_archive::unpack_notice(error);log_line("COMPAT archive_failed "+error);return false;}
+    if(problem){status=problem;log_line("COMPAT no_entry class="+main);return false;}
     g_startup_confirmation.begin(entry.path,entry.label);
+    if(!VMS_DIAG(g_p1_profile).active)g_startup_confirmation.advice=startup_advice::packaged(identity);
     g_startup_confirmation.identity=identity;
     if(applications.size()>1)g_startup_confirmation.applications=std::move(applications);
     g_prepared_compat=std::move(prepared);
@@ -2711,7 +3270,11 @@ static bool launch_entry(const Entry& e, bool import_legacy = false, LaunchOptio
                          const std::string* selected_midlet = nullptr) {
     g_instant_reload.cancel();
     g_instant_reload_reading=instant_reload::Value{};g_instant_reload_state.reset();
-    if(startup_state_blocked()){log_line("SWITCH_STARTUP launch_refused reason=initialization_or_exit_pending");return false;}
+    g_canvas_notice.clear();
+    if(startup_state_blocked()){
+        g_canvas_notice=switch_startup_block_reason();
+        log_line("SWITCH_STARTUP launch_refused reason=initialization_or_exit_pending");return false;
+    }
     g_startup_confirmation.cancel();g_switch_exit_requested=false;
     g_ordinary_retry.clear();
     if(options.startup==startup_compat::StartupPolicy::PreserveDefault && !import_legacy && !VMS_DIAG(g_p1_profile).active)
@@ -2722,8 +3285,8 @@ static bool launch_entry(const Entry& e, bool import_legacy = false, LaunchOptio
     ArchiveLoadBudget budget;
     speed_keys::CacheEntry loaded_stamp;
     const bool have_stamp=speed_keys::file_stamp(e.path,loaded_stamp);
-    if(!read_jar(e.path,bytes,err)){
-        g_canvas_notice="无法读取游戏文件。"+err;
+    if(!read_jar(e.path,bytes,err,have_stamp?loaded_stamp.size:0)){
+        g_canvas_notice=launch_archive::read_notice(e.path,err);
         log_line("LAUNCH read_failed "+err);g_ordinary_retry.clear();
         return false;
     }
@@ -2731,12 +3294,22 @@ static bool launch_entry(const Entry& e, bool import_legacy = false, LaunchOptio
     const std::string identity=rms_jar_identity(bytes.data(),bytes.size());
     const int64_t identity_done=paint_clock_us();
     if(confirmed_identity && identity!=*confirmed_identity){
+        g_ordinary_retry.clear();
         g_canvas_notice="游戏文件已更换，请重新选择启动方式";
         return false;
     }
+    if constexpr(prepared_compat) {
+        // The confirmed application list and MIDlet properties came from the
+        // same archive + JAD snapshot. Do not dispatch with stale properties.
+        if(!g_prepared_compat || sidecar_jad_identity(e.path)!=g_prepared_compat->jad_identity){
+            g_prepared_compat.reset();
+            g_canvas_notice="游戏 JAD 已变化，请重新选择启动方式";
+            log_line("COMPAT launch_refused reason=jad_changed");
+            return false;
+        }
+    }
     if(!import_legacy && !VMS_DIAG(g_p1_profile).active){
-        static const startup_advice::Catalog catalog("romfs:/ui/startup-advice.txt");
-        const auto advice=catalog.lookup(identity);
+        const auto advice=startup_advice::packaged(identity);
         if(options.startup==startup_compat::StartupPolicy::ExplicitCompat){
             options.fixed_date=advice==startup_advice::Mode::Fixed;
         } else {
@@ -2759,16 +3332,48 @@ static bool launch_entry(const Entry& e, bool import_legacy = false, LaunchOptio
         VMS_CL(g_jar_files).clear();VMS_CL(g_props).clear();
         if(!unzip(bytes,VMS_CL(g_jar_files),err,kJarLoadLimits,budget) || !unpack_nested_jars(budget,err)){
             VMS_CL(g_jar_files).clear();
-            g_canvas_notice="游戏文件无法载入。"+err;
+            g_ordinary_retry.clear();
+            g_canvas_notice=launch_archive::unpack_notice(err);
             log_line("LAUNCH archive_failed "+err);
-            g_ordinary_retry.offer(g_startup_confirmation,g_canvas_notice);
             g_title_service.enable(true);
             return false;
         }
     }
     const int64_t archive_done=paint_clock_us();
+    // Avoid changing the active display or touching RMS for a package with
+    // no runnable entry. Compatibility settings cannot create a missing class.
+    if constexpr(!prepared_compat){
+        load_props();
+        load_sidecar_jad(e.path);
+    }
+    std::string main;
+    if constexpr(prepared_compat){if(selected_midlet)main=*selected_midlet;}
+    if(const auto* problem=launch_midlet_problem(main)){
+        g_ordinary_retry.clear();
+        g_canvas_notice=problem;
+        log_line("LAUNCH no_entry class="+main+" classes="+std::to_string(jar_class_files()));
+        VMS_CL(g_jar_files).clear();VMS_CL(g_props).clear();
+        g_title_service.enable(true);
+        return false;
+    }
+    if(!has_midlet_prop())log_line("MIDlet guessed "+main);
     reset_game_text_input();
-    if(!select_display_preferences(e.path)){g_ordinary_retry.clear();die("显示切换尚未完成，请稍后重试");}
+    if(!select_display_preferences(e.path)){
+        g_ordinary_retry.clear();
+        VMS_CL(g_jar_files).clear();VMS_CL(g_props).clear();
+        g_canvas_notice="显示切换尚未完成，请稍后重试";
+        log_line("LAUNCH display_barrier_busy");
+        g_title_service.enable(true);
+        return false;
+    }
+    if(!chapter_save::recover(g_chapter_rms_root,identity,err)){
+        g_ordinary_retry.clear();
+        g_canvas_notice="存档恢复失败，请检查 SD 卡和备份目录";
+        log_line("LAUNCH rms_recovery_failed "+err);
+        VMS_CL(g_jar_files).clear();VMS_CL(g_props).clear();
+        g_title_service.enable(true);
+        return false;
+    }
     VMS_PLAT(g_launched_path) = e.path;
     VMS_PLAT(g_host_surface) = HostSurface::Game;
     VMS_PLAT(g_cpu_cleared) = 0;
@@ -2788,37 +3393,8 @@ static bool launch_entry(const Entry& e, bool import_legacy = false, LaunchOptio
         " capture_us="+std::to_string(capture_done-identity_done)+" suspend_us="+std::to_string(suspend_done-capture_done)+
         " display_us="+std::to_string(display_done-archive_done)+" archive_us="+std::to_string(archive_done-suspend_done)+
         " identity_us="+std::to_string(identity_done-read_done)+" read_us="+std::to_string(read_done-prepare_started)+" speed_us="+std::to_string(speed_done-display_done)+
-        " scope=before_rms_and_game_callback");
-    if constexpr(!prepared_compat){
-        load_props();
-        load_sidecar_jad(e.path);
-    }
-    if(!chapter_save::recover(g_chapter_rms_root,identity,err)){g_ordinary_retry.clear();die("存档恢复失败："+err);}
+        " scope=before_game_callback");
     select_screen_sidecar(e.path,identity);
-    std::string main;
-    if constexpr(prepared_compat){
-        if(selected_midlet)main=*selected_midlet;
-    }
-    if(main.empty())main=manifest_midlet();
-    if (main.empty()) main = find_midlet_class();
-    if (main.empty()) {
-        std::string keys, entries;
-        int classes = jar_class_files();
-        for (auto& kv : VMS_CL(g_props)) {
-            if (!keys.empty()) keys += ",";
-            keys += kv.first;
-            if (keys.size() > 160) break;
-        }
-        for (auto& kv : VMS_CL(g_jar_files)) {
-            if (!entries.empty()) entries += ",";
-            entries += kv.first;
-            if (entries.size() > 180) break;
-        }
-        die("no MIDlet-1 keys=" + keys + " classes=" + std::to_string(classes) + " entries=" + entries);
-    } else if (!has_midlet_prop()) {
-        log_line("MIDlet guessed " + main);
-    }
-    for (char& c : main) if (c == '.') c = '/';
     std::string files;
     for (auto& kv : VMS_CL(g_jar_files)) {
         if (kv.first.size() > 6 && kv.first.find(".class") != std::string::npos) {
@@ -2851,18 +3427,23 @@ struct ContinueArchive {
         std::string error;
         const int64_t begin=paint_clock_us();
         have_stamp=speed_keys::file_stamp(path,stamp);
-        if(!read_jar(path,bytes,error)){status="即时存档无法读取："+error;return false;}
+        if(!read_jar(path,bytes,error)){status=launch_archive::read_notice(path,error);return false;}
         const int64_t read_done=paint_clock_us();
         identity=rms_jar_identity(bytes.data(),bytes.size());
         read_us=read_done-begin;identity_us=paint_clock_us()-read_done;
         if(!expected.empty() && identity!=expected){status="游戏文件已变化，未读取即时存档";return false;}
         const auto paths=instant_slot_paths(path,identity);
-        const auto present=instant_slots::locate(paths,[&](const std::string& file){
+        const auto inspect=[&](const std::string& file){
             if(file!=paths.keyed && file!=paths.keyed+".previous")return inspect_instant_file(file,identity,nullptr,nullptr,instant_slots::other_basename(paths,file));
             auto state=instant_state_file::status(file);
             return state==instant_state_file::Status::missing ? R::Missing :
                    state==instant_state_file::Status::readable ? R::Ready : R::Unreadable;
-        },current_legacy_index(),identity);
+        };
+        const auto* index=current_legacy_index();
+        const bool canonical_only=!expected.empty()&&g_save_probe_available&&!index;
+        const auto present=canonical_only?instant_slots::inspect_pair(paths.keyed,false,inspect):
+            instant_slots::locate(paths,inspect,index,identity);
+        if(canonical_only&&present==R::Missing){status="正在检查旧存档，请重试";return false;}
         if(present==R::Ready)return true;
         status=present==R::Missing ? "没有即时存档" : present==R::WrongGame ? "即时存档不属于当前游戏" : "即时存档无法读取";
         return false;
@@ -2916,8 +3497,12 @@ static bool continue_entry(const Entry& entry,std::string& status,const std::str
         ArchiveLoadBudget budget;
         log_line("LOAD phase=archive");
         if (!unzip(source.bytes, VMS_CL(g_jar_files), err, kJarLoadLimits, budget) ||
-            !unpack_nested_jars(budget, err)) status = "即时存档无法读取：" + err;
-        else {
+            !unpack_nested_jars(budget, err)){
+            status=launch_archive::unpack_notice(err);
+            log_line("LOAD archive_failed "+err);
+            VMS_CL(g_jar_files).clear();VMS_CL(g_props).clear();
+            g_title_service.enable(true);
+        }else {
             const int64_t archive_done=paint_clock_us();
             log_line("LOAD phase=identity");
             const std::string& checked_identity=source.identity;
@@ -2978,8 +3563,8 @@ int main(int argc, char** argv) {
     appletSetFocusHandlingMode(AppletFocusHandlingMode_NoSuspend);
     romfsInit();
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    PadState pad; padInitializeAny(&pad);
-    hidInitializeTouchScreen();bool launcher_touch_held=false;
+    static PadState pad; padInitializeAny(&pad);
+    hidInitializeTouchScreen();static bool launcher_touch_held=false;
     bool log_rotated = false;
     const std::string log_path = n1paths::prepare_log("sdmc:/switch/j2me", &log_rotated);
     mkdir("sdmc:/switch/j2me/games", 0777);
@@ -3018,7 +3603,8 @@ int main(int argc, char** argv) {
     log_line("SCREEN " + std::to_string(fw) + "x" + std::to_string(fh));
     VMS_RS(g_screen_w) = 240; VMS_RS(g_screen_h) = 320;
     VMS_RS(g_fb).assign((size_t)VMS_RS(g_screen_w) * VMS_RS(g_screen_h) * 3, 0);
-    g_title_worker_available=g_title_service.start("sdmc:/switch/j2me/game-titles.cache");
+    g_title_worker_available=g_title_service.start("sdmc:/switch/j2me/game-titles.cache",true);
+    bool title_cache_seen=!g_title_worker_available;
     g_save_probe_available=g_save_probe.start(k_save_dir,read_old_slot_identity,probe_save_jar,
                                               "sdmc:/switch/j2me/legacy-save-index.cache");
     if(g_io_broker.start()){
@@ -3030,43 +3616,8 @@ int main(int argc, char** argv) {
         };
         host_io_hook::flush_p1_fn()=[](){g_io_broker.flush_p1();};
         host_io_hook::flush_domain_fn()=[](int domain){g_io_broker.flush_domain(static_cast<host_io::Domain>(domain));};
-        host_io_hook::cancel_reload_p0()=[](){
-            std::lock_guard<std::mutex> lk(g_l3_reload_preflight.mu);
-            if(g_l3_reload_preflight.token)g_io_broker.cancel_p0_through(g_l3_reload_preflight.token);
-            g_l3_reload_preflight.active=false;g_l3_reload_preflight.done=false;
-            g_l3_reload_preflight.state.reset();
-        };
-        host_io_hook::start_reload_p0()=[](const std::string& path,const std::string& id)->bool{
-            if(!g_io_broker.running())return false;
-            g_io_broker.flush_domain(host_io::Domain::InstantSave);
-            poll_async_instant_save_report();
-            const std::string midlet=live_instant_midlet();
-            if(midlet.empty()||id.empty()||id!=VMS_PLAT(g_rms_suite))return false;
-            uint64_t tok=0;
-            {
-                std::lock_guard<std::mutex> lk(g_l3_reload_preflight.mu);
-                if(g_l3_reload_preflight.token)g_io_broker.cancel_p0_through(g_l3_reload_preflight.token);
-                g_l3_reload_preflight.active=true;g_l3_reload_preflight.done=false;
-                g_l3_reload_preflight.path=path;g_l3_reload_preflight.id=id;
-                g_l3_reload_preflight.state.reset();
-            }
-            tok=g_io_broker.submit_p0([path,id,midlet](){
-                auto prepared=std::make_unique<PreparedInstantState>();
-                InstantStateReadiness rd=InstantStateReadiness::Unreadable;
-                std::vector<uint8_t> bytes;std::string err;
-                if(!read_jar(path,bytes,err))rd=InstantStateReadiness::Unreadable;
-                else if(rms_jar_identity(bytes.data(),bytes.size())!=id)rd=InstantStateReadiness::WrongGame;
-                else rd=prepare_instant_reload(path,id,*prepared,midlet);
-                std::lock_guard<std::mutex> lk(g_l3_reload_preflight.mu);
-                if(!g_l3_reload_preflight.active)return;
-                g_l3_reload_preflight.readiness=rd;
-                g_l3_reload_preflight.state=(rd==InstantStateReadiness::Ready)?std::move(prepared):nullptr;
-                g_l3_reload_preflight.done=true;
-            });
-            std::lock_guard<std::mutex> lk(g_l3_reload_preflight.mu);
-            g_l3_reload_preflight.token=tok;
-            return tok!=0;
-        };
+        host_io_hook::cancel_reload_p0()=[](){(void)cancel_l3_preflight();};
+        host_io_hook::start_reload_p0()=start_l3_preflight;
     }
     log_line("IO_BROKER started="+std::to_string(g_io_broker.running()));
     // Resource failure keeps old exact behavior, rather than treating unseen data as absent.
@@ -3089,11 +3640,11 @@ int main(int argc, char** argv) {
     prewarm_first_menu_page(items);
     VMS_PLAT_LOCAL3(sel, main_sel, in_game, main_in_game, last_ks, main_last_ks, static int sel = 0, in_game = 0, last_ks = -1;)
     VMS_PLAT_LOCAL(import_prompt, main_import_prompt, static bool import_prompt = false;)
-    bool focus_paused=false,renderer_focused=true;
+    static bool focus_paused=false,renderer_focused=true;
     refresh_menu_defaults();
     VMS_PLAT(g_menu_settings)=g_menu_defaults;
     select_presenter();
-    std::string status;
+    static std::string status;
 #ifdef J2ME_ENABLE_DEKO3D
     if(j2me_present::gpu_filter::supported(VMS_PLAT(g_menu_settings).filter)&&!VMS_PLAT(g_gpu_active))
         status=VMS_DIAG(g_p1_profile).active?"P1 诊断配置固定 CPU；停用 p1-profile.cfg 后可测试 GPU":"GPU 初始化失败，已回退 CPU";
@@ -3132,26 +3683,29 @@ int main(int argc, char** argv) {
         apply_boot_hydration(std::move(sync_boot));
     }
     menu_stall::menu(true);draw_menu(items, sel, status);present();
-    // Boot lines already on disk. Hold the writer for browse, and start a
-    // fresh MENU_IO window so the first 5 s report is not the 81 boot writes
-    // that R11 attributed to browsing.
-    j2melog::drain(std::chrono::milliseconds(500));
-    j2melog::hold_disk(true);
+    if(g_save_probe_available&&!g_save_index_queued)refresh_saved_mark("");
+    // Let the log writer flush independently. Waiting here used to show a
+    // menu frame with no controller response for up to half a second. Input
+    // below still holds browse writes and shutdown still drains the queue.
+    j2melog::request_flush();
     menu_io::reset();
     static AppletHookCookie p8_exit_cookie; // P8.2: HOME->close / exit request writes the last P7COUNT summary
     appletHook(&p8_exit_cookie, [](AppletHookType t, void*) { if (t == AppletHookType_OnExitRequest) {g_io_broker.flush_p1();history_finish();p8_exit_summary();} }, nullptr);
     static bool pending_fatal_retirement=false;
-    g_die_catch = true;
     while (true) {
+        // No VM recovery scope during polling or system shutdown.
         menu_stall::main(menu_stall::Stage::Applet);
         if(!appletMainLoop())break;
         menu_stall::main(menu_stall::Stage::Loop);
         diag_host(in_game!=0,VMS_PLAT(g_host_paused)||VMS_PLAT(g_exit_sheet)||g_keymap_editor.open);
-        if(setjmp(g_die_jmp)!=0)pending_fatal_retirement=true;
+        try {
+        VmFatalScope owner_turn;
         if(pending_fatal_retirement){
             if(!host_render_lifecycle::barrier()){svcSleepThread(16000000);continue;}
             pending_fatal_retirement=false;
             const std::string retired_path=g_history_session_path;
+            const bool restoring=g_instant_reload.hold_surface()||!g_instant_reload_reading.path.empty();
+            const auto cause=game_failure_notice::fatal_cause(VMS_EXEC(g_error),restoring,in_game!=0);
             history_finish();
             g_instant_reload_reading=instant_reload::Value{};g_instant_reload_state.reset();
             // An uncaught Java failure can bypass ordinary lifecycle_destroy.
@@ -3164,11 +3718,18 @@ int main(int argc, char** argv) {
                 g_menu_repeat,g_instant_reload,VMS_PLAT(g_exit_sheet),VMS_PLAT(g_sheet_paused_here),
                 VMS_PLAT(g_sheet_swallow),g_switch_exit_requested,import_prompt);
             g_prepared_compat.reset();
-            stop_thread(); in_game = 0; apply_menu_pack_ram(); status = VMS_EXEC(g_error);
+            g_chapter_discovery.cancel();
+            g_save_x_pending.clear();g_save_x_result={};
+            host_ui::surface_input.resume();
+            g_menu_repeat.block();focus_paused=false;launcher_touch_held=true;last_ks=-1;
+            stop_thread(2,"fatal_retire",true);in_game=0;apply_menu_pack_ram();
+            status=game_failure_notice::message(cause);
             g_menu_note_error=true;g_menu_note_neutral=false;
             return_items_to_menu(items,sel,retired_path);
-            g_ordinary_retry.offer(g_startup_confirmation,"游戏运行出错。"+self_exit_hint::clean(status,38));
-            draw_menu(items, sel, status); log_line("EX back-to-menu " + VMS_EXEC(g_error)); present(); continue;
+            // A fatal error alone does not prove that compatibility mode helps.
+            // Preserve its exact diagnostic in the log, not as a compatibility prompt.
+            g_ordinary_retry.clear();
+            draw_menu(items,sel,status);log_line("EX back-to-menu " + VMS_EXEC(g_error));present();continue;
         }
         menu_stall::main(menu_stall::Stage::Focus);
         const bool focused=appletGetFocusState()==AppletFocusState_InFocus;
@@ -3179,11 +3740,24 @@ int main(int argc, char** argv) {
         }
         menu_stall::menu(!in_game&&focused&&!g_instant_reload.hold_surface());
         if(!focused)history_suspend();
-        if(renderer_focused&&!focused)host_render_lifecycle::barrier();
+        if(renderer_focused&&!focused){
+            // Do not resume an unconfirmed VM replacement across a HOME trip.
+            if(cancel_l3_preflight()&&g_keymap_editor.open){
+                g_keymap_editor.save_note="已取消读取即时存档";
+                g_keymap_editor.save_note_error=false;g_keymap_editor.save_note_neutral=true;
+                VMS_PLAT(g_cpu_cleared)=0;
+            }
+            host_render_lifecycle::barrier();
+        }
         renderer_focused=focused;
+        // The launch button was the last launcher sample. Release the browse
+        // gate in game too, including scans requested by L3 and after HOME.
+        if(focused&&in_game&&g_save_probe_available&&g_save_index_queued&&!g_save_index_ready)
+            g_save_probe.set_input_active(false);
         if(focused&&poll_save_index()){
             if(!in_game&&!g_instant_reload.hold_surface()&&!import_prompt)draw_menu(items,sel,status);
             else if(in_game&&g_keymap_editor.open&&g_legacy_save_wait){
+                g_legacy_save_wait=false;
                 g_keymap_editor.save_note="旧存档检查完成，请按 A 保存";
                 VMS_PLAT(g_cpu_cleared)=0;
             }
@@ -3199,9 +3773,18 @@ int main(int argc, char** argv) {
         }
         if(in_game && switch_game_retired(&return_barrier_us)) {
             const bool start_failed=VMS_DIAG(g_p1).start_outcome==2;
-            const bool dated_exit=VMS_EXEC(g_self_exit) && g_ordinary_retry.early_dated_exit(monotonic_ms());
-            if(!g_switch_exit_requested && !g_instant_reload.pending() && (start_failed||dated_exit))
-                g_ordinary_retry.offer(g_startup_confirmation,start_failed?"普通启动未能完成。":"游戏在当前日期启动后提前退出。");
+            const bool exit_requested=g_switch_exit_requested||g_instant_reload.hold_surface();
+            const bool dated_exit=!exit_requested&&VMS_EXEC(g_self_exit)&&g_ordinary_retry.early_dated_exit(monotonic_ms());
+            using game_failure_notice::Cause;
+            const auto failure=g_game_stall_kind==GameStallKind::Start?Cause::StartStalled:
+                g_game_stall_kind==GameStallKind::Constructor?Cause::ConstructorStalled:
+                g_game_stall_kind==GameStallKind::Callback?(exit_requested?Cause::ExitStalled:Cause::PlayStalled):
+                g_game_stall_kind==GameStallKind::Destroy?Cause::ExitStalled:
+                start_failed?Cause::Startup:dated_exit?Cause::LegacyClockExit:Cause::None;
+            if(!exit_requested&&
+                game_failure_notice::can_suggest_compat(failure,g_ordinary_retry.advice,g_ordinary_retry.interacted,
+                    !g_ordinary_retry.path.empty()&&!g_ordinary_retry.identity.empty()))
+                g_ordinary_retry.offer(g_startup_confirmation,game_failure_notice::message(failure));
             else g_ordinary_retry.clear();
             const std::string retired_path=g_history_session_path;
             const int64_t history_started=paint_clock_us();
@@ -3215,17 +3798,28 @@ int main(int argc, char** argv) {
             reset_game_text_input();
             in_game=0;apply_menu_pack_ram();focus_paused=false;g_keymap_editor.open=false;g_data_editor.open=false;g_data_session.reset();g_keymap_tracker.clear();VMS_PLAT(g_exit_sheet)=false;VMS_PLAT(g_sheet_paused_here)=false;VMS_PLAT(g_sheet_swallow)=0;
             if(reload_pending)++g_ui_runtime.counters.reload_resets; else ++g_ui_runtime.counters.normal_exits;
-            g_instant_reload.retired(true,true); // switch_game_retired already proved its barrier.
+            // The render fence proves ownership, not successful VM shutdown.
+            // Do not promote a checked read to Ready after an exit callback fault.
+            if(failure!=Cause::None){
+                if(reload_pending)log_line("L3MENU load_instant canceled_before_restore=1 reason=retirement_fault");
+                g_instant_reload.cancel();g_instant_reload_reading=instant_reload::Value{};g_instant_reload_state.reset();
+                g_save_x_pending.clear();g_save_x_result={}; // No stale digest-triggered X on return.
+            }else g_instant_reload.retired(true,true);
             if(!g_instant_reload.hold_surface()) {
                 return_items_to_menu(items,sel,retired_path);
-                if(VMS_EXEC(g_self_exit)) {   // 0.2.112 F2: neutral one-line hint, measured with the menu font at the status-bar size
+                if(failure!=Cause::None){
+                    host_ui::surface_input.resume();g_menu_repeat.block();launcher_touch_held=true;
+                    VMS_EXEC(g_self_exit)=false;
+                    status=reload_pending&&failure==Cause::ExitStalled?"游戏退出未响应，已取消读档":game_failure_notice::message(failure);
+                    g_menu_note_error=failure!=Cause::LegacyClockExit;g_menu_note_neutral=!g_menu_note_error;
+                }else if(VMS_EXEC(g_self_exit)) {   // 0.2.112 F2: neutral one-line hint, measured with the menu font at the status-bar size
                     VMS_EXEC(g_self_exit)=false;
                     status=self_exit_hint::status(VMS_EXEC(g_last_console_line),[](const std::string& s){
                         const auto measured=VMS_PLAT(g_host_font).measure(s,host_menu::status_px);
                         return measured.ok?measured.x+measured.w:host_menu::text_advance(s,host_menu::status_px);},host_menu::status_width);
                     g_menu_note_error=false;g_menu_note_neutral=true;log_line("SELFEXIT menu_hint="+status);
                 }
-                if(!g_canvas_notice.empty()){status=g_canvas_notice;g_menu_note_error=false;g_menu_note_neutral=true;}
+                if(failure==Cause::None&&!g_canvas_notice.empty()){status=g_canvas_notice;g_menu_note_error=false;g_menu_note_neutral=true;}
                 sel=std::max(0,std::min(sel,std::max(0,int(items.size())-1)));
                 const int64_t draw_started=paint_clock_us();
                 draw_menu(items,sel,status);
@@ -3235,7 +3829,7 @@ int main(int argc, char** argv) {
                     " scope=retirement_turn_before_present");
             }
         }
-        if(!focused) {menu_stall::menu(false);g_menu_repeat.block();if(g_chapter_import.open){g_chapter_blocked=~u64(0);}g_keymap_editor.choice_repeat.block();{ P7_SCOPE(Idle); svcSleepThread(10000000); }continue;}
+        if(!focused) {host_ui::surface_input.resume();menu_stall::menu(false);g_menu_repeat.block();if(g_chapter_import.open){g_chapter_blocked=~u64(0);}g_keymap_editor.choice_repeat.block();{ P7_SCOPE(Idle); svcSleepThread(10000000); }continue;}
         history_update();
         if(in_game)apply_pending_game_text();
         menu_stall::main(menu_stall::Stage::Input);padUpdate(&pad);
@@ -3244,6 +3838,13 @@ int main(int argc, char** argv) {
         u64 up = padGetButtonsUp(&pad);
         u64 held = padGetButtons(&pad);
         HidTouchScreenState launcher_touch{};hidGetTouchScreenStates(&launcher_touch,1);
+        // Preserve the one safe cancellation edge even on focus return.
+        const bool cancel_reload=g_instant_reload.pending()&&(down&HidNpadButton_B)&&!(g_instant_reload_swallow&HidNpadButton_B);
+        const auto modal=host_ui::active_modal(in_game!=0,g_startup_confirmation.open,g_display_menu.open,
+            g_menu_delete.open,g_chapter_import.open,import_prompt,g_keymap_editor.open,VMS_PLAT(g_exit_sheet));
+        if(host_ui::surface_input.sample(in_game!=0,modal,down,held,launcher_touch.count>0)||launcher_touch.count>1)
+            launcher_touch_held=launcher_touch.count>0;
+        if(cancel_reload)down|=HidNpadButton_B;
         const bool launcher_touch_down=launcher_touch.count>0&&!launcher_touch_held;
         if(!in_game&&(down||launcher_touch_down))g_menu_interacted=true;
         if(!in_game&&!g_instant_reload.hold_surface()){
@@ -3253,7 +3854,11 @@ int main(int argc, char** argv) {
             g_title_service.note_menu_input(input);
             g_title_service.note_menu_scroll(g_menu_repeat.browsing);
             g_io_broker.set_input_active(input);
-            g_save_probe.set_input_active(input);
+            // A held X can be waiting for exactly the scan that browsing
+            // normally defers. Only release this worker, not background I/O.
+            const bool waiting_for_index=!g_save_x_pending.empty()&&!g_save_index_ready&&
+                !((down|held)&~HidNpadButton_X)&&!launcher_touch.count;
+            g_save_probe.set_input_active(input&&!waiting_for_index);
         }
 #if J2ME_MENU_DIAGNOSTICS
         if(!in_game&&!g_instant_reload.hold_surface())MENU_DIAG_INPUT(down!=0||launcher_touch_down);
@@ -3313,6 +3918,7 @@ int main(int argc, char** argv) {
                 if(!mode_page && !g_startup_confirmation.reason.empty())
                     g_startup_confirmation.choosing_mode=true;
                 else {
+                    if (g_prepared_compat) g_display_menu.reopen(host_display_menu::Action::StartupCompat);
                     g_startup_confirmation.cancel();
                     g_prepared_compat.reset();
                     log_line("SWITCH_STARTUP selection_cancelled");
@@ -3329,7 +3935,7 @@ int main(int argc, char** argv) {
                 static std::string selected_midlet;
                 const auto* application=g_startup_confirmation.selected_application();
                 selected_midlet=application?application->class_name:std::string{};
-                static Entry selected; // Existing longjmp boundary: no new stack-owned resources.
+                static Entry selected; // Keep the selection through the whole launch transition.
                 if(g_startup_confirmation.consume(selected.path,selected.label)){
                     log_line("SWITCH_STARTUP selection_consumed mode=explicit_compat path="+selected.path);
                     if(startup_state_blocked()){status=switch_startup_block_reason();draw_menu(items,sel,status);}
@@ -3339,7 +3945,8 @@ int main(int argc, char** argv) {
                             ?launch_entry<true>(selected,false,compat,&confirmed_identity,selected_midlet.empty()?nullptr:&selected_midlet)
                             :launch_entry(selected,false,compat,confirmed_identity.empty()?nullptr:&confirmed_identity);
                         status=g_canvas_notice;
-                        if(in_game)VMS_EXEC(g_slices)=0;else draw_menu(items,sel,status);
+                        if(in_game)VMS_EXEC(g_slices)=0;
+                        else {g_menu_note_error=true;g_menu_note_neutral=false;draw_menu(items,sel,status);}
                     }
                 }
                 g_prepared_compat.reset();
@@ -3348,7 +3955,7 @@ int main(int argc, char** argv) {
                 const int moved=g_menu_repeat.update(up!=downward?(downward?1:-1):0,monotonic_ms(),up||downward);
                 if(moved){
                     g_startup_confirmation.move_application(moved);
-                    draw_menu(items,sel,status);
+                    VMS_PLAT(g_cpu_cleared) = 0;
                 }
             }
             present();
@@ -3365,6 +3972,7 @@ int main(int argc, char** argv) {
         }
         if (!in_game && g_chapter_import.open) {
             update_chapter_import(down,held,items,sel,status);
+            refresh_chapter_icons();
             present();if(g_chapter_import.open&&!down){P7_SCOPE(Idle);svcSleepThread(menu_ui_pace::idle_poll_ns);}continue;
         }
         if (!in_game && import_prompt) {
@@ -3383,35 +3991,32 @@ int main(int argc, char** argv) {
         }
         if(in_game && g_keymap_editor.open) {
             poll_async_instant_save_report();
-            // Surface any async P1 config or instant-save write error back to L3.
-            for(const auto& err:g_io_broker.poll_p1_errors()){
+            // Keep unread failures in the broker while input owns this turn;
+            // otherwise a simultaneous key action can erase the new notice
+            // before any L3 frame displays it.
+            if(!down&&!held&&!launcher_touch.count)for(const auto& err:g_io_broker.poll_p1_errors()){
                 if(err.domain==host_io::Domain::DisplayView||err.domain==host_io::Domain::DisplayRotation||
-                   err.domain==host_io::Domain::SpeedConfig){
+                   err.domain==host_io::Domain::SpeedConfig||err.domain==host_io::Domain::GlobalDefaults){
                     host_io_hook::l3_session().clear();
                     g_keymap_editor.game_settings_error=true;
                     g_keymap_editor.game_settings_note=err.message;
                     VMS_PLAT(g_cpu_cleared)=0;
-                }else if(err.domain==host_io::Domain::InstantSave){
-                    g_keymap_editor.save_note=err.message;
-                    g_keymap_editor.save_note_error=true;
-                    g_keymap_editor.save_note_neutral=false;
-                    refresh_saved_mark("");
-                    VMS_PLAT(g_cpu_cleared)=0;
                 }
+                // InstantSave errors come from the matching completion report.
                 log_line("IO_BROKER p1_error domain="+std::to_string(int(err.domain))+" msg="+err.message);
+            }
+            if(g_keymap_editor.page==host_keymap::Page::SaveExit&&
+               g_keymap_editor.pending==host_keymap::Pending::None&&
+               !(down&(HidNpadButton_B|HidNpadButton_StickL))&&g_l3_write_error){
+                g_keymap_editor.save_note=take_l3_write_error();
+                g_keymap_editor.save_note_error=true;
+                g_keymap_editor.save_note_neutral=false;
+                VMS_PLAT(g_cpu_cleared)=0;
+                present();continue;
             }
             // Check cancellable P0 reload preflight completion or B/L3 cancellation.
             if(down&(HidNpadButton_B|HidNpadButton_StickL)){
-                bool cancelled_preflight=false;
-                {
-                    std::lock_guard<std::mutex> lk(g_l3_reload_preflight.mu);
-                    if(g_l3_reload_preflight.active){
-                        if(g_l3_reload_preflight.token)g_io_broker.cancel_p0_through(g_l3_reload_preflight.token);
-                        g_l3_reload_preflight.active=false;g_l3_reload_preflight.done=false;
-                        g_l3_reload_preflight.state.reset();
-                        cancelled_preflight=true;
-                    }
-                }
+                const bool cancelled_preflight=cancel_l3_preflight();
                 if(cancelled_preflight){
                     g_keymap_editor.save_note="已取消读取即时存档";
                     g_keymap_editor.save_note_error=false;g_keymap_editor.save_note_neutral=true;
@@ -3420,17 +4025,16 @@ int main(int argc, char** argv) {
                 }
             }
             {
-                bool completed=false;InstantStateReadiness rd=InstantStateReadiness::Missing;
+                InstantStateReadiness rd=InstantStateReadiness::Missing;
                 std::unique_ptr<PreparedInstantState> ready_state;
-                {
-                    std::lock_guard<std::mutex> lk(g_l3_reload_preflight.mu);
-                    if(g_l3_reload_preflight.active&&g_l3_reload_preflight.done){
-                        completed=true;rd=g_l3_reload_preflight.readiness;
-                        ready_state=std::move(g_l3_reload_preflight.state);
-                        g_l3_reload_preflight.active=false;g_l3_reload_preflight.done=false;
-                    }
+                const auto preflight=poll_l3_preflight(rd,ready_state);
+                if(preflight==L3Poll::Waiting){
+                    // While reading, allow only the cancellation paths above.
+                    present();
+                    if(!down){P7_SCOPE(Idle);svcSleepThread(menu_ui_pace::idle_poll_ns);}
+                    continue;
                 }
-                if(completed){
+                if(preflight==L3Poll::Done){
                     if(rd==InstantStateReadiness::Ready&&ready_state){
                         g_instant_reload_state=std::move(ready_state);
                         g_instant_reload.begin(VMS_PLAT(g_launched_path),g_keymap_name,g_keymap_id);
@@ -3448,7 +4052,8 @@ int main(int argc, char** argv) {
                     VMS_PLAT(g_cpu_cleared)=0;
                 }
             }
-            if(update_keymap_editor(down,held,focus_paused)) {
+            if(!resume_host_from_l3(down,held,focus_paused||!focused)&&
+               update_keymap_editor(down,held,focus_paused)) {
                 host_io_hook::l3_session().clear();
                 g_io_broker.flush_p1();
                 switch_request_game_exit(); // pending keeps in_game, input, and scheduler alive.
@@ -3476,22 +4081,31 @@ int main(int argc, char** argv) {
         }
         if (!in_game) {
             poll_async_instant_save_report();
-            for(const auto& err:g_io_broker.poll_p1_errors()){
+            if(!down&&!held&&!launcher_touch.count)for(const auto& err:g_io_broker.poll_p1_errors()){
                 if(err.domain==host_io::Domain::MenuOrder||err.domain==host_io::Domain::GlobalDefaults||
-                   err.domain==host_io::Domain::InstantSave){
+                   err.domain==host_io::Domain::DisplayView||err.domain==host_io::Domain::DisplayRotation||
+                   err.domain==host_io::Domain::SpeedConfig){
                     status=err.message;g_menu_note_error=true;g_menu_note_neutral=false;
-                    if(err.domain==host_io::Domain::InstantSave)refresh_saved_mark("");
                     draw_menu(items,sel,status);
                 }
                 log_line("IO_BROKER menu_p1_error domain="+std::to_string(int(err.domain))+" msg="+err.message);
+            }
+            if(const auto* write_error=take_l3_write_error()){
+                status=write_error;g_menu_note_error=true;g_menu_note_neutral=false;
+                draw_menu(items,sel,status);present();continue;
             }
             if(!g_save_x_pending.empty()){
                 const bool same=sel>=0&&size_t(sel)<items.size()&&items[sel].path==g_save_x_pending;
                 if(!same||((down|held)&~HidNpadButton_X)||launcher_touch.count){
                     g_save_x_pending.clear();g_save_x_result={};
                 } else if(!down&&(g_save_index_failed||
-                         (g_save_index_ready&&g_save_x_result.path==g_save_x_pending)))
+                         ((g_save_index_ready||g_save_x_result.canonical)&&g_save_x_result.path==g_save_x_pending)))
                     down|=HidNpadButton_X;
+            }
+            // HOME refresh, a changed selection or an off-tab touch can
+            // cancel a request without sending another navigation edge.
+            if(g_save_x_pending.empty()&&status=="正在检查即时存档"){
+                status.clear();draw_menu(items,sel,status);
             }
             // Touch and controller tabs share the exact rectangles drawn by host_menu.
             const int tx=launcher_touch.count?int(launcher_touch.touches[0].x):-1;
@@ -3563,7 +4177,11 @@ int main(int argc, char** argv) {
                     // directory refresh/focus return clears it, and changed JAR metadata
                     // forces a fresh background digest. Never use a badge bit as proof.
                     speed_keys::CacheEntry stamp;
-                    if(g_save_index_ready&&g_saved_marks.no_slots()){
+                    if(!g_save_index_ready&&g_save_x_result.path==path&&g_save_x_result.canonical){
+                        const auto sha=g_save_x_result.sha;
+                        g_save_x_pending.clear();g_save_x_result={};
+                        if(continue_entry(items[sel],status,sha)){in_game=1;changed=false;}
+                    }else if(g_save_index_ready&&g_saved_marks.no_slots()){
                         g_save_x_pending.clear();g_save_x_result={};
                         status="没有即时存档";
                         log_line("LOAD phase=indexed_missing source=empty_state_catalog path="+path);
@@ -3611,12 +4229,16 @@ int main(int argc, char** argv) {
                     sel=menu_actions::page(sel,1,int(items.size()),host_menu::visible_rows); changed = true;
                 } else if ((down & (HidNpadButton_L | HidNpadButton_ZL)) && !items.empty()) {
                     sel=menu_actions::page(sel,-1,int(items.size()),host_menu::visible_rows); changed = true;
-                } else if ((down & HidNpadButton_A) && !items.empty()) {
-                    g_progressive_boot.ensure_ready(apply_boot_hydration);
-                    log_line("LAUNCH begin " + items[sel].label + " path=" + items[sel].path);
-                    in_game=launch_entry(items[sel]);status=g_canvas_notice;
-                    if(in_game){VMS_EXEC(g_slices)=0;log_line("LAUNCH dispatched " + items[sel].label);}
-                    else changed=true;
+                } else if (down & HidNpadButton_A) {
+                    if(sel<0||size_t(sel)>=items.size()){
+                        status="先选择一款游戏";g_menu_note_error=false;g_menu_note_neutral=true;changed=true;
+                    }else{
+                        g_progressive_boot.ensure_ready(apply_boot_hydration);
+                        log_line("LAUNCH begin " + items[sel].label + " path=" + items[sel].path);
+                        in_game=launch_entry(items[sel]);status=g_canvas_notice;
+                        if(in_game){VMS_EXEC(g_slices)=0;log_line("LAUNCH dispatched " + items[sel].label);}
+                        else {g_menu_note_error=true;g_menu_note_neutral=false;changed=true;}
+                    }
                 }
             } else if (down & (HidNpadButton_AnyUp | HidNpadButton_AnyDown)) {
                 VMS_PLAT(g_menu_focus) = host_menu::option_step(VMS_PLAT(g_menu_focus),(down & HidNpadButton_AnyDown)?1:-1);
@@ -3625,21 +4247,23 @@ int main(int argc, char** argv) {
             } else if (down & HidNpadButton_A) {
                 if(VMS_PLAT(g_menu_focus)==host_menu::Focus::Order){
                     const auto chosen=menu_sort::next(g_menu_order);
-                    bool saved=true;
-                    if(g_io_broker.running()){
+                    bool saved=false;
+                    const bool deferred=g_io_broker.running();
+                    if(deferred){
                         const std::string path=g_menu_order_path;
-                        g_io_broker.submit_p1(host_io::Domain::MenuOrder,
+                        saved=g_io_broker.submit_p1(host_io::Domain::MenuOrder,
                             [path,chosen](){return menu_sort::save(path,chosen);},
-                            "排序保存失败，请检查 SD 卡",250);
+                            "排序保存失败，请检查 SD 卡",250)!=0;
                     }else{
                         saved=menu_sort::save(g_menu_order_path,chosen);
                     }
-                    if(saved){g_menu_order=chosen;if(chosen==menu_sort::Order::Name)collect_cached_menu_names();rebuild_launcher(items,sel);status=std::string("顺序 ")+menu_sort::name(chosen);}
+                    if(saved){g_menu_order=chosen;if(chosen==menu_sort::Order::Name)collect_cached_menu_names();rebuild_launcher(items,sel);status=std::string("顺序 ")+menu_sort::name(chosen)+(deferred?"（待保存）":"");}
                     else status="排序保存失败，保留原顺序";
                     g_menu_note_error=!saved;g_menu_note_neutral=saved;
                 } else {
                     const bool saved=change_global_default(VMS_PLAT(g_menu_focus));
-                    status=saved?"全局默认设置已保存":"保存失败，请检查 SD 卡";
+                    status=saved?(host_io_hook::submit_p1()?"全局默认设置已更改，待保存":"全局默认设置已保存"):
+                        "保存失败，保留原设置，请检查 SD 卡";
                     g_menu_note_error=!saved;g_menu_note_neutral=saved;
                 }
                 changed = true;
@@ -3648,7 +4272,14 @@ int main(int argc, char** argv) {
             // Scrolling dirty tick lives next to sched_present_turn (60 Hz).
         } else {
             g_menu_repeat.reset();
-            if(try_game_text_input(down,held,focus_paused)){present();continue;}
+            // Don't let a press sampled during pause enter the tracker (or a
+            // text applet), then leak a lone release into the resumed game.
+            if(VMS_EXEC(g_midlet_state)==MidletState::Paused&&!startup_live())
+                block_game_keys(held|down);
+            if(try_game_text_input(down,held,focus_paused)){
+                if(g_keymap_blocked==~u64(0))host_ui::surface_input.resume();
+                present();continue;
+            }
             // Resolve the sample after overlay and applet handling: a release
             // callback while opening the applet can change the live display.
             static std::set<int> codes;
@@ -3669,6 +4300,17 @@ int main(int argc, char** argv) {
         if (!in_game) {
             g_menu_fps.begin_frame();
             if (!import_prompt && !g_menu_delete.open && !g_display_menu.open) {
+                if(!title_cache_seen&&g_title_service.startup_cache_ready()){
+                    title_cache_seen=true;
+                    // A warm snapshot may have been absent when the user
+                    // started searching, and warm stat hits need not notify.
+                    if(!g_launcher_view.query.empty()||g_menu_order==menu_sort::Order::Name){
+                        collect_cached_menu_names();
+                        rebuild_launcher(items,sel);
+                        if(status=="没有匹配的游戏"&&!items.empty())status.clear();
+                        draw_menu(items,sel,status);
+                    }
+                }
                 if(g_catalog_scan_pending||!g_game_aliases_loaded||!g_game_favorites_loaded||!history_store().mapping_available()) {
                     static int64_t retry_at=monotonic_ms()+1000;
                     const auto now=monotonic_ms();
@@ -3734,6 +4376,7 @@ int main(int argc, char** argv) {
             g_menu_name_ui.scrolling=false;
             g_menu_name_ui.scroll_state.invalidate_cache();
         }
+        step_selection_effect();
         if(!sched_legacy()) {
             sched_present_turn(in_game,VMS_PLAT(g_exit_sheet),VMS_PLAT(g_gpu_active),VMS_PLAT(g_cpu_cleared),[]{CityHostSpan city_host("present");present();});
         } else {
@@ -3789,8 +4432,17 @@ int main(int argc, char** argv) {
             j2melog::hold_disk(!idle);
             if(g_save_probe_available&&!g_save_index_queued)refresh_saved_mark("");
             if (idle) {
+                if(!g_save_probe_available&&!g_save_index_queued){
+                    refresh_saved_mark("");
+                    draw_menu(items,sel,status);
+                }
                 pump_idle_fill(fps_now);
             }
+        }
+        }catch(const VmFatal&){
+            // Destructors have run. No guest callback before the next barrier;
+            // applet shutdown also knows the VM cannot be entered again.
+            pending_fatal_retirement=true;
         }
     }
     g_io_broker.flush_p1();
@@ -3807,12 +4459,19 @@ int main(int argc, char** argv) {
     g_instant_reload.cancel();g_instant_reload_reading=instant_reload::Value{};g_instant_reload_state.reset();
     g_prepared_compat.reset();
     g_data_editor.open=false;g_data_session.reset();
+    g_chapter_discovery.stop();
     g_save_probe.stop();
     g_title_service.stop();
 #if J2ME_MENU_DIAGNOSTICS
     menu_diag::recorder.report([](const char* line){log_line(line);});
 #endif
-    lifecycle_destroy();
+    if(pending_fatal_retirement){
+        // The applet can close while fatal retirement waits for the renderer.
+        // Do not re-enter Java callbacks on that abandoned VM.
+        const bool retired=host_render_lifecycle::barrier();
+        if(retired)stop_thread(2,"fatal_applet_exit",true);
+        log_line(std::string("GUARD applet_exit during_fatal=1 java_destroy_skipped=1 render_quiescent=")+(retired?"1":"0"));
+    }else lifecycle_destroy();
     if(startup_state_blocked())log_line("SWITCH_STARTUP system_termination callback_completed="+std::to_string(startup_runtime().state.callback_completed)+
         " exit_completed="+std::to_string(startup_runtime().state.exit_completed)+" graceful_shutdown=unconfirmed new_save_attempted=0 reason=applet_exit");
     native_prep_runtime::shutdown();p7::pool().shutdown(); // P7.2

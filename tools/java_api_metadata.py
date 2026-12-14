@@ -6,7 +6,7 @@ import re
 from zipfile import ZipFile
 
 from frozen.compare_methods import describe as describe_class
-from generate_library_manifest import render as render_intrinsics
+from generate_library_manifest import matches_reviewed_source, render as render_intrinsics
 from prepare_api_sets import describe, render as render_sets
 
 
@@ -115,10 +115,12 @@ def outputs(root, classes, workspace, *, frozen=False):
         reviewed = match[1] == "true"
     else:
         java = root / "java"
-        source_hashes = {p.relative_to(java).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-                         for p in java.rglob("*.java")}
-        reviewed = (source_hashes == reference["sources"] or
-                    source_hashes == {**reference["sources"], **REVIEWED_FORM_SOURCES})
+        sources = {p.relative_to(java).as_posix(): p.read_bytes() for p in java.rglob("*.java")}
+        def source_set_matches(pins):
+            return sources.keys() == pins.keys() and all(
+                matches_reviewed_source(data, pins[name]) for name, data in sources.items())
+        reviewed = (source_set_matches(reference["sources"]) or
+                    source_set_matches({**reference["sources"], **REVIEWED_FORM_SOURCES}))
         if reviewed and active["files"].keys() != reference_hashes.keys():
             raise ValueError("Compiler output does not contain the complete reviewed Java API")
     result = {

@@ -107,9 +107,10 @@ private:
         return fail(MAKERESULT(Module_Libnx, LibnxError_BadInput), "audio release count exceeded queue");
     }
     Result append(Block& b, Engine* engine) {
-        // Released storage is ours again. Always initialize it to silence.
-        std::memset(b.descriptor.buffer, 0, BufferBytes);
-        if (engine) {
+        // render() owns every sample, including paused and idle silence.
+        // Only a no-engine startup/reset block needs an explicit clear here.
+        if (!engine) std::memset(b.descriptor.buffer, 0, BufferBytes);
+        else {
             const uint64_t begin = clock_();
             engine->render(static_cast<int16_t*>(b.descriptor.buffer), BufferFrames);
             const uint64_t mixUs = elapsed(begin, clock_());
@@ -235,8 +236,10 @@ public:
     // Lifecycle operations invalidate pumpClockValid_. Clock rollback forces
     // a real collection; raw pump()/pumpFrame() remain available for callers.
     Result pumpThrottled(Engine& engine, bool frame = false) {
-        if (!initialized_) { pumpSilent(engine); return 0; }
+        // A restore can temporarily unpause the mixer before host resume.
+        // Never advance the silent fallback clock while the sink is suspended.
         if (suspended_) return 0;
+        if (!initialized_) { pumpSilent(engine); return 0; }
         ++stats_.throttled_calls;
         if(J2ME_OPT_AUDIO_POLL && pumpClockValid_ && running_ && queuedBuffers()>=2) {
             const uint64_t now=clock_();

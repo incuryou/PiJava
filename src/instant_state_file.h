@@ -4,7 +4,8 @@
 #include <cstdio>
 #include <cstdint>
 #include <string>
-#include <vector>
+#include <memory>
+#include <new>
 #include <sys/stat.h>
 
 // Keep a complete old record until the replacement commits. FAT may reject
@@ -75,20 +76,26 @@ inline bool read(const std::string& path, std::string& bytes, bool& missing) {
     constexpr size_t limit = 256u * 1024u * 1024u;
     std::string result;
     struct stat st{};
-    if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && uint64_t(st.st_size) <= limit) {
-        result.reserve(size_t(st.st_size));
-    }
 #ifdef __SWITCH__
-    std::vector<char> block(524288);
+    size_t block_size = 524288;
 #else
-    std::vector<char> block(262144);
+    size_t block_size = 262144;
 #endif
+    if (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        if (uint64_t(st.st_size) > limit) { std::fclose(f); return false; }
+        result.reserve(size_t(st.st_size));
+        if (size_t(st.st_size) < block_size) block_size = size_t(st.st_size);
+    }
+    // fread initializes exactly the n bytes appended. Retain the streaming
+    // limit for unknown sizes and files which grow after stat.
+    std::unique_ptr<char[]> block(new (std::nothrow) char[block_size]);
+    if (!block) { std::fclose(f); return false; }
     std::setvbuf(f, nullptr, _IONBF, 0);
     size_t n;
     bool too_large = false;
-    while ((n = std::fread(block.data(), 1, block.size(), f)) != 0) {
+    while ((n = std::fread(block.get(), 1, block_size, f)) != 0) {
         if (n > limit - result.size()) { too_large = true; break; }
-        result.append(block.data(), n);
+        result.append(block.get(), n);
     }
     bool failed = std::ferror(f) != 0 || too_large;
     failed = std::fclose(f) != 0 || failed;
@@ -112,10 +119,12 @@ inline bool save(const std::string& path, const std::string& bytes) {
             (prior == Status::readable && rename_file(old, path) != 0)) return false;
     }
     const size_t buf_cap = bytes.size() < 65536u ? 65536u : (bytes.size() > 1048576u ? 1048576u : bytes.size());
-    std::vector<char> io_buf(buf_cap);
+    std::unique_ptr<char[]> io_buf(new (std::nothrow) char[buf_cap]);
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return false;
-    (void)std::setvbuf(f, io_buf.data(), _IOFBF, io_buf.size());
+    // Buffering is optional. Low memory must not truncate a valid primary.
+    if (io_buf) (void)std::setvbuf(f, io_buf.get(), _IOFBF, buf_cap);
+    else (void)std::setvbuf(f, nullptr, _IONBF, 0);
     bool failed = write_output(bytes, f) != bytes.size();
     failed = flush_output(f) != 0 || failed;
     failed = close_output(f) != 0 || failed;

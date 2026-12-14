@@ -7,11 +7,12 @@ release path requires the exact reviewed output before replacing Byte.class.
 import hashlib, json, re, shutil, tempfile
 from pathlib import Path
 import build
+from generate_library_manifest import matches_reviewed_source
 root=build.ROOT
 source=root/'java/java/lang/Byte.java'
 pins=json.loads((root/'tools/reviewed_library_sources.json').read_text())
 digest=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
-if digest(source)!=pins['java/lang/Byte']:
+if not matches_reviewed_source(source.read_bytes(),pins['java/lang/Byte']):
     raise SystemExit('Byte source differs from reviewed contract; review before rebuilding')
 expected=json.loads((root/'romfs/api-sets.json').read_text())['active']['files']['java/lang/Byte.class']
 bridge=(root/'src/m3g_gpu_bridge.h').read_text()

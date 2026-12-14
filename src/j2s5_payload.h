@@ -40,6 +40,15 @@ struct SavObj {
 };
 struct SavClass { std::string name, instance_schema, static_schema; int init_state = 0, init_error = 0, init_owner = -1; std::vector<SavValue> statics; };
 struct SavMonitor { int ref = 0, owner = -1, depth = 0; std::vector<int> waiters; };
+// Persist lifecycle ownership, not an L3/HOME overlay or the audio sink's
+// temporary suspension. Existing payloads have neither field and load running.
+enum class PauseOwner : uint8_t { Running = 0, Application = 1, Host = 2 };
+struct Lifecycle {
+    PauseOwner owner = PauseOwner::Running;
+    bool resume_requested = false;
+    bool valid() const { return uint8_t(owner) <= uint8_t(PauseOwner::Host); }
+    bool paused() const { return owner != PauseOwner::Running; }
+};
 struct SavState {
     int version = 5;  // J2S5 (P2.1-c4): deterministic raw bytes; J2S1..J2S4 are rejected
     int64_t game_millis = 0;
@@ -63,6 +72,7 @@ struct SavState {
     std::vector<uint8_t> fb;
     std::vector<int> serial;
     std::vector<j2me_audio::SavedPlayer> audio;
+    Lifecycle lifecycle;
 };
 
 struct BinW {
@@ -124,13 +134,58 @@ struct BinR {
     std::vector<SavValue> vals() { uint32_t n = u32(); std::vector<SavValue> xs; if (n > 10000000 || !need(size_t(n) * 17)) { ok = false; return xs; } xs.reserve(n); for (uint32_t i = 0; i < n && ok; ++i) xs.push_back(val()); return xs; }
 };
 
-inline void write_frame(BinW& w, const SavFrame& fr) {
+// No payload is dereferenced by this counter. It shares frame, thread
+// and capture-tail layout with the real writer to avoid size drift.
+struct WireSize {
+    uint64_t bytes = 0;
+    void u8(uint8_t) { ++bytes; }
+    void u32(uint32_t) { bytes += 4; }
+    void i32(int32_t) { bytes += 4; }
+    void i64(int64_t) { bytes += 8; }
+    void str(const std::string& s) { bytes += 4 + s.size(); }
+    void raw(const uint8_t*, size_t n) { bytes += 4 + n; }
+    void val(const SavValue&) { bytes += 17; }
+    void vals(const std::vector<SavValue>& xs) { bytes += 4 + xs.size() * 17; }
+};
+
+// PLC1 precedes the audio count only when non-default lifecycle data is
+// needed. The tag is outside the valid count range, so older readers reject
+// these snapshots rather than running a paused MIDlet. No sidecar, and the
+// outer J2S6 digest covers the lifecycle record along with the Java state.
+constexpr uint32_t lifecycle_tag = 0x31434c50u;
+template<class Writer>
+inline void write_audio_header(Writer& w, const Lifecycle& lifecycle, uint32_t count) {
+    if (lifecycle.paused() || lifecycle.resume_requested) {
+        w.u32(lifecycle_tag);
+        w.u8(uint8_t(lifecycle.owner));
+        w.u8(lifecycle.resume_requested);
+        w.u8(0); w.u8(0);
+    }
+    w.u32(count);
+}
+inline bool read_audio_header(BinR& r, Lifecycle& lifecycle, uint32_t& count) {
+    lifecycle = {};
+    count = r.u32();
+    if (count == lifecycle_tag) {
+        lifecycle.owner = PauseOwner(r.u8());
+        const uint8_t resume = r.u8();
+        if (!lifecycle.valid() || resume > 1 || (!lifecycle.paused() && !resume) ||
+            r.u8() != 0 || r.u8() != 0) return false;
+        lifecycle.resume_requested = resume != 0;
+        count = r.u32();
+    }
+    return r.ok && count <= 64;
+}
+
+template<class Writer>
+inline void write_frame(Writer& w, const SavFrame& fr) {
     w.str(fr.cls); w.str(fr.name); w.str(fr.desc); w.u8(fr.stub ? 1 : 0);
     w.i32(fr.pc); w.i32(fr.op_pc); w.i32(fr.sync_monitor); w.str(fr.init_class);
     w.u8(fr.sync_acquired); w.u8(fr.entry_checked); w.u8(fr.return_object); w.u8(fr.init_super_pending);
     w.val(fr.constructed); w.vals(fr.locals); w.vals(fr.stack);
 }
-inline void write_thread(BinW& w, const SavThread& t) {
+template<class Writer>
+inline void write_thread(Writer& w, const SavThread& t) {
     w.i32(t.ref); w.i32(t.state);
     w.u8(t.has_wake); w.i64(t.wake_delta); w.u8(t.has_sample); w.i64(t.sample_delta); w.u8(t.has_wake_us); w.i64(t.wake_us_delta);
     w.i32(t.sleep_request); w.i32(t.monitor); w.i32(t.restore_depth); w.i32(t.join_target); w.i32(t.unhandled); w.str(t.init_wait_class);
@@ -170,6 +225,7 @@ inline void sav_array_append(std::vector<uint8_t>& bytes, const SavValue& v, con
     for (size_t k = 0; k < width; ++k) bytes.push_back(uint8_t(bits >> (8 * k)));
 }
 inline bool encode_state(const SavState& s, std::string& out) {
+    if (!s.lifecycle.valid() || s.audio.size() > 64) return false;
     if(s.version != 5 || s.game_millis<0 || s.game_millis>INT64_MAX/1000 || !std::isfinite(s.clock_scale) || s.clock_scale<1 || s.clock_scale>16)return false;
     BinW w;
     w.b.append("J2S5", 4);
@@ -203,7 +259,7 @@ inline bool encode_state(const SavState& s, std::string& out) {
     w.u8(s.has_alert); w.i64(s.alert_deadline_delta); w.i64(s.alert_remaining);
     w.str(s.rms); w.raw(s.fb.data(), s.fb.size());
     w.u32(uint32_t(s.serial.size())); for (int r : s.serial) w.i32(r);
-    w.u32(uint32_t(s.audio.size()));
+    write_audio_header(w, s.lifecycle, uint32_t(s.audio.size()));
     for (auto& p : s.audio) {
         w.i32(p.handle); w.i32(p.state); w.i32(p.volume); w.i32(p.loops); w.i32(p.remaining);
         w.i64(int64_t(p.frame)); w.u8(p.midi ? 1 : 0); w.u32(p.pcmRate); w.i32(p.pcmChannels);
@@ -258,17 +314,20 @@ inline bool decode_state_payload(const char* data, size_t size, SavState& out) {
     s.rms = r.str(); s.fb = r.raw();
     uint32_t nserial = r.count(2000000, 4);
     for (uint32_t i = 0; i < nserial && r.ok; ++i) s.serial.push_back(r.i32());
-    uint32_t naudio = r.u32();
-    if (naudio > 64) r.ok = false;
+    uint32_t naudio;
+    if (!read_audio_header(r, s.lifecycle, naudio)) return false;
     for (uint32_t i = 0; i < naudio && r.ok; ++i) {
         j2me_audio::SavedPlayer p;
         p.handle = r.i32(); p.state = r.i32(); p.volume = r.i32(); p.loops = r.i32(); p.remaining = r.i32();
         p.frame = uint64_t(r.i64()); p.midi = r.u8() != 0; p.pcmRate = r.u32(); p.pcmChannels = r.i32();
-        auto pcm = r.raw();
-        if (pcm.size() % 2) r.ok = false;
-        else {
-            p.pcm.resize(pcm.size() / 2);
-            if (!p.pcm.empty()) std::memcpy(p.pcm.data(), pcm.data(), pcm.size());
+        // Wire bytes may be unaligned. Check the complete field before
+        // allocation and copy directly into the player, without a PCM staging vector.
+        const uint32_t pcm_bytes = r.u32();
+        if ((pcm_bytes & 1u) || !r.need(pcm_bytes)) return false;
+        p.pcm.resize(pcm_bytes / 2);
+        if (pcm_bytes) {
+            std::memcpy(p.pcm.data(), r.p, pcm_bytes);
+            r.p += pcm_bytes;
         }
         uint32_t ne = r.count(100000, 19);
         p.events.reserve(ne);
@@ -468,8 +527,9 @@ inline bool inspect_state_payload(const char* data, size_t size, int terminated_
     const uint32_t nserial = r.count(2000000, 4);
     if (!r.ok || !r.skip_bytes(size_t(nserial) * 4)) return false;
 
-    const uint32_t naudio = r.u32();
-    if (!r.ok || naudio > 64) return false;
+    Lifecycle lifecycle;
+    uint32_t naudio;
+    if (!read_audio_header(r, lifecycle, naudio)) return false;
     for (uint32_t i = 0; i < naudio && r.ok; ++i) {
         if (!r.skip_bytes(37)) return false; // 5*i32 + i64 + u8 + u32 + i32
         const uint32_t pcm_bytes = r.skip_raw();

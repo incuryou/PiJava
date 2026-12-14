@@ -5,6 +5,7 @@
 // accounting. No Java semantics or opcode implementation is duplicated by hand.
 #include "../interpreter_fast.inc"
 #include "../flag_spin236.h"
+#include "lookup_switch.h"
 
 static bool field_canvas_gate_live(const Frame& fr,const JavaThreadContext& t) {
 #if defined(__SWITCH__) && defined(J2ME_ENABLE_DEKO3D)
@@ -185,6 +186,7 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
     };
     if (entry) push_frame(entry, args.data(), (int)args.size());
     int r4_quantum=use_thread?1024:10000000;
+    StallObservation stall;
     int guard = 0;
     int64_t slice_deadline = monotonic_ms() + VMS_EXEC(g_slice_ms);
     while (!st->empty() && !(use_thread && VMS_EXEC(g_yield))) {
@@ -224,8 +226,13 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
             cpu_raster_boundary(m3g_raster_scope::Boundary::Yield);
             city_sync_step(st->back(),st->size(),VMS_EXEC(g_fast_ops)+VMS_EXEC(g_slow_ops));
             diag_checkpoint(*st);
-            if(g_ordinary_start_guard.armed && !use_thread && entry && entry->name=="__vmStart" &&
-               ordinary_stalled_at_boundary(*st))return Value::of_i(2);
+            if(!use_thread && entry && ordinary_stalled_at_boundary(stall,*st,*entry,boundary_kind)) {
+                if(boundary_kind!=CallbackKind::None) {
+                    g_callback_boundary_faulted=true;
+                    return boundary_kind==CallbackKind::CommandAction ? Value::of_i(1) : Value{};
+                }
+                return entry->desc=="()I" ? Value::of_i(2) : Value{};
+            }
             guard = 0;
             VMS_EXEC(g_cuts)++;
             if(VMS_RS(g_paint_depth)>0)paint_hotspots241::sample(*st);
@@ -312,8 +319,9 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
         const bool skip_batch_op = (peek_op >= 172 && peek_op <= 177);
         bool overlap_deferred=false;
         if (!skip_batch_op && region_dispatch && !original_dispatch && !jitr_skipped(fr)) {   // P6.8: retired pcs skip the table lookup
-            const int region_remaining = r4::state.active ? remaining : std::min(8192-(guard&8191),(VMS_EXEC(g_slice_ms)<=4?250000:1000000)-guard+1);
-            const int compiled=jit_region_try(fr,std::min(region_remaining,gesture_budget),&overlap_deferred);
+            // Use the same 1024-op poll boundary as execute_fast_batch. A
+            // wider region budget could otherwise skip seven GC/clock polls.
+            const int compiled=jit_region_try(fr,std::min(remaining,gesture_budget),&overlap_deferred);
             if(compiled){guard+=compiled-1;if(r4::state.active){r4::state.charge(compiled,use_thread);r4_quantum-=compiled;r4::state.jit_ops+=compiled;}continue;}
         }
         // Only a deferred, covered interior needs a handoff to its loop header.
@@ -1375,28 +1383,21 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
 #endif
             break;
         case 170: {
-            int base = fr.op_pc, index = base + 1; while (index % 4) ++index;
-            fr.pc = index;
-            int def = (int)ru32(&code[fr.pc]); fr.pc += 4;
-            int low = (int)ru32(&code[fr.pc]); fr.pc += 4;
-            int high = (int)ru32(&code[fr.pc]); fr.pc += 4;
-            int key = pop().i, off = def;
-            if (key >= low && key <= high) off = (int)ru32(&code[fr.pc + (key - low) * 4]);
-            fr.pc = base + off;
+            const int target=table_switch_target(code.data(),code.size(),fr.op_pc,pop().i);
+            if(target<0)die("bad tableswitch");
+            fr.pc=target;
             break;
         }
         case 171: {
-            int base = fr.op_pc, index = base + 1; while (index % 4) ++index;
-            fr.pc = index;
-            int def = (int)ru32(&code[fr.pc]); fr.pc += 4;
-            int np = (int)ru32(&code[fr.pc]); fr.pc += 4;
-            int key = pop().i, off = def;
-            for (int i = 0; i < np; ++i) {
-                int m = (int)ru32(&code[fr.pc]); fr.pc += 4;
-                int o = (int)ru32(&code[fr.pc]); fr.pc += 4;
-                if (m == key) { off = o; break; }
-            }
-            fr.pc = base + off;
+            const size_t header=(size_t(fr.op_pc)+4)&~size_t(3);
+            if(header>code.size()||code.size()-header<8)die("truncated lookupswitch");
+            const int def=int32_t(ru32(code.data()+header));
+            const int np=int32_t(ru32(code.data()+header+4));
+            if(np<0||size_t(np)>(code.size()-header-8)/8)die("bad lookupswitch pairs");
+            const int off=lookup_switch_offset(code.data()+header+8,np,pop().i,def,fr.method->quick[fr.op_pc].a);
+            const int64_t target=int64_t(fr.op_pc)+off;
+            if(target<0||target>=int64_t(code.size()))die("bad lookupswitch target");
+            fr.pc=int(target);
             break;
         }
         case 172: case 173: case 174: case 175: case 176: {
@@ -1609,6 +1610,13 @@ static Value run_impl(Method* entry, const std::vector<Value>& args) { P61_SCOPE
 
 static Value run(Method* entry, const std::vector<Value>& args) {
     P7_SCOPE(Interp);
+    // A stalled callback may have a second callback queued in the same host
+    // dispatch (e.g. hideNotify -> pauseApp). Do not re-enter the failed game.
+    if(g_failed_game_heap || (g_game_stall_kind!=GameStallKind::None && VMS_EXEC(g_notify_destroyed))) {
+        if(g_callback_boundary_next!=CallbackKind::None)g_callback_boundary_faulted=true;
+        g_callback_boundary_next=CallbackKind::None;
+        return {};
+    }
     RootScope roots(ReentrySite::RunArgs, {}, &args); // S5: host/native-supplied arguments until the callee frame owns them
 #ifdef J2ME_TEST_REENTRY_GC_HOOK
     J2ME_TEST_REENTRY_GC_HOOK();

@@ -35,7 +35,7 @@ static void cont_configure(){
     log_line("CONT config serial_continuation=1 reference=0 mode=run_to_completion");
 }
 // suite switch / lifecycle reset / restore: all continuations of the old epoch are invalid.
-static void cont_new_epoch(){ serial_worker_cancel(); ++g_cont.epoch; ++g_cont.epoch_resets; g_cont.pending_seq.clear(); g_cont.last_dispatched_seq=0; g_cont.running.clear(); } // also drops pointers left by a longjmp (die)
+static void cont_new_epoch(){ serial_worker_cancel(); ++g_cont.epoch; ++g_cont.epoch_resets; g_cont.pending_seq.clear(); g_cont.last_dispatched_seq=0; g_cont.running.clear(); }
 static void cont_serial_enqueued(size_t queue_size_after){
     if(g_cont.pending_seq.size()+1!=queue_size_after){ g_cont.pending_seq.clear(); ++g_cont.untracked; return; }
     g_cont.pending_seq.push_back({g_cont.next_enqueue++,paint_clock_us()});
@@ -53,14 +53,27 @@ static void cont_run_serial(int ref, size_t queue_size_before_pop){
     } else { g_cont.pending_seq.clear(); ++g_cont.untracked; }
     ++g_cont.created;
     if(!m){ c.phase=ContPhase::Completed; ++g_cont.completed; return; }
-    c.phase=ContPhase::Running; g_cont.running.push_back(&c);
-    const int unhandled_before=current_context().unhandled;
-    bool callback_faulted=false;
-    c.result=run_event_callback(m,{Value::of_ref(ref)},CallbackKind::Serial,&callback_faulted);
-    g_cont.running.pop_back();
-    if(callback_faulted){ c.phase=ContPhase::Faulted; ++g_cont.faulted; } // P1: stopped at the serial boundary
-    else if(current_context().unhandled && current_context().unhandled!=unhandled_before){ c.pendingException=current_context().unhandled; c.phase=ContPhase::Faulted; ++g_cont.faulted; }
-    else { c.phase=ContPhase::Completed; ++g_cont.completed; }
+    {
+        // running borrows this stack record. A VM fatal skips the Java
+        // result path but must still finish the record exactly once.
+        struct ActiveSerial {
+            Continuation& task;
+            ~ActiveSerial(){
+                if(!g_cont.running.empty()&&g_cont.running.back()==&task)g_cont.running.pop_back();
+                if(task.phase==ContPhase::Completed)++g_cont.completed;
+                else {task.phase=ContPhase::Faulted;++g_cont.faulted;}
+            }
+        };
+        c.phase=ContPhase::Running;g_cont.running.push_back(&c);
+        ActiveSerial active{c};
+        const int unhandled_before=current_context().unhandled;
+        bool callback_faulted=false;
+        c.result=run_event_callback(m,{Value::of_ref(ref)},CallbackKind::Serial,&callback_faulted);
+        if(callback_faulted)c.phase=ContPhase::Faulted;
+        else if(current_context().unhandled&&current_context().unhandled!=unhandled_before)
+            c.pendingException=current_context().unhandled;
+        else c.phase=ContPhase::Completed;
+    }
     serial_worker_callback_done(c.suiteEpoch,c.enqueueSeq,c.phase==ContPhase::Completed);
     speed_serial_canvas_done(c.suiteEpoch,c.taskId,c.phase==ContPhase::Completed);
     forwarded_canvas_done(c.suiteEpoch,c.taskId,c.phase==ContPhase::Completed);

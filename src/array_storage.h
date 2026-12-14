@@ -103,6 +103,8 @@ public:
     uint8_t* fast_data() { return fast_data_; }
     const uint8_t* fast_data() const { return fast_data_; }
     uint64_t* content_version_ptr() { return &content_version_; }
+    const uint64_t* reference_version_ptr() const { return &reference_version_; }
+    const size_t* last_reference_write_ptr() const { return &last_reference_write_; }
     const uint8_t* const* fast_data_ptr() const { return &fast_data_; }
     const uint32_t* length_ptr() const { return &length_; }
     const char* kind_ptr() const { return &kind_; }
@@ -160,6 +162,7 @@ public:
         assert(index < length_ && kind_ == 'R');
         content_version_ = resver::tick(); ++resver::g_stats.array_content;
         store(fast_data_ + index * 4, ref);
+        ++reference_version_; last_reference_write_ = index;
     }
 
     Value get(std::size_t index) const {
@@ -257,6 +260,20 @@ public:
             for (size_t k = 0; k < w; ++k) dst[i * w + k] = uint8_t(bits >> (8 * k));
         }
 #endif
+    }
+    // Append straight into the owned J2S5 output on matching hosts; avoid
+    // zero-filling the span first. Booleans still require normalization.
+    void append_to_little_endian(std::string& dst) const {
+        if (bytes_.empty()) return;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+        if (kind_ != 'Z') {
+            dst.append(reinterpret_cast<const char*>(bytes_.data()), bytes_.size());
+            return;
+        }
+#endif
+        const size_t off = dst.size();
+        dst.resize(off + bytes_.size());
+        copy_to_little_endian(reinterpret_cast<uint8_t*>(&dst[off]));
     }
     // Import packed little-endian J2S5 array bytes directly (caller already called reset()).
     bool load_from_little_endian(const uint8_t* src, size_t nbytes) {

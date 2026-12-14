@@ -1,5 +1,6 @@
 #pragma once
 #include "host_menu.h"
+#include "host_menu_motion.h"
 #include "host_midlet_choices.h"
 #include "compat_start_date.h"
 #include "startup_advice.h"
@@ -26,14 +27,15 @@ struct Confirmation {
         if(applications.size()>1)application=menu_actions::move(application,direction,int(applications.size()));
     }
     const host_midlet::Choice* selected_application() const {
-        return applications.size()>1?&applications[application]:nullptr;
+        return applications.size()>1&&application>=0&&size_t(application)<applications.size()
+            ?&applications[size_t(application)]:nullptr;
     }
     bool consume(std::string& selected_path,std::string& selected_label) {
         if(!open)return false;
         selected_path=path;selected_label=label;cancel();return true;
     }
 };
-inline void render_confirmation(uint32_t* frame,size_t pitch,const Confirmation& intent,const host_menu::Text& text) {
+inline void render_retry_confirmation(uint32_t* frame,size_t pitch,const Confirmation& intent,const host_menu::Text& text) {
     if(!frame||pitch<size_t(host_menu::width)||!intent.open)return;
     using host_menu::rect;using host_menu::color;
     rect(frame,pitch,196,162,888,438,color(0xe4e9ee));
@@ -52,29 +54,70 @@ inline void render_confirmation(uint32_t* frame,size_t pitch,const Confirmation&
     }
     text(236,194,"兼容启动（本次）",warning,28,808);
     text(236,248,intent.label,ink,24,808);
-    if(intent.applications.size()>1){
-        constexpr int rows=4;
-        const int first=intent.application/rows*rows;
-        for(int row=0;row<rows && first+row<int(intent.applications.size());++row){
-            const int index=first+row,y=290+row*43;
-            const auto& app=intent.applications[index];
-            const bool selected=index==intent.application;
-            rect(frame,pitch,232,y,816,38,color(selected?0xffe7ed:0xf2f4f7));
-            text(246,y+8,std::to_string(app.number)+"  "+app.label,selected?warning:ink,21,786);
-        }
-        text(236,475,"本次应用兼容设置。启动回调未返回时，可能无法安全退出。",warning,20,808);
-        text(236,508,"不修改游戏文件。应用仍可能写入本套件的正常存档。",muted,20,808);
-        text(236,550,"上下 选择应用    A 确认启动    B 取消",ink,23,808);
-        return;
-    }
     text(236,306,intent.advice==startup_advice::Mode::Fixed?
         std::string("本次自动使用  ")+compat_start_date::label+"（北京时间）":
         "模拟器会自动应用本次启动所需的兼容设置。",ink,23,808);
     text(236,354,"启动回调未返回时，可能无法安全退出。",warning,23,808);
     text(236,402,"不能强制取消或保证保存；不适用于读档。",ink,23,808);
     text(236,450,"不修改游戏文件。游戏自身仍可能写入存档，无法保证回滚。",muted,21,808);
-    text(236,536,intent.reason.empty()?
-         "A 确认启动    B 取消":"A 确认启动    B 返回上一步",ink,23,808);
+    text(236,536,"A 确认启动    B 返回上一步",ink,23,808);
+}
+inline void render_confirmation(uint32_t* frame, size_t pitch, const Confirmation& intent,
+                                const host_menu::Text& text, const host_menu::CenteredText& centered = {},
+                                const host_menu::dialog::Game& game = {}) {
+    if (!frame || pitch < size_t(host_menu::width) || !intent.open) return;
+    if (intent.choosing_mode || !intent.reason.empty()) {
+        render_retry_confirmation(frame, pitch, intent, text);
+        return;
+    }
+    using namespace host_menu::dialog;
+    const Panel panel{frame, pitch, text, centered};
+    const auto& target = game.label.empty() ? Game{intent.label, {}, {}} : game;
+    const auto warning = host_menu::color(0x894038);
+
+    panel.begin("兼容启动（本次）");
+    const bool multiple = intent.selected_application()!=nullptr;
+    if (multiple) {
+        constexpr int rows = 4;
+        const int count = int(intent.applications.size());
+        const int first = intent.application / rows * rows;
+        panel.caption(122, 179, "选择应用", 23, 360);
+        panel.caption(602, 183, std::to_string(first / rows + 1) + " / " +
+                      std::to_string((count - 1) / rows + 1) + " 页", 17, 150, muted);
+        const auto row_y = [](int row) { return 215 + row * 53; };
+        if (intent.application >= first && intent.application < count)
+            panel.highlight(row_y(intent.application - first) + host_menu_motion::offset(host_menu_motion::Lane::Startup), 48);
+        for (int row = 0; row < rows && first + row < count; ++row) {
+            const int index = first + row, y = row_y(row);
+            const auto& app = intent.applications[index];
+            const bool selected = index == intent.application;
+            host_menu::rounded(frame, pitch, 141, y + 8, 42, 32, 6,
+                               host_menu::color(selected ? 0xefe1df : 0xedf0ef));
+            panel.caption(150, y + 13, std::to_string(app.number), 17, 32, selected ? selected_ink : muted);
+            panel.caption(198, y + 11, fit_title(app.label, 22, 534), 22, 534, selected ? selected_ink : ink);
+        }
+        panel.caption(124, 451, intent.advice==startup_advice::Mode::Fixed?
+                      std::string("本次自动使用 ")+compat_start_date::label+"（北京时间）":
+                      "选中的应用将使用本次兼容设置。", 19, 625, muted);
+        panel.caption(124, 481, "应用仍可能写入这个套件的游戏内存档。", 19, 625, muted);
+        panel.caption(124, 531, "启动回调未返回时，可能无法安全退出。", 18, 625, warning);
+        panel.right_card("应用套件", Glyph::Library, target, std::to_string(count) + " 个可用应用",
+                         {"上下选择要运行的入口。"});
+    } else {
+        host_menu::rounded(frame, pitch, 124, 184, 62, 62, 13, host_menu::color(0xf1f3ef));
+        panel.glyph(143, 203, Glyph::Run, host_menu::color(0x566b62));
+        panel.caption(124, 270, "为这次启动应用兼容设置", 30, 625);
+        panel.caption(124, 336, intent.advice == startup_advice::Mode::Fixed ?
+                      std::string("本次自动使用 ") + compat_start_date::label + "（北京时间）" :
+                      "模拟器会自动应用本次启动所需的兼容设置。", 20, 625, muted);
+        panel.caption(124, 375, "本次设置不适用于读取即时存档。", 20, 625, muted);
+        host_menu::rect(frame, pitch, 124, 448, 619, 1, line);
+        panel.glyph(124, 477, Glyph::Warning, warning);
+        panel.caption(161, 479, "启动回调未返回时，可能无法安全退出。", 18, 581, warning);
+        panel.caption(161, 511, "游戏仍可能写入存档，无法保证回滚。", 18, 581, warning);
+        panel.right_card("当前游戏", Glyph::Game, target, "启动当前游戏", {"将启动游戏的主程序。"});
+    }
+    panel.footer("确认启动", "取消");
 }
 inline void render_pending(uint32_t* frame,size_t pitch,bool starting,bool exit_pending,const host_menu::Text& text) {
     if(!frame||pitch<size_t(host_menu::width)||(!starting&&!exit_pending))return;

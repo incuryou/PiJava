@@ -52,7 +52,20 @@ struct RunScope {
         for (size_t i=0;i+1<VMS_HEAP(g_root_stacks).size();++i) if (VMS_HEAP(g_root_stacks)[i].second == owner) return true;
         return false;
     }
-    ~RunScope() { cpu_raster_boundary(m3g_raster_scope::Boundary::Return); VMS_HEAP(g_root_stacks).pop_back(); VMS_EXEC(g_active_stack) = prev; VMS_EXEC(g_can_suspend) = previous_can_suspend; if(!--VMS_EXEC(g_run_depth))VMS_HEAP(g_interpreter_gc).leave(); }
+    void detach() noexcept {
+        VMS_HEAP(g_root_stacks).pop_back(); VMS_EXEC(g_active_stack)=prev;
+        VMS_EXEC(g_can_suspend)=previous_can_suspend;
+        if(!--VMS_EXEC(g_run_depth))VMS_HEAP(g_interpreter_gc).leave();
+    }
+    ~RunScope() noexcept(false) {
+        // A return fence may itself fail. Always detach the VM stack; when
+        // already unwinding, defer the fence to stop_thread's Lifecycle flush.
+        struct Unbind { RunScope& s; ~Unbind(){s.detach();} } cleanup{*this};
+#if defined(__cpp_exceptions)
+        if(std::uncaught_exceptions())return;
+#endif
+        cpu_raster_boundary(m3g_raster_scope::Boundary::Return);
+    }
 };
 static int64_t thread_deadline(int64_t timeout) {
     int64_t now=monotonic_ms();
@@ -542,25 +555,35 @@ static bool pump_one_thread() {
         diag_sleep_dispatch(t);
         if(t.sleep_sample_due) {VMS_EXEC(g_wake_stats).dispatched(t.sleep_sample_due,monotonic_ms());t.sleep_sample_due=0;}
         VMS_EXEC(g_round_robin)=(index+1)%count;
-        const ExecutionContext::ThreadSlice saved_slice=VMS_EXEC(g_exec_ctx).save_slice();  // whole per-thread slice
         CityHostSpan city_host("worker",t.ref);
         ++VMS_EXEC(g_runtime_profile).pending.worker_turns;
-        VMS_EXEC(g_exec_ctx).enter_thread(&t); t.executing=true; ++VMS_EXEC(g_pump_depth);
-        Method* entry=nullptr;
-        if(!t.begun) { entry=find_method(VMS_HEAP(g_heap)[t.ref].cls,"run","()V",true); if(!entry)die("thread has no run");t.begun=true;p1_event("worker run_enter ref=%d class=%s method=%s%s",t.ref,VMS_CL(g_classes)[entry->class_id].name.c_str(),entry->name.c_str(),entry->desc.c_str()); }
-        if(entry){const int target=thread_field(t.ref,"target","Ljava/lang/Runnable;").ref;
-            p1_event("worker target ref=%d target=%d target_class=%s",t.ref,target,target>0&&VMS_HEAP(g_heap)[target].cls>=0?VMS_CL(g_classes)[VMS_HEAP(g_heap)[target].cls].name.c_str():"-");}
-        VMS_EXEC(g_resume_request)=true;
-        run(entry,entry?std::vector<Value>{Value::of_ref(t.ref)}:std::vector<Value>{});
+        {
+            // A missing dependency can abort even before run() starts.
+            // Nested cooperative turns must always return to their own caller.
+            struct WorkerTurn {
+                ExecutionContext& ctx;
+                JavaThreadContext& thread;
+                const ExecutionContext::ThreadSlice saved;
+                ~WorkerTurn(){--ctx.g_pump_depth;thread.executing=false;ctx.restore_slice(saved);}
+            };
+            auto& ctx=VMS_EXEC(g_exec_ctx);
+            WorkerTurn turn{ctx,t,ctx.save_slice()};
+            ctx.enter_thread(&t);t.executing=true;++ctx.g_pump_depth;
+            Method* entry=nullptr;
+            if(!t.begun) { entry=find_method(VMS_HEAP(g_heap)[t.ref].cls,"run","()V",true); if(!entry)die("thread has no run");t.begun=true;p1_event("worker run_enter ref=%d class=%s method=%s%s",t.ref,VMS_CL(g_classes)[entry->class_id].name.c_str(),entry->name.c_str(),entry->desc.c_str()); }
+            if(entry){const int target=thread_field(t.ref,"target","Ljava/lang/Runnable;").ref;
+                p1_event("worker target ref=%d target=%d target_class=%s",t.ref,target,target>0&&VMS_HEAP(g_heap)[target].cls>=0?VMS_CL(g_classes)[VMS_HEAP(g_heap)[target].cls].name.c_str():"-");}
+            VmTurnValue resume(VMS_EXEC(g_resume_request),true);
+            run(entry,entry?std::vector<Value>{Value::of_ref(t.ref)}:std::vector<Value>{});
 #if J2ME_RESOURCE_WORKER_IDLE_ENABLED
-        if (t.resource_idle.parked) t.resource_idle.last_turn = idle_turn;
+            if (t.resource_idle.parked) t.resource_idle.last_turn = idle_turn;
 #endif
 #if J2ME_OPT_AUDIO_WORKER_IDLE60
-        if (t.audio_idle.parked) t.audio_idle.last_turn = idle_turn;
+            if (t.audio_idle.parked) t.audio_idle.last_turn = idle_turn;
 #endif
-        if(t.frames.empty() && t.state!=ThreadState::Terminated)finish_thread(t);
-        if(VMS_EXEC(g_yield))++VMS_EXEC(g_runtime_profile).pending.worker_yields;
-        --VMS_EXEC(g_pump_depth); t.executing=false; VMS_EXEC(g_exec_ctx).restore_slice(saved_slice);
+            if(t.frames.empty() && t.state!=ThreadState::Terminated)finish_thread(t);
+            if(VMS_EXEC(g_yield))++VMS_EXEC(g_runtime_profile).pending.worker_yields;
+        }
         update_thread_live();return true;
     }
     return false;

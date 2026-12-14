@@ -239,7 +239,10 @@ struct Method {
 struct CpEntry { uint8_t tag = 0; int a = 0, b = 0; std::string utf; int64_t l = 0; };
 // Derived lookup only. Strong ownership is the ordinary Java static array in
 // j2me/internal/StringLiterals, so J2S5 needs no new fields or record layout.
+#include "type_relation.h"
+#include "string_positions.h"
 struct LiteralCache {
+    StringPositions positions;
     uint64_t epoch = 0;
     int roots = 0;
     std::unordered_map<std::string, int> refs;
@@ -302,11 +305,15 @@ struct Class {
     std::string name;
     NativeClassId native_id = NativeClassId::Unresolved;
     int super_id = -1;
+    vm_type::Relation relation;
     std::vector<int> interfaces;
     std::vector<Field> fields;
     std::vector<Method> methods;
     std::vector<CpEntry> cp;
     int instance_fields = 0;
+    // Derived at class layout; no heap references, never part of J2S5.
+    uint64_t instance_wide_mask = 0;
+    bool instance_plan = false, instance_thread = false;
     std::vector<Value> statics;
     int init_state = 0, init_error = 0; // prepared / initializing / initialized / erroneous
     void* init_owner = nullptr;

@@ -7,7 +7,7 @@
 #include <vector>
 
 namespace instant_slots {
-enum class Result { Ready, Missing, Unreadable, WrongGame, WrongMidlet, Checking };
+enum class Result { Ready, Missing, Unreadable, WrongGame, WrongMidlet, Checking, Partial };
 struct Paths { std::string keyed, legacy; };
 // An immutable directory snapshot narrows discovery only. Opening, ownership,
 // journal precedence and ambiguity still go through the original inspector.

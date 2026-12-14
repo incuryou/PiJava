@@ -223,6 +223,9 @@ static inline std::string& platform_g_menu_status() noexcept { return J2ME_VMS_R
 static inline std::string& platform_g_import_label() noexcept { return J2ME_VMS_ROUTE(platform, g_import_label); }
 #endif
 static inline int64_t& platform_audio_pump_previous() noexcept { return J2ME_VMS_ROUTE(platform, audio_pump_previous); }
+#ifndef __SWITCH__
+static inline uint32_t& platform_audio_pump_remainder() noexcept { return J2ME_VMS_ROUTE(platform, audio_pump_remainder); }
+#endif
 #ifdef __SWITCH__
 static inline int64_t& platform_report_cpu_clock_last_ms() noexcept { return J2ME_VMS_ROUTE(platform, report_cpu_clock_last_ms); }
 #endif

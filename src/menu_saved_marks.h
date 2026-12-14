@@ -198,6 +198,7 @@ public:
         return true;
     }
     const instant_slots::LegacyCandidates& legacy()const {return legacy_;}
+    bool complete()const {return complete_;}
     bool current(const std::string& directory)const {return complete_&&dir_==read_dir(directory);}
     // Save creates/replaces one known digest-named slot. The launcher updates
     // that slot locally and then adopts the resulting directory timestamp.

@@ -268,6 +268,9 @@ struct PlatformStorage {
 #endif
     // platform-owned function-local statics (initial values as in the old `static` lines)
     int64_t audio_pump_previous = 0;
+#ifndef __SWITCH__
+    uint32_t audio_pump_remainder = 0; // Fractional desktop sample, not serialized.
+#endif
 #ifdef __SWITCH__
     int64_t report_cpu_clock_last_ms = 0;
 #endif

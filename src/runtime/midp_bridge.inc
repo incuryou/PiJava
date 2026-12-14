@@ -1,5 +1,16 @@
 // Java native API and host-service boundary; original Java call/exception contracts.
 // Included once by the runtime composition unit; not a standalone TU.
+static bool arraycopy_loaded_covariance(std::string_view from, std::string_view to) {
+    return arraycopy_covariance::proven(from, to, [](std::string_view src, std::string_view dst) {
+        const auto& index = VMS_CL(g_class_index);
+        const auto a = index.find(std::string(src));
+        const auto b = index.find(std::string(dst));
+        if (a == index.end() || b == index.end()) return false;
+        const auto& classes = VMS_CL(g_classes);
+        return classes[a->second].instance_fields >= 0 && classes[b->second].instance_fields >= 0 &&
+               class_assignable(a->second, b->second);
+    });
+}
 static void call_native_impl(Method*,Frame&);
 static void call_native(Method* m,Frame& fr){
     auto& depth=VMS_EXEC(g_exec_ctx).native_call_depth;
@@ -884,6 +895,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             std::string built;
             for (int i = 0; i < len; ++i) utf8_append(built, VMS_HEAP(g_heap)[arr].elems.get(off + i).i & (chars ? 0xFFFF : 0xFF));
             if(VMS_HEAP(g_heap)[self].indexed_key)++VMS_NATIVE(g_index_key_epoch);
+            VMS_CL(g_literal_cache).positions.invalidate(self);
             VMS_HEAP(g_heap)[self].text = built;
             return;
         }
@@ -899,6 +911,7 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             std::string built;
             append_encoded(built, VMS_HEAP(g_heap)[arr].elems, off, len, encoding);
             if(VMS_HEAP(g_heap)[self].indexed_key)++VMS_NATIVE(g_index_key_epoch);
+            VMS_CL(g_literal_cache).positions.invalidate(self);
             VMS_HEAP(g_heap)[self].text = built;
             return;
         }
@@ -921,11 +934,27 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             if (!bytes.empty()) std::memcpy(VMS_HEAP(g_heap)[array].elems.byte_data(), bytes.data(), bytes.size());
             ret_ref(array); return;
         }
-        const std::string& s = read_string(name == "valueOf" ? 0 : arg(0).ref);
-        if (name == "length") ret_i(utf8_len(s));
-        else if (name == "charAt") {
-            int i = arg(1).i;
-            int cp = i < 0 ? -1 : utf8_at(s, i);
+        const int self=name=="valueOf"?0:arg(0).ref;
+        const std::string& s=read_string(self);
+        auto position_index=[&]() -> StringPositions::Entry* {
+            if(s.size()<StringPositions::min_bytes||s.size()>StringPositions::max_bytes||
+               native_owner.trusted_library!=LibString||VMS_HEAP(g_heap)[self].cls!=m->class_id||
+               VMS_HEAP(g_heap)[self].is_array)return nullptr;
+            return VMS_CL(g_literal_cache).positions.touch(resource_key_of(self),s.size());
+        };
+        if (name == "length") {
+            auto* pos=position_index();
+            ret_i(pos?pos->length(s,utf8_len):utf8_len(s));
+        } else if (name == "charAt") {
+            const int i=arg(1).i;
+            int cp=-1;
+            if(i>=0&&size_t(i)<s.size()) {
+                auto* pos=i>=int(StringPositions::stride)?position_index():nullptr;
+                if(pos) {
+                    size_t at=pos->byte(s,i,utf8_next);
+                    cp=utf8_next(s,at);
+                } else cp=utf8_at(s,i);
+            }
             if (cp < 0) throw_new("java/lang/StringIndexOutOfBoundsException", "charAt");
             else ret_i(cp);
         } else if (name == "equals") {
@@ -965,10 +994,15 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             ret_i(found);
         }
         else if (name == "substring") {
-            int b = arg(1).i, chars = utf8_len(s);
+            auto* pos=position_index();
+            const int b=arg(1).i,chars=pos?pos->length(s,utf8_len):utf8_len(s);
             int e = m->desc.find("II") != std::string::npos ? arg(2).i : chars;
             if (b < 0 || e > chars || b > e) throw_new("java/lang/StringIndexOutOfBoundsException", "substring");
-            else ret_ref(make_string(s.substr(utf8_byte(s, b), utf8_byte(s, e) - utf8_byte(s, b))));
+            else {
+                const size_t begin=pos?pos->byte(s,b,utf8_next):utf8_byte(s,b);
+                const size_t end=pos?pos->byte(s,e,utf8_next):utf8_byte(s,e);
+                ret_ref(make_string(s.substr(begin,end-begin)));
+            }
         } else if (name == "trim") {
             size_t a = 0, b = s.size();
             while (a < b && (unsigned char)s[a] <= ' ') ++a;
@@ -1009,7 +1043,9 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
         } else if (name == "setCharAt") {
             auto& t = VMS_HEAP(g_heap)[self].text;
             int i = arg(1).i;
-            size_t a = utf8_byte(t, i), b = utf8_byte(t, i + 1);
+            const size_t a=i<0||size_t(i)>=t.size()?t.size():utf8_byte(t,i);
+            size_t b=a;
+            if(b<t.size())utf8_next(t,b);
             if (i < 0 || a >= t.size()) { throw_new("java/lang/StringIndexOutOfBoundsException", "setCharAt"); return; }
             {
                 std::string one; utf8_append(one, arg(2).i);
@@ -1156,15 +1192,19 @@ static void call_native_impl(Method* m, Frame& fr) { P61_SCOPE(2, m);
             if (sp < 0 || dp < 0 || n < 0 || (size_t)sp > a.size() || (size_t)dp > b.size() || (size_t)n > a.size() - sp || (size_t)n > b.size() - dp) {
                 throw_new("java/lang/ArrayIndexOutOfBoundsException", "arraycopy bounds"); return;
             }
-            // Prove bulk reference compatibility without loading component classes:
-            // merely copying an empty or all-null array must not run <clinit>.
+            // Prove covariance using only already-linked classes. An unproven
+            // pair still uses Java's checked, partially observable copy.
             if (n == 0) return;
-            if (!a.references() || sd == dd || dd == "[Ljava/lang/Object;") {
+            if (!a.references() || sd == dd || dd == "[Ljava/lang/Object;" ||
+                (n >= 8 && arraycopy_loaded_covariance(sd, dd))) {
                 if (!b.copy_from(a, sp, dp, n)) die("arraycopy storage mismatch");
-            } else for (int i = 0; i < n; ++i) {
-                Value value = a.get(sp + i);
-                if (!type_compatible(value.ref, component_type(dd))) { throw_new("java/lang/ArrayStoreException", "arraycopy element"); return; }
-                b.set(dp + i, value); // Java requires the valid prefix to remain copied.
+            } else {
+                const std::string want = component_type(dd);
+                for (int i = 0; i < n; ++i) {
+                    const int ref = a.get_ref_fast(sp + i);
+                    if (!type_compatible(ref, want)) { throw_new("java/lang/ArrayStoreException", "arraycopy element"); return; }
+                    b.set(dp + i, Value::of_ref(ref)); // Keep the valid prefix already copied.
+                }
             }
         } else die("native System." + name);
         return;

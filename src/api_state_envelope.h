@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <memory>
+#include <new>
 #include <vector>
 
 // An identified wrapper around the unchanged J2S5 VM payload. Never selects
@@ -31,7 +33,7 @@ inline uint32_t read32_le(const uint8_t* p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
 }
 inline void append_len(std::string& dst, size_t extra) {
-    while (extra >= 255) { dst.push_back(char(255)); extra -= 255; }
+    if (extra >= 255) { dst.append(extra / 255, char(255)); extra %= 255; }
     dst.push_back(char(extra));
 }
 // Standard raw LZ4 block compressor. Appends compressed bytes to dst.
@@ -166,6 +168,16 @@ inline bool decompress_block(const uint8_t* src, size_t src_len, uint8_t* dst, s
             std::memset(dst + op, dst[match_pos], match_len);
         } else if (offset >= match_len) {
             std::memcpy(dst + op, dst + match_pos, match_len);
+        } else if (match_len >= 64) {
+            // LZ4 repeats the offset-byte pattern, not memmove semantics.
+            // Start with one full period, then double the initialized prefix.
+            // Each source ends at or before its destination, including the tail.
+            std::memcpy(dst + op, dst + match_pos, offset);
+            for (size_t done = offset; done < match_len;) {
+                const size_t n = std::min(done, match_len - done);
+                std::memcpy(dst + op + done, dst + op, n);
+                done += n;
+            }
         } else {
             for (size_t k = 0; k < match_len; ++k) dst[op + k] = dst[match_pos + k];
         }
@@ -214,13 +226,11 @@ inline bool encode(const std::string& api,const std::string& jar,const std::stri
     result+=digest(result.data(),result.size(),payload.data(),payload.size());
     result+=payload;out.swap(result);return true;
 }
-// Encode as J2S6 v2 (LZ4 block) when it shrinks the payload; otherwise fall back to J2S6 v1.
-inline bool encode_v2(const std::string& api,const std::string& jar,const char* payload,size_t payload_bytes,
-                      std::string& out,std::string& error) {
-    error.clear();
-    if(!fingerprint(api)||!fingerprint(jar)){error="identity";return false;}
-    if(!payload||payload_bytes<4||std::memcmp(payload,"J2S5",4)!=0){error="payload_format";return false;}
-    if(payload_bytes>limit-header_size){error="size";return false;}
+namespace lz4_detail {
+// Validated payload only. A failed attempt leaves out untouched, so each
+// caller can seal the uncompressed bytes exactly once in its own buffer.
+inline bool try_frame(const std::string& api,const std::string& jar,const char* payload,
+                      size_t payload_bytes,std::string& out) {
     if(payload_bytes>=64){
         std::string comp;
         comp.reserve(header_size + 4 + std::min(payload_bytes / 2 + 1024, payload_bytes));
@@ -245,7 +255,25 @@ inline bool encode_v2(const std::string& api,const std::string& jar,const char* 
             return true;
         }
     }
-    return encode(api, jar, std::string(payload, payload_bytes), out, error);
+    return false;
+}
+} // namespace lz4_detail
+// Encode as J2S6 v2 (LZ4 block) when it shrinks the payload; otherwise fall back to J2S6 v1.
+inline bool encode_v2(const std::string& api,const std::string& jar,const char* payload,size_t payload_bytes,
+                      std::string& out,std::string& error) {
+    error.clear();
+    if(!fingerprint(api)||!fingerprint(jar)){error="identity";return false;}
+    if(!payload||payload_bytes<4||std::memcmp(payload,"J2S5",4)!=0){error="payload_format";return false;}
+    if(payload_bytes>limit-header_size){error="size";return false;}
+    if(lz4_detail::try_frame(api, jar, payload, payload_bytes, out)) return true;
+    // Defer swapping in case payload points into out.
+    std::string raw;
+    raw.reserve(header_size + payload_bytes);
+    raw.resize(header_size);
+    raw.append(payload, payload_bytes);
+    if(!encode_in_place(api, jar, raw, error)) return false;
+    out.swap(raw);
+    return true;
 }
 inline bool encode_in_place_v2(const std::string& api,const std::string& jar,
                                std::string& buffer,std::string& error) {
@@ -254,19 +282,14 @@ inline bool encode_in_place_v2(const std::string& api,const std::string& jar,
     if(buffer.size()<header_size+4||buffer.compare(header_size,4,"J2S5")){error="payload_format";return false;}
     const size_t payload_bytes = buffer.size() - header_size;
     if(payload_bytes>limit-header_size){error="size";return false;}
-    if(payload_bytes>=64){
-        std::string comp;
-        if(encode_v2(api, jar, buffer.data() + header_size, payload_bytes, comp, error)){
-            if(comp.size() < buffer.size()){
-                buffer.swap(comp);
-                return true;
-            }
-        }
-    }
+    if(lz4_detail::try_frame(api, jar, buffer.data() + header_size, payload_bytes, buffer))
+        return true;
     return encode_in_place(api, jar, buffer, error);
 }
+// Optional caller-owned workspace for direct VM parsing. It must outlive out,
+// just like in for a borrowed v1 payload. The string-owning API is unchanged.
 inline bool decode_view(const std::string& in,const std::vector<std::string>& known,
-                        RecordView& out,std::string& error) {
+                        RecordView& out,std::string& error,std::unique_ptr<char[]>* workspace=nullptr) {
     out=RecordView{};error.clear();
     auto reject=[&](const char* reason){error=reason;return false;};
     if(in.size()<4||in.size()>limit)return reject("size");
@@ -291,16 +314,25 @@ inline bool decode_view(const std::string& in,const std::vector<std::string>& kn
         const uint8_t* body = reinterpret_cast<const uint8_t*>(in.data() + header_size);
         const uint32_t raw_size = lz4_detail::read32_le(body);
         if(raw_size<4||size_t(raw_size)>limit-header_size)return reject("size");
-        std::string raw(size_t(raw_size), '\0');
+        std::string raw;
+        std::unique_ptr<char[]> scratch;
+        if (workspace) {
+            // All bytes are initialized by successful decompression. Do not
+            // clear the entire output first or abort for a failed scratch alloc.
+            scratch.reset(new (std::nothrow) char[raw_size]);
+            if (!scratch) return reject("memory");
+        } else raw.resize(raw_size);
+        char* dst = workspace ? scratch.get() : &raw[0];
         if(!lz4_detail::decompress_block(body + 4, size_t(bytes) - 4,
-                                         reinterpret_cast<uint8_t*>(&raw[0]), size_t(raw_size)))
+                                         reinterpret_cast<uint8_t*>(dst), size_t(raw_size)))
             return reject("payload_format");
-        if(raw.compare(0,4,"J2S5"))return reject("payload_format");
+        if(std::memcmp(dst,"J2S5",4))return reject("payload_format");
         out.version=2;
         out.api=api;out.jar=jar;
-        out.owned_payload.swap(raw);
-        out.payload=out.owned_payload.data();
-        out.payload_size=out.owned_payload.size();
+        if (workspace) workspace->swap(scratch);
+        else out.owned_payload.swap(raw);
+        out.payload=workspace ? workspace->get() : out.owned_payload.data();
+        out.payload_size=raw_size;
         return true;
     }
     out.version=1;

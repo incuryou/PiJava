@@ -1,5 +1,7 @@
 #pragma once
 #include "menu_actions.h"
+#include "host_menu_motion.h"
+#include "host_dialog_icons.h"
 #include <chrono>
 #include "presentation/filters.h"
 #include "presentation/viewport.h"
@@ -10,6 +12,7 @@
 #include <cstdint>
 #include <cmath>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <utility>
@@ -126,7 +129,7 @@ using ClipText = std::function<void(int origin_x, int y, const std::string& text
                                     uint32_t packed, int pixelHeight,
                                     int clip_left, int clip_right)>;
 
-inline uint32_t color(uint32_t rgb) {
+inline constexpr uint32_t color(uint32_t rgb) {
     return 0xff000000u | ((rgb & 0xffu) << 16) | (rgb & 0xff00u) |
            ((rgb >> 16) & 0xffu);
 }
@@ -144,6 +147,77 @@ inline void rect(uint32_t* frame, size_t pitch, int x, int y, int w, int h,
     for (int row = top; row < clipped_bottom; ++row) {
         uint32_t* begin = frame + size_t(row) * pitch + size_t(left);
         std::fill(begin, begin + (clipped_right - left), packed);
+    }
+}
+
+inline void blend(uint32_t& dst,uint32_t src,unsigned alpha) {
+    if(alpha>=255u){dst=src|0xff000000u;return;}
+    if(!alpha){dst|=0xff000000u;return;}
+    const unsigned inv=255u-alpha;
+    const unsigned r=(((src&255u)*alpha+(dst&255u)*inv+128u)*257u)>>16;
+    const unsigned g=((((src>>8)&255u)*alpha+((dst>>8)&255u)*inv+128u)*257u)>>16;
+    const unsigned b=((((src>>16)&255u)*alpha+((dst>>16)&255u)*inv+128u)*257u)>>16;
+    dst=0xff000000u|r|(g<<8)|(b<<16);
+}
+inline void rounded(uint32_t* f,size_t pitch,int x,int y,int w,int h,int r,uint32_t color) {
+    if(!f||pitch<size_t(width)||w<=0||h<=0)return;
+    const int x0=std::max(0,x),x1=std::min(width,x+w);
+    const int y0=std::max(0,y),y1=std::min(height,y+h);
+    if(x0>=x1||y0>=y1)return;
+    const uint32_t opaque=color|0xff000000u;
+    const float r_in=std::max(0.f,float(r)-0.51f),r_out=float(r)+0.51f;
+    const float r_in_sq=r_in*r_in,r_out_sq=r_out*r_out;
+    if(r>=0&&r*2<=w&&r*2<=h) {
+        const int mid_y0=std::min(y1,std::max(y0,y+r));
+        const int mid_y1=std::max(mid_y0,std::min(y1,y+h-r));
+        const int mid_x0=std::min(x1,std::max(x0,x+r));
+        const int mid_x1=std::max(mid_x0,std::min(x1,x+w-r));
+        for(int yy=mid_y0;yy<mid_y1;++yy) {
+            uint32_t* row=f+size_t(yy)*pitch;
+            std::fill(row+size_t(x0),row+size_t(x1),opaque);
+        }
+        const auto paint_band_row=[&](int yy) {
+            const float dy=std::max(float(y+r)-yy-.5f,std::max(0.f,yy+.5f-float(y+h-r)));
+            const float dy2=dy*dy;
+            uint32_t* row=f+size_t(yy)*pitch;
+            if(mid_x0<mid_x1) {
+                if(dy<=r_in)std::fill(row+size_t(mid_x0),row+size_t(mid_x1),opaque);
+                else {
+                    const unsigned a=unsigned(std::max(0.f,std::min(1.f,float(r)+.5f-dy))*255.f+.5f);
+                    for(int xx=mid_x0;xx<mid_x1;++xx)blend(row[size_t(xx)],opaque,a);
+                }
+            }
+            const auto corner_span=[&](int sx,int ex) {
+                for(int xx=sx;xx<ex;++xx) {
+                    const float dx=std::max(float(x+r)-xx-.5f,std::max(0.f,xx+.5f-float(x+w-r)));
+                    const float d2=dx*dx+dy2;
+                    if(d2<=r_in_sq)row[size_t(xx)]=opaque;
+                    else if(d2<r_out_sq) {
+                        const float coverage=std::max(0.f,std::min(1.f,float(r)+.5f-std::sqrt(d2)));
+                        blend(row[size_t(xx)],opaque,unsigned(coverage*255.f+.5f));
+                    } else row[size_t(xx)]|=0xff000000u;
+                }
+            };
+            corner_span(x0,mid_x0);
+            corner_span(mid_x1,x1);
+        };
+        for(int yy=y0;yy<mid_y0;++yy)paint_band_row(yy);
+        for(int yy=mid_y1;yy<y1;++yy)paint_band_row(yy);
+        return;
+    }
+    for(int yy=y0;yy<y1;++yy) {
+        const float dy=std::max(float(y+r)-yy-.5f,std::max(0.f,yy+.5f-float(y+h-r)));
+        const float dy2=dy*dy;
+        uint32_t* row=f+size_t(yy)*pitch;
+        for(int xx=x0;xx<x1;++xx) {
+            const float dx=std::max(float(x+r)-xx-.5f,std::max(0.f,xx+.5f-float(x+w-r)));
+            const float d2=dx*dx+dy2;
+            if(d2<=r_in_sq)row[size_t(xx)]=opaque;
+            else if(d2<r_out_sq) {
+                const float coverage=std::max(0.f,std::min(1.f,float(r)+.5f-std::sqrt(d2)));
+                blend(row[size_t(xx)],opaque,unsigned(coverage*255.f+.5f));
+            } else row[size_t(xx)]|=0xff000000u;
+        }
     }
 }
 
@@ -177,6 +251,46 @@ inline int text_advance(const std::string& text, int size) {
         i += size_t(step);
     }
     return width;
+}
+
+inline constexpr uint32_t action_red = color(0xbe2031);
+inline constexpr uint32_t action_ink = color(0x252a2c);
+inline constexpr int action_height = 44;
+inline constexpr int action_icon_size = 24;
+inline constexpr int action_label_px = 20;
+inline constexpr int action_gap = 8;
+inline constexpr int action_padding = 12;
+
+inline int action_width(const std::string& label) {
+    return 2 * action_padding + action_icon_size + action_gap + text_advance(label, action_label_px);
+}
+
+// Center the circle and caption as a group, with both inks centered vertically.
+inline void action_button(uint32_t* frame, size_t pitch, int x, int y, int w,
+                          char key, const std::string& label, bool emphasized,
+                          const Text& text, const CenteredText& centered) {
+    const auto white = color(0xffffff);
+    const auto key_ink = emphasized ? action_red : action_ink;
+    const auto label_ink = emphasized ? white : action_ink;
+    const int label_width = std::min(text_advance(label, action_label_px),
+                                     w - 2 * action_padding - action_icon_size - action_gap);
+    const int left = x + (w - action_icon_size - action_gap - label_width) / 2;
+    const int cy = y + action_height / 2;
+    const int radius = action_icon_size / 2;
+    const int label_left = left + action_icon_size + action_gap;
+    if (emphasized) rounded(frame, pitch, x, y, w, action_height, 8, action_red);
+    rounded(frame, pitch, left, cy - radius, action_icon_size, action_icon_size, radius,
+            emphasized ? white : color(0x4d575c));
+    if (!emphasized) rounded(frame, pitch, left + 1, cy - radius + 1,
+                             action_icon_size - 2, action_icon_size - 2, radius - 1, white);
+    const std::string glyph(1, key);
+    if (centered) {
+        centered(left + radius, cy, glyph, key_ink, 15, 19);
+        centered(label_left + label_width / 2, cy, label, label_ink, action_label_px, label_width + 4);
+    } else if (text) {
+        text(left + radius - 4, cy - 8, glyph, key_ink, 15, 19);
+        text(label_left, cy - action_label_px / 2, label, label_ink, action_label_px, label_width + 2);
+    }
 }
 
 struct LibraryHeader {
@@ -327,6 +441,166 @@ inline void game_icon(uint32_t* frame,size_t pitch,int x,int y,const game_icons:
     }
 }
 
+namespace dialog {
+inline constexpr auto ink = color(0x252a2c);
+inline constexpr auto muted = color(0x595f63);
+inline constexpr auto line = color(0xd9dddc);
+inline constexpr auto focus = color(0xf9e7e8);
+inline constexpr auto rail = color(0xd91526);
+inline constexpr auto selected_ink = color(0x9e2632);
+inline constexpr auto card_background = color(0xf7f4f1);
+
+struct Game {
+    std::string label, details;
+    game_icons::Ptr icon;
+};
+
+enum class Glyph { Search, Rename, Transfer, Trash, Save, Run, Game, Library, Warning };
+
+inline std::string file_name(const std::string& path) {
+    const auto separator = path.find_last_of("/\\");
+    return separator == std::string::npos ? path : path.substr(separator + 1);
+}
+
+inline size_t title_break(const std::string& label, int px, int limit) {
+    size_t end = 0;
+    int advance = 0;
+    while (end < label.size()) {
+        const int glyph = static_cast<unsigned char>(label[end]) < 128 ? px / 2 : px;
+        if (advance + glyph > limit) break;
+        advance += glyph;
+        do { ++end; } while (end < label.size() && (static_cast<unsigned char>(label[end]) & 0xc0) == 0x80);
+    }
+    return end;
+}
+
+inline std::string fit_title(const std::string& label, int px, int limit) {
+    if (text_advance(label, px) <= limit) return label;
+    return label.substr(0, title_break(label, px, limit - px)) + "…";
+}
+
+struct Panel {
+    uint32_t* frame;
+    size_t pitch;
+    const Text& text;
+    const CenteredText& centered;
+
+    void caption(int x, int y, const std::string& label, int px, int limit, uint32_t tint = ink) const {
+        if (text) text(x, y, label, tint, px, limit);
+    }
+    void shade(int x, int y, int w, int h) const {
+        for (int row = y; row < y + h; ++row)
+            for (int col = x; col < x + w; ++col)
+                blend(frame[size_t(row) * pitch + col], color(0x242729), 143);
+    }
+    void begin(const char* title, bool mark_title = true) const {
+        // Skip the interior that the opaque panel will immediately cover.
+        shade(0, 0, width, 61);
+        shade(0, 61, 91, 563);
+        shade(1189, 61, width - 1189, 563);
+        // Hide the launcher's inactive shortcuts behind the dialog footer.
+        rect(frame, pitch, 0, 624, width, height - 624, color(0x7f8181));
+        rounded(frame, pitch, 78, 48, 1124, 620, 14, color(0xffffff));
+        if (mark_title) rounded(frame, pitch, 111, 83, 6, 35, 2, rail);
+        caption(mark_title ? 136 : 111, 81, title, 34, 1008);
+        rect(frame, pitch, 110, 146, 1060, 1, line);
+        rect(frame, pitch, 110, 588, 1060, 1, line);
+    }
+    void stroke(int x, int y, std::initializer_list<std::pair<int, int>> points, uint32_t tint) const {
+        auto it = points.begin();
+        auto last = *it++;
+        for (; it != points.end(); last = *it++) {
+            const int dx = it->first - last.first, dy = it->second - last.second;
+            const int steps = std::max(1, std::max(std::abs(dx), std::abs(dy)));
+            for (int step = 0; step <= steps; ++step)
+                rect(frame, pitch, x + last.first + dx * step / steps,
+                     y + last.second + dy * step / steps, 2, 2, tint);
+        }
+    }
+    void glyph(int x, int y, Glyph symbol, uint32_t tint) const {
+        constexpr int size = host_dialog_icons::size;
+        const auto& mask = host_dialog_icons::alpha[static_cast<int>(symbol)];
+        for (int row = std::max(0, -y); row < std::min(size, height - y); ++row) {
+            for (int col = std::max(0, -x); col < std::min(size, width - x); ++col) {
+                const unsigned alpha = mask[row][col];
+                if (alpha) blend(frame[size_t(y + row) * pitch + x + col], tint, alpha);
+            }
+        }
+    }
+    void highlight(int y, int h, bool mark_row = true) const {
+        rounded(frame, pitch, 118, y, 644, h, 7, focus);
+        if (mark_row) rounded(frame, pitch, 119, y + 7, 5, h - 14, 2, rail);
+    }
+    void right_card(const char* section, Glyph symbol, const Game& game,
+                    const std::string& heading, std::initializer_list<std::string> notes) const {
+        rounded(frame, pitch, 797, 172, 368, 370, 12, color(0xe2ddda));
+        rounded(frame, pitch, 798, 173, 366, 368, 11, card_background);
+        glyph(822, 194, symbol, color(0x8a5a4e));
+        caption(857, 195, section, 20, 280, color(0x705149));
+        rounded(frame, pitch, 822, 244, 60, 60, 6, color(0xebe7e2));
+        game_icon(frame, pitch, 832, 254, game.icon);
+        const auto name = game.label.empty() ? "未选择游戏" : game.label;
+        const auto split = title_break(name, 23, 241);
+        if (split == name.size()) caption(900, 252, name, 23, 241);
+        else {
+            caption(900, 239, name.substr(0, split), 23, 241);
+            caption(900, 264, fit_title(name.substr(split), 20, 241), 20, 241);
+        }
+        if (!game.details.empty()) caption(900, 291, fit_title(game.details, 16, 241), 16, 241, muted);
+        rect(frame, pitch, 821, 332, 318, 1, color(0xdcd7d1));
+        caption(822, 356, heading, 22, 318);
+        int y = 398;
+        for (const auto& note : notes) {
+            caption(822, y, fit_title(note, 17, 318), 17, 318, muted);
+            y += 28;
+        }
+    }
+    void footer(const std::string& confirm, const std::string& back, bool page = false) const {
+        if (page) caption(119, 617, "L / R 翻页", 18, 120, muted);
+        int end = 1164;
+        if (!confirm.empty()) {
+            const int w = action_width(confirm);
+            end -= w;
+            action_button(frame, pitch, end, 606, w, 'A', confirm, true, text, centered);
+            end -= 12;
+        }
+        if (!back.empty()) {
+            const int w = action_width(back);
+            action_button(frame, pitch, end - w, 606, w, 'B', back, false, text, centered);
+        }
+    }
+};
+}  // namespace dialog
+
+
+// Optional, owned by the retained plain-menu canvas only. Call invalidate()
+// after ANY other writer (including selection/marquee patches), or a font /
+// callback change. Never pass this to rotating software framebuffers. Compare
+// visible input values, not table addresses, revision guesses or hashes.
+struct VisiblePage {
+    struct Row {
+        std::string title, duration, recent;
+        game_icons::Ptr icon;
+        bool saved=false, favorite=false, overflow=false;
+    };
+    std::array<Row,visible_rows> rows{};
+    const uint32_t* target=nullptr;
+    size_t pitch=0, count=0;
+    int sel=-1, favorites=0, total=0;
+    bool tab=false, search=false, selected_favorite=false;
+    Settings settings{};
+    std::string speed, order, bottom;
+    int bottom_kind=-1;
+    bool bottom_overflow=false, scrolling=false;
+    int highlight_y=0;
+    uint16_t y0=0,y1=0;
+    void invalidate() { target=nullptr; y0=y1=0; }
+    void dirty(int y,int end) {
+        y0=uint16_t(y1 ? std::min<int>(y0,y) : y);
+        y1=uint16_t(std::max<int>(y1,end));
+    }
+};
+
 inline void render_menu(uint32_t* frame, size_t pitch,
                         const std::vector<std::string>& labels, int sel,
                         Focus focus, const Settings& settings,
@@ -351,9 +625,10 @@ inline void render_menu(uint32_t* frame, size_t pitch,
                         const Text& history_text = {},
                         const std::function<int(const std::string&,int)>& history_advance = {},
                         const std::string& order_label = "默认",
-                        const ClipText& clip_text = {}) {
+                        const ClipText& clip_text = {},
+                        VisiblePage* page = nullptr) {
     if (scrolling) *scrolling = false;
-    if (!frame || pitch < size_t(width)) return;
+    if (!frame || pitch < size_t(width)) { if (page) page->invalidate(); return; }
     const uint32_t background = color(0xf3f3f3);
     const uint32_t selected = color(0xf4dddd);
     const uint32_t foreground = color(0x262626);
@@ -361,9 +636,61 @@ inline void render_menu(uint32_t* frame, size_t pitch,
     const uint32_t line_color = color(0xd5d5d5);
     const uint32_t accent = color(0xd91526);
     const uint32_t on_accent = color(0xffffff);
+    const size_t count = labels.size();
+    const size_t selected_index = count == 0 ? 0 :
+        std::min<size_t>(sel < 0 ? 0 : size_t(sel), count - 1);
+    const size_t first = (selected_index / visible_rows) * visible_rows;
+    const int favorite_total=favorite_count>=0?favorite_count:favorites_tab?int(labels.size()):int(std::count_if(favorites.begin(),favorites.end(),[](uint8_t v){return v!=0;}));
+    const int all_total=total_count>=0?total_count:int(labels.size());
+    const bool selected_favorite=!labels.empty()&&sel>=0&&size_t(sel)<labels.size()&&
+        (favorites_tab||(size_t(sel)<favorites.size()&&favorites[size_t(sel)]));
+    const int selected_y=91+int(selected_index-first)*50;
+    const int delta=focus==Focus::Games?host_menu_motion::offset(host_menu_motion::Lane::Library):0;
+    const int last_y=count?91+50*int(std::min<size_t>(count-first,visible_rows)-1):91;
+    const int highlight_y=selected_y+std::clamp(delta,91-selected_y,last_y-selected_y);
+    bool reuse=false, paint_bottom=true;
+    int previous_y=highlight_y;
+    if (page) {
+        // Keep a bounded ten-row snapshot. Unexpectedly long strings take
+        // the ordinary path rather than retaining potentially large buffers.
+        bool eligible = focus==Focus::Games && sel>=0 && size_t(sel)<count && scrolling &&
+                        text && clip_text && speed_label.size()<=128 && order_label.size()<=128;
+        const auto& bottom = !status.empty() || !count ? status :
+            selected_index<details.size() && !details[selected_index].empty() ?
+            details[selected_index] : labels[selected_index];
+        for(size_t i=first;eligible && i<count && i<first+visible_rows;++i)
+            eligible=labels[i].size()<=2048 && (i>=history.size() ||
+                (history[i].duration.size()<=64 && history[i].recent.size()<=64));
+        if (!eligible || bottom.size()>2048) { page->invalidate(); page=nullptr; }
+        else {
+            const auto& old=page->settings;
+            reuse=page->target==frame && page->pitch==pitch && page->count==count &&
+                page->sel/visible_rows==sel/visible_rows &&
+                page->favorites==favorite_total && page->total==all_total &&
+                page->tab==favorites_tab && page->search==!search_query.empty() &&
+                page->selected_favorite==selected_favorite &&
+                old.bezel==settings.bezel && old.filter==settings.filter &&
+                old.rotation==settings.rotation && old.show_fps==settings.show_fps &&
+                old.default_speed==settings.default_speed && page->speed==speed_label &&
+                page->order==order_label && !(page->scrolling && scroll_ms>=scroll_pause_ms);
+            if (reuse) previous_y=page->highlight_y;
+            page->highlight_y=highlight_y;
+            page->invalidate();
+            page->pitch=pitch; page->count=count; page->sel=sel;
+            page->favorites=favorite_total; page->total=all_total;
+            page->tab=favorites_tab; page->search=!search_query.empty();
+            page->selected_favorite=selected_favorite; page->settings=settings;
+            page->speed=speed_label; page->order=order_label;
+            const int kind=status.empty()?0:status_error?1:status_neutral?2:3;
+            paint_bottom=!reuse || kind!=page->bottom_kind || bottom!=page->bottom;
+            page->bottom_kind=kind; page->bottom=bottom;
+        }
+    }
     const int64_t clear_started=g_compose_split_on?compose_now_us():0;
-    rect(frame, pitch, 0, 0, width, height, background);
-    rect(frame, pitch, 0, 0, width, 6, accent);
+    if (!reuse) {
+        rect(frame, pitch, 0, 0, width, height, background);
+        rect(frame, pitch, 0, 0, width, 6, accent);
+    }
     if(g_compose_split_on)g_compose_split.clear_us+=compose_now_us()-clear_started;
     const auto label = [&](int x, int y, const std::string& s, uint32_t c,
                            int px, int max_width) {
@@ -507,12 +834,11 @@ inline void render_menu(uint32_t* frame, size_t pitch,
     };
 
     constexpr int header_center_y=57;
-    const int favorite_total=favorite_count>=0?favorite_count:favorites_tab?int(labels.size()):int(std::count_if(favorites.begin(),favorites.end(),[](uint8_t v){return v!=0;}));
-    const int all_total=total_count>=0?total_count:int(labels.size());
     const auto header=library_header_layout(favorite_total,all_total,advance);
     const auto& tabs=header.tabs;
     const int tab_x[]={62,270};
     const int tab_px=header.tab_px;
+    if (!reuse) {
     // L3-style tabs: a red vertical marker, no selected-card background.
     rect(frame,pitch,favorites_tab?45:253,43,5,28,accent);
     for(int tab=0;tab<2;++tab){const auto ink=(favorites_tab==(tab==0))?foreground:secondary;
@@ -523,8 +849,6 @@ inline void render_menu(uint32_t* frame, size_t pitch,
     switch_key(y_left+kSwitchButtonN/2,header_center_y,'Y');
     if(centered)centered(y_caption_x+measure("切换",18)/2,header_center_y,"切换",secondary,18,86);
     else label(y_caption_x,48,"切换",secondary,18,86);
-    const bool selected_favorite=!labels.empty()&&sel>=0&&size_t(sel)<labels.size()&&
-        (favorites_tab||(size_t(sel)<favorites.size()&&favorites[size_t(sel)]));
     const std::string favorite_action=selected_favorite?"取消收藏":"收藏游戏";
     switch_key(header.minus_left+kSwitchButtonN/2,header_center_y,'-');
     if(centered)centered(header.minus_caption_x+measure(favorite_action,18)/2,header_center_y,favorite_action,secondary,18,110);
@@ -534,11 +858,8 @@ inline void render_menu(uint32_t* frame, size_t pitch,
     else label(1151,header_center_y-9,"更多设置",secondary,18,95);
     label(920,header_center_y-11,"全局默认设置",foreground,22,182);
     rect(frame, pitch, 892, 91, 1, 524, line_color);
+    }
 
-    const size_t count = labels.size();
-    const size_t selected_index = count == 0 ? 0 :
-        std::min<size_t>(sel < 0 ? 0 : size_t(sel), count - 1);
-    const size_t first = (selected_index / visible_rows) * visible_rows;
     // Reuse this full-library header's font size for favorites and search too.
     // The trusted menu font has zero left ink bearing for 收. Match the same
     // integer-centered origin as draw_centered (including its half-pixel round).
@@ -563,20 +884,60 @@ inline void render_menu(uint32_t* frame, size_t pitch,
         label(82, 131, !search_query.empty()?"未找到游戏":favorites_tab?"暂无收藏":"暂无游戏", secondary, 24, 754);
         label(82, 178, !search_query.empty()?"请尝试其他名称":favorites_tab?"可在全部游戏中按 - 收藏游戏":"请将 JAR 游戏放入 /switch/j2me/games/", secondary, 20, 754);
     } else {
+        // Draw the moving pill behind BOTH rows (including translucent
+        // icons). Clearing only 46px rows would leave a trail in the 4px
+        // gaps. Include the old position even on the final zero-offset tick.
+        const bool sweep=highlight_y!=selected_y || previous_y!=highlight_y;
+        const int first_y=91+((std::min(previous_y,highlight_y)-91)/50)*50;
+        const int end_y=91+((std::max(previous_y,highlight_y)-91+49)/50)*50+46;
+        const auto paint_highlight=[&](int y,int number_width) {
+            if (focus == Focus::Games) rounded(highlight_x, y, highlight_w, 46, 12.0f, selected);
+            const int marker_x=row_marker_x(columns.number_right,number_width,char_gap);
+            rounded(marker_x, y + 19, row_marker_size, row_marker_size, 4.0f, focus == Focus::Games ? accent : secondary);
+        };
+        if (sweep) {
+            if (reuse) {
+                rect(frame,pitch,0,first_y,892,end_y-first_y,background);
+                page->dirty(first_y,end_y);
+            }
+            // At 9/10, 99/100, ... moving a target-width marker straight
+            // past a wider neighbour could cross its digits. Interpolate x
+            // only in the gap between the two number labels.
+            const int row=(highlight_y-91)/50;
+            const auto width_at=[&](int n) {
+                return std::max(1,number_extent(std::to_string(first+size_t(n)+1)+"."));
+            };
+            int number_width=width_at(row);
+            const int t=std::clamp((highlight_y-91)%50-18,0,14);
+            if(t) number_width=(number_width*(14-t)+width_at(row+1)*t+7)/14;
+            paint_highlight(highlight_y,number_width);
+        }
         for (int row = 0; row < visible_rows && first + size_t(row) < count; ++row) {
             const size_t index = first + size_t(row);
             const int y = 91 + row * 50;
+            const bool swept=sweep && y>=first_y && y<end_y;
+            const bool mark = index < saved.size() && saved[index];
+            const bool favorite = !favorites_tab && index < favorites.size() && favorites[index];
+            const auto picture=icon?icon(index):game_icons::Ptr{};
+            static const playtime_display::Info empty_info{};
+            const auto& info=index<history.size()?history[index]:empty_info;
+            if (page) {
+                auto& r=page->rows[size_t(row)];
+                if (reuse && !swept && r.saved==mark && r.favorite==favorite && r.icon==picture &&
+                    r.title==labels[index] && r.duration==info.duration && r.recent==info.recent) {
+                    *scrolling |= r.overflow;
+                    continue;
+                }
+                r.saved=mark; r.favorite=favorite; r.icon=picture;
+                r.title=labels[index]; r.duration=info.duration; r.recent=info.recent;
+                if (reuse && !swept) {
+                    rect(frame,pitch,0,y,892,46,background);
+                    page->dirty(y,y+46);
+                }
+            }
             const std::string number=std::to_string(index+1)+".";
             const int number_width=std::max(1,number_extent(number));
-            if (index == selected_index) {
-                if (focus == Focus::Games) rounded(highlight_x, y, highlight_w, 46, 12.0f, selected);
-                // Marker is always drawn on the selected row (appearance and
-                // meaning unchanged). Its x tracks this row's number width,
-                // one real character gap to the left, and is never omitted.
-                const int marker_x=row_marker_x(columns.number_right,number_width,char_gap);
-                rounded(marker_x, y + 19, row_marker_size, row_marker_size, 4.0f, focus == Focus::Games ? accent : secondary);
-            }
-            const playtime_display::Info info=index<history.size()?history[index]:playtime_display::Info{};
+            if (!sweep && index==selected_index) paint_highlight(y,number_width);
             const auto history_width=[&](const std::string& s){return history_advance?history_advance(s,14):measure(s,14);};
             const auto history_label=[&](int x,int yy,const std::string& s,int w){
                 if(history_text)history_text(x,yy,s,secondary,14,w);
@@ -597,21 +958,21 @@ inline void render_menu(uint32_t* frame, size_t pitch,
             int tx=758-tw/2;for(const auto& p:pieces){tx+=p.second;const int w=history_width(p.first);history_label(tx,y+3,p.first,w);tx+=w;}
             history_label(758-rw/2,y+25,recent,rw);
             if(g_compose_split_on)g_compose_split.oblique_us+=compose_now_us()-oblique_started;
-            const bool mark = index < saved.size() && saved[index];
-            const bool favorite = !favorites_tab && index < favorites.size() && favorites[index];
             constexpr int badge = 28, gap = 8, star = 24;
             const int64_t rows_started=g_compose_split_on?compose_now_us():0;
             label(columns.number_right-number_width,y+11,number,foreground,24,number_width);
             if(g_compose_split_on)g_compose_split.rows_us+=compose_now_us()-rows_started;
             const int64_t icons_started=g_compose_split_on?compose_now_us():0;
-            game_icon(frame,pitch,columns.icon_x,y+(46-game_icons::side)/2,icon?icon(index):game_icons::Ptr{});
+            game_icon(frame,pitch,columns.icon_x,y+(46-game_icons::side)/2,picture);
             if(g_compose_split_on)g_compose_split.icons_us+=compose_now_us()-icons_started;
             const int name_x=columns.title_x;
             const int name_limit=std::max(1,648-name_x-(mark?badge+gap:0)-(favorite?star+gap:0));
             const int64_t text_started=g_compose_split_on?compose_now_us():0;
             scrolled(name_x,y+11,labels[index],foreground,24,name_limit,true);
             if(g_compose_split_on)g_compose_split.text_us+=compose_now_us()-text_started;
-            int tail=name_x+std::min(measure(labels[index],24),name_limit)+gap;
+            const int name_width=measure(labels[index],24);
+            if (page) page->rows[size_t(row)].overflow=name_width>name_limit;
+            int tail=name_x+std::min(name_width,name_limit)+gap;
             if(favorite){favorite_star(frame,pitch,tail+star/2,y+23,star);tail+=star+gap;}
             if (mark) {
                 rounded(tail, y + 9, badge, 28, 8.0f, accent);
@@ -620,55 +981,58 @@ inline void render_menu(uint32_t* frame, size_t pitch,
         }
     }
 
-    const auto option = [&](int y, Focus option_focus, const std::string& name,
-                            const std::string& value, bool enabled, int max_width) {
-        if (focus == option_focus) {
-            const int top=y==97?91:y-11,bottom=y==537?615:y+76;
-            rounded(910,top+2,330,bottom-top-4,12.0f,selected);
+    if (!reuse) {
+        for(int y: {173,261,349,437,525}) rect(frame,pitch,920,y,310,1,line_color);
+        constexpr Focus options[]={Focus::Bezel,Focus::Filter,Focus::Rotation,Focus::Speed,Focus::Fps,Focus::Order};
+        constexpr int tops[]={93,176,264,352,440,528};
+        for(int i=0;i<6;++i) if (focus==options[i]) {
+            const int dy=host_menu_motion::offset(host_menu_motion::Lane::Options);
+            const int y=tops[i]+std::clamp(dy,93-tops[i],528-tops[i]);
+            const int h=y<176 ? 78+((y-93)*5+41)/83 :
+                        y>440 ? 83+((y-440)*2+44)/88 : 83;
+            rounded(910,y,330,h,12.0f,selected);
         }
-        label(920, y, name, secondary, 20, 310);
-        label(920, y + 37, value, enabled ? foreground : secondary, 24, max_width);
-    };
-    option(97, Focus::Bezel, "遮罩", bezel_name(settings.bezel), true, 272);
-    rect(frame, pitch, 920, 173, 310, 1, line_color);
-    option(185, Focus::Filter, "滤镜", display_filter::name(settings.filter), true, 272);
-    rect(frame, pitch, 920, 261, 310, 1, line_color);
-    option(273, Focus::Rotation, "画面旋转", rotation_name(settings.rotation), true, 272);
-    rect(frame, pitch, 920, 349, 310, 1, line_color);
-    option(361, Focus::Speed, "运行速度", speed_label.empty() ? "60帧" : speed_label, true, 120);
-    rect(frame, pitch, 920, 437, 310, 1, line_color);
-    option(449, Focus::Fps, "显示帧率", settings.show_fps ? "开启" : "关闭", true, 190);
-    {
+        const auto option = [&](int y, const std::string& name,
+                                const std::string& value, int max_width) {
+            label(920, y, name, secondary, 20, 310);
+            label(920, y + 37, value, foreground, 24, max_width);
+        };
+        option(97, "遮罩", bezel_name(settings.bezel), 272);
+        option(185, "滤镜", display_filter::name(settings.filter), 272);
+        option(273, "画面旋转", rotation_name(settings.rotation), 272);
+        option(361, "运行速度", speed_label.empty() ? "60帧" : speed_label, 120);
+        option(449, "显示帧率", settings.show_fps ? "开启" : "关闭", 190);
         rounded(1178, 485, 52, 30, 15.0f, settings.show_fps ? accent : secondary);
         rounded(settings.show_fps ? 1203 : 1182, 489, 22, 22, 11.0f, on_accent);
+        option(537,"列表顺序",order_label,272);
     }
-    rect(frame,pitch,920,525,310,1,line_color);
-    option(537,Focus::Order,"列表顺序",order_label,true,272);
+    if (reuse && paint_bottom) {
+        rect(frame,pitch,48,588,status_width+4,35,background);
+        page->dirty(588,623);
+    }
     // P8.11: no status -> the selected JAR's manifest name (details), else its label.
     // P8.11-r2: same right edge as the list text (82 + 754 = 836), left of the divider at 892.
     constexpr int detail_width = status_width;
-    if (!status.empty()) label(48, 593, status, color(status_error?0xc81e41:status_neutral?0x718094:0x208351), status_px, detail_width);
-    else if (count != 0)
-        scrolled(48, 593, selected_index < details.size() && !details[selected_index].empty()
-                              ? details[selected_index] : labels[selected_index], secondary, 20, detail_width);
-    rect(frame, pitch, 48, 624, 1184, 1, line_color);
-    // Match the approved preview: three compact hints, one confirm action.
-    // Keep the same footer in either pane; X/B remain optional shortcuts.
-    label(48, 660, "↑ ↓ 选择", secondary, 18, 90);
-    label(160, 660, "← → 游戏 / 选项", secondary, 18, 148);
-    label(326, 660, "L / R 翻页", secondary, 18, 148);
-    if(!search_query.empty()){
-        rounded(439,645,188,55,27.5f,accent);
-        switch_key(472,672,'B');
-        label(498,660,"清除搜索",on_accent,24,112);
+    if (paint_bottom) {
+        if (page) page->bottom_overflow=status.empty() && measure(page->bottom,20)>detail_width;
+        if (!status.empty()) label(48, 593, status, color(status_error?0xc81e41:status_neutral?0x718094:0x208351), status_px, detail_width);
+        else if (count != 0)
+            scrolled(48, 593, selected_index < details.size() && !details[selected_index].empty()
+                                  ? details[selected_index] : labels[selected_index], secondary, 20, detail_width);
+    } else *scrolling |= page->bottom_overflow;
+    if (page) {
+        page->scrolling=*scrolling;
+        // Once any marquee is moving the old offset cannot be retained.
+        if (!*scrolling || scroll_ms<scroll_pause_ms) page->target=frame;
     }
-
-    rounded(936, 645, 140, 55, 27.5f, accent);
-    switch_key(969, 672, 'X');
-    label(995, 660, "继续", on_accent, 24, 65);
-    rounded(1092, 645, 140, 55, 27.5f, accent);
-    switch_key(1125, 672, 'A');
-    label(1151, 660, "开始", on_accent, 24, 65);
+    if (reuse) return;
+    rect(frame, pitch, 48, 624, 1184, 1, line_color);
+    label(48, 660, "← → 游戏 / 选项", secondary, 18, 148);
+    label(214, 660, "L / R 翻页", secondary, 18, 148);
+    if (!search_query.empty())
+        action_button(frame, pitch, 439, 650, 154, 'B', "清除搜索", true, text, centered);
+    action_button(frame, pitch, 936, 650, 140, 'X', "继续", true, text, centered);
+    action_button(frame, pitch, 1092, 650, 140, 'A', "开始", true, text, centered);
 }
 
 // Fast retained-layer patch for main-menu marquee ticks: repaints ONLY
@@ -1029,28 +1393,47 @@ inline bool render_menu_selection_patch(uint32_t* frame, size_t pitch,
     return true;
 }
 
-inline void render_delete(uint32_t* frame,size_t pitch,const menu_actions::Deletion& deletion,
-                          const Text& text,const CenteredText& centered) {
-    if(!frame || pitch<size_t(width) || !deletion.open)return;
-    // Reuse the launcher's rounded cards and controller icons.
-    rect(frame,pitch,292,180,696,360,color(0xe4e9ee));
-    rect(frame,pitch,296,184,688,352,color(0xffffff));
-    const auto ink=color(0x26313e),muted=color(0x718094),red=color(0xc81e41);
-    if(text){
-        text(330,208,deletion.confirming?"确认删除":"游戏选项",ink,26,620);
-        text(330,250,deletion.label,muted,20,620);
-        if(deletion.confirming){
-            text(330,305,deletion.selection==0?"删除此游戏 JAR？":"删除此游戏的即时存档？",red,23,620);
-            text(330,350,deletion.selection==0?"游戏存档、映射和设置将保留。":"删除后将无法继续此即时存档。",muted,17,620);
-            text(330,383,"此操作无法撤销，请确认后执行。",muted,17,620);
-        }else{
-            for(int i=0;i<3;++i){
-                rect(frame,pitch,326,293+i*62,628,50,color(i==deletion.selection?0xffe7ed:0xf2f4f7));
-                text(344,306+i*62,i==0?"删除游戏":i==1?"删除即时存档":"继承存档",i==deletion.selection?red:ink,23,588);
-            }
+inline void render_delete(uint32_t* frame, size_t pitch, const menu_actions::Deletion& deletion,
+                          const Text& text, const CenteredText& centered,
+                          const dialog::Game& game = {}) {
+    if (!frame || pitch < size_t(width) || !deletion.open) return;
+    const dialog::Panel panel{frame, pitch, text, centered};
+    const auto& target = game.label.empty() ? dialog::Game{deletion.label, {}, {}} : game;
+    const bool instant = deletion.selection == 1;
+    using dialog::Glyph;
+    panel.begin(deletion.confirming ? (instant ? "删除即时存档" : "删除游戏") : "游戏选项");
+    if (!deletion.confirming) {
+        constexpr const char* options[] = {"删除游戏", "删除即时存档", "继承存档"};
+        const auto row_y = [](int row) { return 207 + row * 57; };
+        if (deletion.selection >= 0 && deletion.selection < 3)
+            panel.highlight(row_y(deletion.selection) + host_menu_motion::offset(host_menu_motion::Lane::Delete), 51);
+        for (int row = 0; row < 3; ++row) {
+            const int y = row_y(row);
+            panel.caption(185, y + 13, options[row], 22, 540, row == deletion.selection ? dialog::selected_ink : dialog::ink);
         }
-        text(330,479,"A 确认    B 返回",ink,18,620);
+        panel.right_card("当前游戏", Glyph::Game, target, "选择操作", {});
+        panel.footer("确认", "返回");
+        return;
     }
+
+    rounded(frame, pitch, 124, 185, 62, 62, 13, dialog::focus);
+    panel.glyph(143, 204, instant ? Glyph::Save : Glyph::Trash, dialog::selected_ink);
+    panel.caption(124, 270, instant ? "删除这份即时存档？" : "删除此游戏 JAR？", 31, 624);
+    panel.caption(124, 347, instant ? "确认后，X 将无法继续这份即时存档。"
+                                    : "将从 SD 卡删除这款游戏的 JAR 文件。", 21, 624, dialog::muted);
+    panel.caption(124, 384, instant ? "游戏内保存的进度会保留。"
+                                    : "游戏内存档、按键映射和设置会保留。", 21, 624, dialog::muted);
+    rect(frame, pitch, 124, 461, 617, 1, dialog::line);
+    panel.glyph(124, 485, Glyph::Warning, color(0x9a423b));
+    panel.caption(161, 487, "此操作无法撤销。", 18, 580, color(0x894038));
+    if (instant) {
+        panel.right_card("当前游戏", Glyph::Game, target, "删除对象",
+                         {"当前游戏的即时存档", "用于 X 继续游戏"});
+    } else {
+        panel.right_card("当前游戏", Glyph::Game, target, "删除对象",
+                         {dialog::file_name(deletion.path), "SD 卡中的游戏文件"});
+    }
+    panel.footer("确认删除", "取消");
 }
 
 inline void render_exit_sheet(uint32_t* frame, size_t pitch, const Text& text,

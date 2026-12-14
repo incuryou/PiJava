@@ -299,6 +299,15 @@ static const jitr::RuntimeLayout* jitr_init_layout() {
     ly.off_arr_length = off(sample.elems.length_ptr());
     ly.off_arr_kind = off(sample.elems.kind_ptr());
     ly.off_arr_content_ver = off(sample.elems.content_version_ptr());
+    // Inline aastore uses scaled unsigned A64 64-bit offsets; otherwise retain the helper.
+    if (sizeof(size_t) == 8 && sizeof(Obj) <= 32768) {
+        const auto version = off(sample.elems.reference_version_ptr());
+        const auto written = off(sample.elems.last_reference_write_ptr());
+        if (((version | written) & 7u) == 0) {
+            ly.off_arr_ref_ver = version;
+            ly.off_arr_last_ref_write = written;
+        }
+    }
     JitCastSite csample;
     ly.off_cast_stride = uint16_t(sizeof(JitCastSite));
     ly.off_cast_ok_cls = uint16_t(reinterpret_cast<uintptr_t>(&csample.ok_cls) - reinterpret_cast<uintptr_t>(&csample));
@@ -1471,6 +1480,7 @@ struct JitRegionEntry { int16_t entry_depth = -1; uint32_t hits = 0; uint8_t sta
         }
     }
     int overlap_owner = -1; uint32_t overlap_id = 0; bool overlap_bailed = false;
+    uint8_t short_skip = 0; // cooldown for unlinked invokestatic prefixes only
     uint32_t overlap_runs = 0, overlap_progress_id = 0; uint64_t overlap_ops = 0;
     bool writes = true;   // 0.2.114: region contains an op with effects outside the frame (int[] store / fillRect); set at install
     bool needs_monitors = false; // V1: true iff region contains IC_VECTOR_READ / IC_VECTOR_WRAP
@@ -1489,6 +1499,7 @@ struct JitRegionMethod { uint64_t epoch = 0; bool scanned = false; bool has_wait
 };
 struct JitRegionStats { uint64_t skip_marked = 0, full_skipped = 0, retired_invoke = 0, retired_short = 0, compiled = 0, rejected = 0, banned_wait = 0, entries = 0, ops = 0, zero = 0, bytes = 0, resident = 0;
     uint64_t overlap_deferred = 0, overlap_hits = 0, overlap_reopened = 0;
+    uint64_t short_fixed = 0, short_wait = 0, short_recheck = 0;
     uint64_t backedge_handoffs = 0; // Fast batches returning at eligible loop entries.
     uint64_t stale_id = 0, stale_exit = 0, stale_recompiles = 0;   // 0.2.113: caught stale / mismatched code events
     uint64_t stale_fatal = 0;   // 0.2.114: bad exits of regions with side effects (VM stopped, never re-run)
@@ -1632,6 +1643,36 @@ static void jitr_read_leaf_reset() {
     g_pending_read_leaf_compiles.clear();
 }
 
+// Generated frames have no C++ unwind metadata. Catch only our typed
+// signal at each helper entrance; the ordinary Bail ABI returns through
+// generated frames. Re-raise immediately on the C++ side, after restoring
+// call bookkeeping but BEFORE exit processing or replaying any guest op.
+#if defined(__cpp_exceptions)
+static thread_local bool g_jitr_pending_fatal=false;
+template<jitr::Helper F>
+static uint64_t jitr_safe(int32_t a,int32_t b,int32_t c) {
+    try {return F(a,b,c);}
+    catch(const VmFatal&){g_jitr_pending_fatal=true;return jitr::Bail;}
+}
+static inline void jitr_check_fatal(){
+    if(g_jitr_pending_fatal){g_jitr_pending_fatal=false;throw VmFatal{};}
+}
+#else
+template<jitr::Helper F> static constexpr jitr::Helper jitr_safe=F;
+static inline void jitr_check_fatal(){}
+#endif
+static jitr::Helpers jitr_vm_helpers(){
+    return {
+        jitr_safe<jitr_h_getfield>, jitr_safe<jitr_h_aload>, jitr_safe<jitr_h_alen>, jitr_safe<jitr_h_icget>, jitr_safe<jitr_h_icchk>, jitr_safe<jitr_h_cast>, jitr_safe<jitr_h_inst>, jitr_safe<jitr_h_icgfx>,
+        jitr_safe<jitr_h_iastore>, jitr_safe<jitr_h_getstatic>, jitr_safe<jitr_h_narrow_store<84>>, jitr_safe<jitr_h_narrow_store<85>>, jitr_safe<jitr_h_narrow_store<86>>,
+        jitr_safe<jitr_h_icreadleaf>, jitr_safe<jitr_h_icreadleaf_args>, jitr_safe<jitr_h_icvector_read>,
+        jitr_safe<jitr_h_putfield>, jitr_safe<jitr_h_int_scratch>, jitr_safe<jitr_h_static_leaf>, jitr_safe<jitr_h_static_gfx>, jitr_safe<jitr_h_icsetter>,
+        jitr_safe<jitr_h_fastore>, jitr_safe<jitr_h_m3g_native>,
+        jitr_safe<jitr_h_putstatic>, jitr_safe<jitr_h_aastore>, jitr_safe<jitr_h_static_readleaf>, jitr_safe<jitr_h_early_void_leaf>, jitr_safe<jitr_h_anewarray>, jitr_safe<jitr_h_icwriteleaf>, jitr_safe<jitr_h_newobj>,
+        &g_jitr_rt, jitr_init_layout(),
+        jitr_safe<jitr_h_method_jit>
+    };
+}
 static bool jitr_compile_read_leaf(Method* m) {
 #ifdef J2ME_P61_PROF
     (void)m; return false;
@@ -1731,16 +1772,7 @@ static bool jitr_compile_read_leaf(Method* m) {
     }
     g_jitr_rt.resver_clock = &resver::g_clock;
     g_jitr_rt.resver_array_content = &resver::g_stats.array_content;
-    const jitr::Helpers h{
-        jitr_h_getfield, jitr_h_aload, jitr_h_alen, jitr_h_icget, jitr_h_icchk, jitr_h_cast, jitr_h_inst, jitr_h_icgfx,
-        jitr_h_iastore, jitr_h_getstatic, jitr_h_narrow_store<84>, jitr_h_narrow_store<85>, jitr_h_narrow_store<86>,
-        jitr_h_icreadleaf, jitr_h_icreadleaf_args, jitr_h_icvector_read,
-        jitr_h_putfield, jitr_h_int_scratch, jitr_h_static_leaf, jitr_h_static_gfx, jitr_h_icsetter,
-        jitr_h_fastore, jitr_h_m3g_native,
-        jitr_h_putstatic, jitr_h_aastore, jitr_h_static_readleaf, jitr_h_early_void_leaf, jitr_h_anewarray, jitr_h_icwriteleaf, jitr_h_newobj,
-        &g_jitr_rt, jitr_init_layout(),
-        jitr_h_method_jit
-    };
+    const auto h=jitr_vm_helpers();
     const uint32_t code_id = jit236::next_install_id();
     auto bytes = jitr::emit_host(r, h, code_id);
     const size_t pages = (bytes.size() + 4095) & ~size_t(4095);
@@ -1900,6 +1932,7 @@ static bool execute_read_leaf_native(Method* m, const Value* args, int count, un
     g_jitr_rt.entry_target = prev_entry_target;
     g_jitr_rt.ic_budget = prev_ic_budget;
     g_jitr_rt.last_ic_ops = prev_last_ic_ops;
+    jitr_check_fatal();
     if (jitr::stale_result(rc)) {
         ++g_jit_region_stats.stale_id;
         jitstale_log("readleaf", "id_mismatch", m, 0, -1, 0, entry->exe.id, uint32_t(rc), "interpret_and_recompile_fresh_page");
@@ -1984,6 +2017,7 @@ static bool jitr_run_compiled_read_leaf_direct(Method* m, const int32_t* src_pai
     g_jitr_rt.entry_target = prev_entry_target;
     g_jitr_rt.ic_budget = prev_ic_budget;
     g_jitr_rt.last_ic_ops = prev_last_ic_ops;
+    jitr_check_fatal();
     if (jitr::stale_result(rc)) {
         ++g_jit_region_stats.stale_id;
         jitstale_log("readleaf", "id_mismatch", m, 0, -1, 0, entry->exe.id, uint32_t(rc), "interpret_and_recompile_fresh_page");
@@ -2135,6 +2169,7 @@ static uint64_t jitr_h_method_jit(int32_t packed, int32_t cls, int32_t loc) {
     g_jitr_rt.entry_target = prev_entry_target;
     g_jitr_rt.ic_budget = prev_ic_budget;
     g_jitr_rt.last_ic_ops = prev_last_ic_ops;
+    jitr_check_fatal();
     if (jitr::stale_result(rc)) {
         ++g_jit_region_stats.stale_id;
         jitstale_log("region", "id_mismatch", t, 0, -1, 0, entry->exe.id, uint32_t(rc), "interpret_and_recompile_fresh_page");
@@ -2309,6 +2344,35 @@ static bool jitr_overlap_healthy(const JitRegionEntry& e) {
 static bool jitr_overlap_new(const JitRegionEntry& e) {
     return !e.exe.size && !e.stale && !e.fresh_page && !e.stale_events && !e.recompiles;
 }
+// Preflight before allocating CP/method-sized analysis arrays. Mirror the
+// existing 256-run retirement cutoffs, but only on a cheap straight-line
+// prefix understood by execute_fast_batch. Never cross a branch, call,
+// field, allocation or exception edge. These are admission hints only;
+// not a bytecode executor and not an alternate method resolver.
+enum class JitrPrefix { Normal, FixedExit, WaitForIC };
+static JitrPrefix jitr_prefix_policy(const Method* m, size_t pc) {
+    const auto& c = m->code;
+    for (unsigned ops = 0; ops < JitRegionInvokeRetireOps && pc < c.size(); ++ops) {
+        const int op = c[pc];
+        if (ops < 4 && (op == 109 || op == 113 || op == 115)) // ldiv/lrem/drem
+            return JitrPrefix::FixedExit;
+        if (op == 184 && pc + 2 < c.size() && pc < m->quick.size() &&
+            m->quick[pc].kind == 3 && jitr_ic_for(m, int(pc)).kind == jitr::IC_NONE)
+            return JitrPrefix::WaitForIC;
+        if (!(jitr::iload_op(op) || jitr::istore_op(op) || jitr::pure_binop(op) ||
+              (op >= 2 && op <= 10) || (op >= 16 && op <= 20) ||
+              op == 116 || op == 132 || op == 133 || op == 136)) break;
+        const int len = jvm_op_length(c, pc);
+        if (len <= 0 || size_t(len) > c.size() - pc) break;
+        if (op >= 18 && op <= 20) {
+            const auto& cp = VMS_CL(g_classes)[size_t(m->class_id)].cp;
+            const unsigned idx = op == 18 ? c[pc+1] : unsigned((c[pc+1] << 8) | c[pc+2]);
+            if (idx >= cp.size() || cp[idx].tag != (op == 20 ? 5 : 3)) break;
+        }
+        pc += size_t(len);
+    }
+    return JitrPrefix::Normal;
+}
 static bool jitr_overlap_defer(JitRegionMethod& rm, int entry, JitRegionEntry& e, const jitr::Region& r) {
     if (jit236::code_pool_stats().used_bytes < JitOverlapPressureBytes || !jitr_overlap_new(e) || rm.loop_headers[size_t(entry)]) return false;
     for (const auto& item : rm.at) {
@@ -2470,6 +2534,26 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
     }
     if (e.state == 0) {
         if (++e.hits < JitRegionHot) return 0;
+        if (e.short_skip && --e.short_skip) return 0;
+        if (!r4::state.active && !rm.has_waits && !rm.loop_headers[size_t(fr.pc)] &&
+            m->handlers.empty() && !jitr_method_has_pacing_meta(m) && jitr_overlap_new(e)) {
+            const auto policy = jitr_prefix_policy(m, size_t(fr.pc));
+            if (policy == JitrPrefix::FixedExit) {
+                e.state = 2;
+                rm.dead[size_t(fr.pc)] = 1;
+                jitr_mark_skip(m, fr.pc);
+                ++g_jit_region_stats.short_fixed;
+                return 0;
+            }
+            if (policy == JitrPrefix::WaitForIC) {
+                // Recheck real linkage every 128 visits. Never install merely
+                // because a timeout elapsed. No skip bit: a later link is valid.
+                if (e.hits == JitRegionHot) ++g_jit_region_stats.short_wait;
+                else ++g_jit_region_stats.short_recheck;
+                e.short_skip = 128;
+                return 0;
+            }
+        }
         e.state = 2;
         const size_t old_bytes=e.exe.size;
         if ((!old_bytes && g_jit_region_stats.resident >= JitRegionMax) || g_jit_region_stats.bytes-old_bytes >= JitRegionMaxBytes) { ++g_jit_region_stats.rejected; return 0; }
@@ -2621,16 +2705,7 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
         }
         std::vector<uint32_t> pc_offsets;
         if (ok) {
-            const jitr::Helpers h{
-                jitr_h_getfield, jitr_h_aload, jitr_h_alen, jitr_h_icget, jitr_h_icchk, jitr_h_cast, jitr_h_inst, jitr_h_icgfx,
-                jitr_h_iastore, jitr_h_getstatic, jitr_h_narrow_store<84>, jitr_h_narrow_store<85>, jitr_h_narrow_store<86>,
-                jitr_h_icreadleaf, jitr_h_icreadleaf_args, jitr_h_icvector_read,
-                jitr_h_putfield, jitr_h_int_scratch, jitr_h_static_leaf, jitr_h_static_gfx, jitr_h_icsetter,
-                jitr_h_fastore, jitr_h_m3g_native,
-                jitr_h_putstatic, jitr_h_aastore, jitr_h_static_readleaf, jitr_h_early_void_leaf, jitr_h_anewarray, jitr_h_icwriteleaf, jitr_h_newobj,
-                &g_jitr_rt, jitr_init_layout(),
-                jitr_h_method_jit
-            };
+            const auto h=jitr_vm_helpers();
             std::vector<std::pair<int,int>> added_casts;
             for (auto& op : r.ins) if (op.kind == jitr::K_OP && (op.op == 192 || op.op == 193)) {
                 auto site = rm.cast_sites.find(op.pc);
@@ -2735,6 +2810,7 @@ static int jit_region_try(Frame& fr, int budget, bool* overlap_deferred = nullpt
     {jit236::CodeCall active; rc = reinterpret_cast<jitr::Fn>(e.exe.fn)(sp_slots, uint32_t(budget));}
     g_jitr_rt.entry_target = nullptr;
     g_jitr_slots = nullptr; g_jitr_frame = nullptr; g_jitr_method = nullptr;
+    jitr_check_fatal();
     if (!g_pending_read_leaf_compiles.empty()) jitr_drain_pending_read_leaves();
     if (g_jitr_deopt_pending) {
         g_jitr_deopt_pending = false;

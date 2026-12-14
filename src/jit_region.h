@@ -59,6 +59,8 @@ struct RuntimeLayout {
     uint16_t off_cast_no_cls = 0;       // offsetof(JitrCastSite, no_cls)
     uint16_t off_array_elem_cls = 0;    // Obj::array_elem_cls (int32_t)
     uint16_t sizeof_value = 16;         // sizeof(Value) == 16 (compact tagged slot ABI)
+    uint16_t off_arr_ref_ver = 0;       // ArrayStorage reference revision (uint64_t)
+    uint16_t off_arr_last_ref_write = 0; // ArrayStorage last reference index (size_t)
 };
 
 struct Helpers {
@@ -899,7 +901,8 @@ inline std::vector<uint8_t> emit_x64(const Region& r, const Helpers& h, uint32_t
         }
         else if (op == 83) {
             if (!h.aastore) return false;
-            if (inline_fast && h.layout->off_array_elem_cls > 0 && h.rt->resver_clock && h.rt->resver_array_content) {
+            if (inline_fast && h.layout->off_array_elem_cls > 0 && h.layout->off_arr_ref_ver &&
+                h.layout->off_arr_last_ref_write && h.rt->resver_clock && h.rt->resver_array_content) {
                 const auto& ly = *h.layout;
                 auto jcc32 = [&](uint8_t cc) { o.b(0x0f); o.b(cc); const size_t p = o.v.size(); o.u32(0); return p; };
                 auto jmp32 = [&]() { o.b(0xe9); const size_t p = o.v.size(); o.u32(0); return p; };
@@ -931,6 +934,8 @@ inline std::vector<uint8_t> emit_x64(const Region& r, const Helpers& h, uint32_t
                 o.b(0x48); o.b(0x8b); o.b(0x90); o.u32(ly.off_arr_fast_data);    // rdx = fast_data
                 o.b(0x48); o.b(0x85); o.b(0xd2); const size_t j_nd = jcc32(0x84);// jz slow
                 o.b(0x89); o.b(0x34); o.b(0x8a);                                 // mov [rdx+rcx*4], esi
+                o.b(0x48); o.b(0xff); o.b(0x80); o.u32(ly.off_arr_ref_ver);     // inc qword [rax+version]
+                o.b(0x48); o.b(0x89); o.b(0x88); o.u32(ly.off_arr_last_ref_write); // [rax+last_write] = rcx
                 mov64(1, uint64_t(reinterpret_cast<uintptr_t>(h.rt->resver_clock)));
                 o.b(0x48); o.b(0x8b); o.b(0x11); o.b(0x48); o.b(0xff); o.b(0xc2);
                 o.b(0x48); o.b(0x89); o.b(0x11); o.b(0x48); o.b(0x89); o.b(0x90); o.u32(ly.off_arr_content_ver);
@@ -2066,7 +2071,8 @@ inline std::vector<uint8_t> emit_a64(const Region& r, const Helpers& h, uint32_t
         }
         else if (op == 83) {
             if (!h.aastore) return false;
-            if (inline_fast && h.layout->off_array_elem_cls > 0 && h.rt->resver_clock && h.rt->resver_array_content) {
+            if (inline_fast && h.layout->off_array_elem_cls > 0 && h.layout->off_arr_ref_ver &&
+                h.layout->off_arr_last_ref_write && h.rt->resver_clock && h.rt->resver_array_content) {
                 const auto& ly = *h.layout;
                 auto patch_cb = [&](size_t at, uint32_t base) {
                     const int64_t rel = (int64_t(o.v.size()) - int64_t(at)) / 4;
@@ -2086,7 +2092,7 @@ inline std::vector<uint8_t> emit_a64(const Region& r, const Helpers& h, uint32_t
                 ins(0xf8697ae9u);                                                // ldr x9,[x23,x9,lsl #3]
                 ldrb(10, 9, ly.off_is_array);
                 const size_t j_na = o.v.size(); ins(0x3400000au);                // cbz w10, slow
-                ldr64(10, S(d - 2));                                             // w10 = idx
+                ldr_w(10, 19, S(d - 2));                                         // zero-extend Java index for size_t
                 ins(0x7100015fu); const size_t j_in = o.v.size(); ins(0x5400000bu); // cmp w10,#0; b.lt slow
                 ldr_w(11, 9, ly.off_arr_length);
                 ins(0x6b0b015fu); const size_t j_io = o.v.size(); ins(0x54000002u); // cmp w10,w11; b.hs slow
@@ -2109,6 +2115,9 @@ inline std::vector<uint8_t> emit_a64(const Region& r, const Helpers& h, uint32_t
                 ins(0x6b0d01ffu); const size_t j_vc = o.v.size(); ins(0x54000001u); // cmp w15,w13; b.ne slow
                 patch_cb(j_vnull, 0x3400000cu); patch_bc(j_vobj, 0);
                 ins(0xb82a596cu);                                                // str w12,[x11,w10,uxtw #2]
+                str_x(10, 9, ly.off_arr_last_ref_write);
+                ldr_x(10, 9, ly.off_arr_ref_ver); ins(0x9100054au);             // ++reference_version
+                str_x(10, 9, ly.off_arr_ref_ver);
                 ldr_x(14, 25, 16);
                 ldr_x(10, 14, 0); ins(0x9100054au);
                 str_x(10, 14, 0); str_x(10, 9, ly.off_arr_content_ver);

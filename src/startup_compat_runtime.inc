@@ -95,6 +95,8 @@ static void startup_begin_explicit(){
     using namespace startup_compat;
     auto& r=startup_runtime();auto tr=startup_event(EventKind::BeginAttempt);
     if(tr.action!=Action::EnqueueWrapper)return;
+    // Do not let a previous host pause mislabel a later application pause.
+    r.pause_host=false;
     r.host_close_signal_delivered=false;
     r.midlet=VMS_EXEC(g_midlet);r.worker=0;r.captured=0;r.enqueue_fault=false;r.inputs.clear();r.last_input_us=0;p125in::requested=p125in::queued_unshown=p125in::delivered=p125in::handed_over=0;p125in::handover_logged=false;
     r.constructor_prompt={};

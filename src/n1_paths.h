@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include <utility>
 #include <dirent.h>
 #include <sys/stat.h>
 namespace n1paths {
@@ -47,15 +48,26 @@ inline MenuListing list_for_menu(const std::string& root) {
     const auto directory = root + "/games";
     const auto before = menu_scan_policy::directory_stamp(directory);
     auto stamp = before;
+    // Keep only names until the read succeeds. Sort the lighter array once,
+    // then materialize paths in display order without a temporary prefix per row.
+    std::vector<std::string> names;
     const bool complete = menu_directory::entries(directory, [&](const char* name, bool regular) {
-        if (menu_scan_policy::collect_entry(stamp, name, regular))
-            result.games.push_back({name, directory + "/" + name});
+        if (menu_scan_policy::collect_entry(stamp, name, regular)) names.emplace_back(name);
     });
-    if (!complete) { result.games.clear(); return result; }
+    if (!complete) return result;
     result.complete = true;
     const auto after = menu_scan_policy::directory_stamp(directory);
     if (before.ok && after.ok && before.mtime == after.mtime)
         result.stamp = stamp;
+    if (!std::is_sorted(names.begin(), names.end())) std::sort(names.begin(), names.end());
+    result.games.reserve(names.size());
+    const auto prefix = directory + "/";
+    for (auto& name : names) {
+        std::string path;
+        path.reserve(prefix.size() + name.size());
+        path.append(prefix).append(name);
+        result.games.push_back({std::move(name), std::move(path)});
+    }
     result.page_assets = result.games.size() > eager_pack_limit;
     if (!result.page_assets) {
         // The small legacy pack is trusted only with a fresh size and mtime.
@@ -69,8 +81,6 @@ inline MenuListing list_for_menu(const std::string& root) {
             }
         }
     }
-    std::sort(result.games.begin(), result.games.end(),
-              [](const GameEntry& a, const GameEntry& b) { return a.label < b.label; });
     return result;
 }
 // Creates <root>/logs, rotates the previous log. Returns the new log path.

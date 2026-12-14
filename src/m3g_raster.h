@@ -37,10 +37,25 @@ inline int m3g_wrap(double n,int size,bool repeat) {
     if(n>=0 && n<size)return int(n);
     double v=std::fmod(n,double(size));if(v<0)v+=size;return int(v);
 }
+// Evaluate RB and AG as independent 16-bit lanes. Each weighted sum fits
+// (255*256 < 65536), so no carry crosses lanes. Truncate after each axis,
+// not just at the end: this matches Java's two fixed-point lerps exactly.
+inline uint32_t m3g_lerp(uint32_t a,uint32_t b,unsigned f) {
+    constexpr uint32_t mask=0x00ff00ffu;
+    const uint32_t rb=(a&mask)*(256u-f)+(b&mask)*f;
+    const uint32_t ag=((a>>8)&mask)*(256u-f)+((b>>8)&mask)*f;
+    return ((rb>>8)&mask)|(ag&0xff00ff00u);
+}
 template<class IO> inline uint32_t m3g_sample(IO& io,int unit,const Texture& t,double s,double v) {
     // Java Triangle coordinates are already in texel units.
     if(!t.linear) {
-        int x=m3g_wrap(std::floor(s),t.width,t.repeatS),y=m3g_wrap(std::floor(v),t.height,t.repeatT);
+        // Narrow only proven in-range inputs: truncation then equals floor.
+        // Negative fractions must floor before wrapping, even just below zero.
+        const auto nearest=[](double n,int size,bool repeat) {
+            if(n>=0 && n<size)return int(n);
+            return m3g_wrap(std::floor(n),size,repeat);
+        };
+        int x=nearest(s,t.width,t.repeatS),y=nearest(v,t.height,t.repeatT);
         return uint32_t(io.texture(unit,size_t(y)*t.width+x));
     }
     double sx=std::trunc(s*256.0)-128.0,sy=std::trunc(v*256.0)-128.0;
@@ -48,11 +63,11 @@ template<class IO> inline uint32_t m3g_sample(IO& io,int unit,const Texture& t,d
     int fx=int(sx-ix*256.0),fy=int(sy-iy*256.0);
     int x0=m3g_wrap(ix,t.width,t.repeatS),x1=m3g_wrap(ix+1,t.width,t.repeatS);
     int y0=m3g_wrap(iy,t.height,t.repeatT),y1=m3g_wrap(iy+1,t.height,t.repeatT);
-    int a[4],b[4],c[4],d[4],out[4];
-    m3g_unpack(io.texture(unit,size_t(y0)*t.width+x0),a);m3g_unpack(io.texture(unit,size_t(y0)*t.width+x1),b);
-    m3g_unpack(io.texture(unit,size_t(y1)*t.width+x0),c);m3g_unpack(io.texture(unit,size_t(y1)*t.width+x1),d);
-    for(int k=0;k<4;++k)out[k]=((((a[k]*(256-fx)+b[k]*fx)>>8)*(256-fy))+(((c[k]*(256-fx)+d[k]*fx)>>8)*fy))>>8;
-    return m3g_pack(out);
+    const uint32_t a=io.texture(unit,size_t(y0)*t.width+x0);
+    const uint32_t b=io.texture(unit,size_t(y0)*t.width+x1);
+    const uint32_t c=io.texture(unit,size_t(y1)*t.width+x0);
+    const uint32_t d=io.texture(unit,size_t(y1)*t.width+x1);
+    return m3g_lerp(m3g_lerp(a,b,fx),m3g_lerp(c,d,fx),fy);
 }
 inline uint32_t m3g_texture_blend(uint32_t bg,uint32_t fg,const Texture& t) {
     if(t.mode==227 && t.format==99) {
@@ -61,6 +76,14 @@ inline uint32_t m3g_texture_blend(uint32_t bg,uint32_t fg,const Texture& t) {
         const uint32_t green=((bg>>8)&255u)*((fg>>8)&255u);
         const uint32_t blue=(bg&255u)*(fg&255u);
         return (bg&0xff000000u)|((red>>8)<<16)|((green>>8)<<8)|(blue>>8);
+    }
+    if(t.mode==227 && (t.format==98 || t.format==100)) {
+        // LUMINANCE_ALPHA and RGBA round RGB but weight alpha by (fg.a + 1).
+        const uint32_t alpha=(bg>>24)*((fg>>24)+1u);
+        const uint32_t red=((bg>>16)&255u)*((fg>>16)&255u)+128u;
+        const uint32_t green=((bg>>8)&255u)*((fg>>8)&255u)+128u;
+        const uint32_t blue=(bg&255u)*(fg&255u)+128u;
+        return ((alpha>>8)<<24)|((red>>8)<<16)|((green>>8)<<8)|(blue>>8);
     }
     int b[4],f[4],c[4],o[4];m3g_unpack(bg,b);m3g_unpack(fg,f);m3g_unpack(t.color,c);
     for(int i=0;i<4;++i)o[i]=b[i];

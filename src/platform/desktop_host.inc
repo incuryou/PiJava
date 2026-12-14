@@ -98,6 +98,7 @@ int main(int argc, char** argv) {
     log_open(log_path.c_str(), true);
     configure_runtime_diagnostics();
     if (narrow_small_monospace_enabled()) log_line("FONT small_monospace=narrow cell_px=6 source=J2ME_NARROW_SMALL_MONOSPACE=1");
+    if(VMS_DIAG(g_p1_profile).active) speed_cap = 0; // Match Switch and the P1 BOOT contract.
     VMS_EXEC(g_speed_cap) = speed_cap;
     if(!explicit_size)select_screen_sidecar(jar,rms_identity);
     if (!classpath.empty()) VMS_CL(g_classpath).push_back(classpath);

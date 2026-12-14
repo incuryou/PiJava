@@ -32,7 +32,8 @@ class Store {
     size_t hits_ = 0;
     size_t misses_ = 0;
 
-    static constexpr size_t kMaxEntries = 8192;
+    // Keep 10k+ old saves warm without changing the on-disk row format.
+    static constexpr size_t kMaxEntries = 16384;
 
     static std::string key_for(const std::string& file_path) {
         const size_t pos = file_path.find_last_of('/');

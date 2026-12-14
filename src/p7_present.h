@@ -52,7 +52,7 @@ inline void blit_scaled_rows(uint32_t* frame,uint32_t pitch,const uint8_t* fb,in
                              const j2me_present::Viewport& v,const int* columns,int y0,int y1){
     int previous=-1;
     for(int y=y0;y<y1;++y){
-        const int sy=y*h/v.h;uint32_t* row=frame+size_t(v.y+y)*pitch+v.x;
+        const int sy=display_filter::detail::nearest_axis(y,h,v.h,h>v.h);uint32_t* row=frame+size_t(v.y+y)*pitch+v.x;
         if(sy==previous){std::memcpy(row,row-pitch,size_t(v.w)*sizeof(uint32_t));continue;}
         const uint8_t* source=fb+size_t(sy)*w*3;
         for(int x=0;x<v.w;++x){const auto* p=source+columns[x];row[x]=uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|0xff000000u;}
@@ -69,7 +69,7 @@ inline void blit_game(uint32_t* frame, uint32_t pitch, const uint8_t* fb, int w,
         }
         const uint64_t t0=p7::ticks();
         std::array<int,1280> columns;
-        for(int x=0;x<viewport.w;++x)columns[x]=(x*w/viewport.w)*3;
+        for(int x=0;x<viewport.w;++x)columns[x]=display_filter::detail::nearest_axis(x,w,viewport.w,w>viewport.w)*3;
         const int mode=g_enabled&&viewport.h>=2?pick():0;++g_frames;
         if(!mode){++g_serial;blit_scaled_rows(frame,pitch,fb,w,h,viewport,columns.data(),0,viewport.h);}
         else{
@@ -89,10 +89,7 @@ inline void blit_game(uint32_t* frame, uint32_t pitch, const uint8_t* fb, int w,
         ++g_serial;display_filter::render(frame+size_t(40)*pitch+400,pitch,fb,w,h,filter);return;
     }
     if(w!=240||h!=320) {
-        ++g_serial;const logical_screen::View view(w,h);
-        for(int y=0;y<640;++y)for(int x=0;x<480;++x) {
-            frame[size_t(40+y)*pitch+400+x]=view.sample(fb,x,y);
-        }
+        ++g_serial;display_filter::render(frame+size_t(40)*pitch+400,pitch,fb,w,h,filter);
         return;
     }
     if (!g_enabled || h < 2) { ++g_serial; blit_rows(frame, pitch, fb, w, 0, h); return; }

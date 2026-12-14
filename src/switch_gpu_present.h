@@ -122,7 +122,10 @@ public:
         trace(Stage::Upload);
         const bool dirty_valid=dirty_y0<dirty_y1&&dirty_y1<=j2me_present::output_h&&!fps;
         if(generation!=last_presented_gen_){
-            const bool chainable=dirty_valid&&last_presented_gen_!=0;
+            // Dirty bands describe adjacent CPU compositions. A skipped or
+            // rejected submission loses that link, even if its own band was valid.
+            const bool chainable=dirty_valid&&last_presented_gen_!=0&&
+                generation==last_presented_gen_+1;
             dirty_ring_[dirty_head_]={last_presented_gen_,generation,dirty_y0,dirty_y1,chainable};
             dirty_head_=(dirty_head_+1)%kDirtyHistory;
             last_presented_gen_=generation;

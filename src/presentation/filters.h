@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include "../logical_screen.h"
 
 // Host-only, fixed viewport effects. No allocation, source writes or VM state.
 namespace display_filter {
@@ -51,8 +52,16 @@ inline uint32_t bilinear(const uint8_t* source,int w,int h,int x,int y,int width
     }
     return out;
 }
+// Keep legacy and magnification phases unchanged. At adaptive reductions,
+// align on pixel centres instead of dropping the source's last row/column.
+// size may already be the 2x virtual grid for the Scale2x filter.
+inline int nearest_axis(int pixel,int64_t size,int extent,bool centered){
+    return int((2*pixel+int(centered))*size/(2*extent));
+}
 inline uint32_t scale2x(const uint8_t* source,int w,int h,int x,int y,int width=display_filter::width,int height=display_filter::height){
-    const int vx=int(int64_t(x)*w*2/width),vy=int(int64_t(y)*h*2/height);
+    const bool adaptive=width!=display_filter::width||height!=display_filter::height;
+    const int vx=nearest_axis(x,2LL*w,width,adaptive&&w>width);
+    const int vy=nearest_axis(y,2LL*h,height,adaptive&&h>height);
     const int sx=vx/2,sy=vy/2;
     const uint32_t b=rgb(source,w,sx,std::max(0,sy-1)),d=rgb(source,w,std::max(0,sx-1),sy),
         e=rgb(source,w,sx,sy),f=rgb(source,w,std::min(w-1,sx+1),sy),hue=rgb(source,w,sx,std::min(h-1,sy+1));
@@ -83,36 +92,115 @@ inline const std::array<uint16_t,48*64>& scanlinesdx_gains(){
     return table;
 }
 }
-// Callers validate the fixed destination and logical source before rendering.
-// Source RGB888 is tightly packed; output pitch is in uint32_t pixels.
-inline void render(uint32_t* output,size_t pitch,const uint8_t* source,int w,int h,Filter filter,int output_width=width,int output_height=height){
-    if(!output||!source||w<1||h<1||output_width<1||output_width>1280||output_height<1||output_height>720||pitch<size_t(output_width))return;
-    const int width=output_width,height=output_height;
-    filter=normalized(filter);
-    const auto* dx=filter==Filter::ScanlinesDX?detail::scanlinesdx_gains().data():nullptr;
-    for(int y=0;y<height;++y)for(int x=0;x<width;++x){
-        uint32_t c;
-        if(filter==Filter::Bilinear)c=detail::bilinear(source,w,h,x,y,width,height);
-        else if(filter==Filter::Scale2x)c=detail::scale2x(source,w,h,x,y,width,height);
-        else {
-            const int sx=dx?int(int64_t(2*x+1)*w/(2*width)):int(int64_t(x)*w/width);
-            const int sy=dx?int(int64_t(2*y+1)*h/(2*height)):int(int64_t(y)*h/height);
-            c=detail::rgb(source,w,sx,sy);
-            if(filter==Filter::Lcd){
+namespace detail {
+struct BilinearColumn { int left, right; unsigned lo, hi; };
+inline BilinearColumn interpolate_axis(int p,int src,int dst){
+    const unsigned extent=unsigned(2*dst);
+    const int n=(2*p+1)*src-dst;
+    if(n<=0)return {0, std::min(1,src-1),extent,0};
+    const int left=n/int(extent);
+    if(left>=src-1)return {src-1,src-1,extent,0};
+    const unsigned hi=unsigned(n)%extent;
+    return {left,left+1,extent-hi,hi};
+}
+// One division per frame. For a 32-bit numerator the rounded-up reciprocal
+// can overestimate by at most one; test the product and correct exactly.
+struct FixedDivisor {
+    const uint64_t reciprocal;
+    const unsigned divisor;
+    explicit FixedDivisor(unsigned d):reciprocal(((uint64_t(1)<<32)+d-1)/d),divisor(d){}
+    unsigned divide(unsigned n)const{
+        const unsigned q=unsigned((reciprocal*n)>>32);
+        return q-(uint64_t(q)*divisor>n);
+    }
+};
+inline void render_bilinear(uint32_t* output,size_t pitch,const uint8_t* source,int w,int h,int width,int height){
+    std::array<BilinearColumn,1280> columns;
+    for(int x=0;x<width;++x)columns[x]=interpolate_axis(x,w,width);
+    const unsigned denominator=4u*width*height;
+    const FixedDivisor div(denominator);
+    for(int y=0;y<height;++y){
+        const auto ay=interpolate_axis(y,h,height);
+        const auto* upper=source+size_t(ay.left)*w*3;
+        const auto* lower=source+size_t(ay.right)*w*3;
+        auto* dest=output+size_t(y)*pitch;
+        for(int x=0;x<width;++x){
+            const auto ax=columns[x];
+            const auto* a=upper+ax.left*3;const auto* b=upper+ax.right*3;
+            const auto* c=lower+ax.left*3;const auto* d=lower+ax.right*3;
+            uint32_t rgba=0xff000000u;
+            for(unsigned channel=0;channel<3;++channel){
+                const unsigned high=a[channel]*ax.lo+b[channel]*ax.hi;
+                const unsigned low=c[channel]*ax.lo+d[channel]*ax.hi;
+                rgba|=div.divide(high*ay.lo+low*ay.hi+denominator/2)<<(channel*8);
+            }
+            dest[x]=rgba;
+        }
+    }
+}
+template<Filter filter>
+inline void render_nearest(uint32_t* output,size_t pitch,const uint8_t* source,int w,int h,int width,int height){
+    constexpr bool scale=filter==Filter::Scale2x,dx=filter==Filter::ScanlinesDX;
+    const bool adaptive=width!=display_filter::width||height!=display_filter::height;
+    const bool center_x=dx||(adaptive&&w>width),center_y=dx||(adaptive&&h>height);
+    std::array<int,1280> columns;
+    for(int x=0;x<width;++x)columns[x]=nearest_axis(x,(scale?2:1)*w,width,center_x);
+    const uint16_t* gains=nullptr;
+    if constexpr(dx)gains=scanlinesdx_gains().data();
+    int previous=-1;
+    for(int y=0;y<height;++y){
+        const int vy=nearest_axis(y,(scale?2:1)*h,height,center_y);
+        auto* dest=output+size_t(y)*pitch;
+        if constexpr(filter==Filter::Original){
+            if(vy==previous){
+                std::copy_n(dest-pitch,width,dest);
+                continue;
+            }
+            previous=vy;
+        }
+        const int sy=scale?vy/2:vy;
+        const auto* line=source+size_t(sy)*w*3;
+        for(int x=0;x<width;++x){
+            const int vx=columns[x],sx=scale?vx/2:vx;
+            uint32_t c=rgb(line,w,sx,0);
+            if constexpr(scale){
+                const int top=sy>0?sy-1:0,bottom=std::min(h-1,sy+1);
+                const uint32_t b=rgb(source,w,sx,top),d=rgb(line,w,std::max(0,sx-1),0),
+                    f=rgb(line,w,std::min(w-1,sx+1),0),hue=rgb(source,w,sx,bottom);
+                if(b!=hue&&d!=f){
+                    if(!(vy&1))c=!(vx&1)?(d==b?d:c):(b==f?f:c);
+                    else c=!(vx&1)?(d==hue?d:c):(hue==f?f:c);
+                }
+            } else if constexpr(filter==Filter::Lcd){
                 uint32_t masked=0xff000000u;
-                for(int channel=0;channel<3;++channel){
+                for(unsigned channel=0;channel<3;++channel){
                     unsigned value=(c>>(channel*8))&255u;
-                    if(channel!=x%3)value=value*3/4;
+                    if(channel!=unsigned(x%3))value=value*3/4;
                     if(y&1)value=value*7/8;
                     masked|=value<<(channel*8);
                 }
                 c=masked;
-            } else if(filter==Filter::Crt&&(y&1)){
-                // Exact floor brightness for the simple CRT preset.
-                c=0xff000000u|((c&255u)*3/4)|((((c>>8)&255u)*3/4)<<8)|((((c>>16)&255u)*3/4)<<16);
-            } else if(dx)c=detail::gain(c,dx[size_t(y&63)*48+x%48],4096);
+            } else if constexpr(filter==Filter::Crt){
+                if(y&1)c=0xff000000u|((c&255u)*3/4)|((((c>>8)&255u)*3/4)<<8)|((((c>>16)&255u)*3/4)<<16);
+            } else if constexpr(dx)c=gain(c,gains[size_t(y&63)*48+x%48],4096);
+            dest[x]=c;
         }
-        output[size_t(y)*pitch+x]=c;
+    }
+}
+}
+// RGB888 is tightly packed; width, height and pitch are in uint32_t pixels
+// for the destination. The logical extent bounds the integer filter maths.
+inline void render(uint32_t* output,size_t pitch,const uint8_t* source,int w,int h,Filter filter,int output_width=width,int output_height=height){
+    if(!output||!source||!logical_screen::valid_extent(w,h)||output_width<1||output_width>1280||
+       output_height<1||output_height>720||pitch<size_t(output_width)||
+       (output_height>1&&pitch>(size_t(PTRDIFF_MAX)/sizeof(uint32_t)-size_t(output_width))/size_t(output_height-1)))return;
+    switch(normalized(filter)){
+    case Filter::Bilinear:detail::render_bilinear(output,pitch,source,w,h,output_width,output_height);break;
+    case Filter::Scale2x:detail::render_nearest<Filter::Scale2x>(output,pitch,source,w,h,output_width,output_height);break;
+    case Filter::Lcd:detail::render_nearest<Filter::Lcd>(output,pitch,source,w,h,output_width,output_height);break;
+    case Filter::Crt:detail::render_nearest<Filter::Crt>(output,pitch,source,w,h,output_width,output_height);break;
+    case Filter::ScanlinesDX:detail::render_nearest<Filter::ScanlinesDX>(output,pitch,source,w,h,output_width,output_height);break;
+    default:detail::render_nearest<Filter::Original>(output,pitch,source,w,h,output_width,output_height);break;
     }
 }
 }

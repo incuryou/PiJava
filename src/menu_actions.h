@@ -1,5 +1,6 @@
 #pragma once
 // Launcher-only input and deletion state; never part of a Java save.
+#include "ui/input_router.h"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -9,7 +10,9 @@
 namespace menu_actions {
 inline int move(int selected,int direction,int count) {
     if(count<=0)return 0;
-    return (std::max(0,std::min(selected,count-1))+direction+count)%count;
+    const auto base=std::clamp(selected,0,count-1);
+    const int64_t shifted=(int64_t(base)+direction)%count;
+    return int(shifted<0?shifted+count:shifted);
 }
 // Keep the selected row when changing pages; a short final page clamps it.
 inline int page(int selected,int direction,int count,int rows) {
@@ -17,7 +20,7 @@ inline int page(int selected,int direction,int count,int rows) {
     selected=std::max(0,std::min(selected,count-1));
     const int pages=(count-1)/rows+1;
     const int next=move(selected/rows,direction,pages);
-    return std::min(next*rows+selected%rows,count-1);
+    return int(std::min(int64_t(next)*rows+selected%rows,int64_t(count-1)));
 }
 struct Repeat {
     static constexpr int64_t double_tap_window_ms=320;
@@ -85,6 +88,7 @@ struct Deletion {
     }
 };
 inline bool remove_game(const std::string& path,const std::string& root) {
+    if(root.empty()||root.find('\0')!=std::string::npos||path.find('\0')!=std::string::npos)return false;
     const std::string prefix=root+"/";
     if(path.compare(0,prefix.size(),prefix)!=0)return false;
     std::string name=path.substr(prefix.size());

@@ -98,7 +98,14 @@ class Service {
     pthread_t worker_{};
     static void* entry(void* self) {static_cast<Service*>(self)->run();return nullptr;}
 #endif
-    std::map<std::string,Entry> entries_;
+    using EntryMap=std::map<std::string,Entry>;
+    EntryMap entries_;
+    struct StartupTitle { Record record;ReadState state;bool classified; };
+    struct StartupCache {
+        std::vector<StartupTitle> entries;
+        std::vector<RecentIcon> recent;
+    };
+    bool catalog_initialized_=false,startup_cache_pending_=false,startup_cache_cancelled_=false;
     std::atomic<uint64_t> known_title_ver_{1};
     std::vector<std::string> order_;
     // Beyond the persistent title budget, register just paths. Only a visible
@@ -341,10 +348,13 @@ class Service {
         recent_icons_.insert(recent_icons_.begin(),{title,state,icon.state,icon.pixels,sharded});
         recent_dirty_=true;++revision_;
     }
-    bool load_file(const std::string& path) {
+    bool load_file(const std::string& path,StartupCache& output) {
         MENU_DIAG_SCOPE(cache_load,CacheLoad);
         FILE* f=std::fopen(path.c_str(),"rb");if(!f)return false;
         std::string data;char buffer[4096];size_t count;
+        struct stat stamp{};
+        if(::fstat(fileno(f),&stamp)==0&&S_ISREG(stamp.st_mode)&&stamp.st_size>0 &&
+           uint64_t(stamp.st_size)<=max_file+recent_file_allowance)data.reserve(size_t(stamp.st_size));
         while((count=std::fread(buffer,1,sizeof(buffer),f))!=0){MENU_DIAG_BYTES(cache_load,count);data.append(buffer,count);if(data.size()>max_file+recent_file_allowance)break;}
         bool ok=!std::ferror(f)&&data.size()<=max_file+recent_file_allowance;ok=std::fclose(f)==0&&ok;
         constexpr size_t magic_size=sizeof(cache_magic)-1;
@@ -357,20 +367,25 @@ class Service {
         if(!number(data,pos,sum)||sum!=checksum(data,end))return false;
         pos=magic_size;uint64_t count_records;
         if(!number(data,pos,count_records)||count_records>limits_.records)return false;
-        std::map<std::string,Entry> loaded;std::vector<uint32_t> scratch;
+        std::vector<StartupTitle> loaded;std::vector<uint32_t> scratch;
+        // The shortest valid encoded title has six 8-byte scalar/length
+        // fields and at least one path byte. Never reserve from count alone.
+        if(pos>end||count_records>(end-pos)/(typed?49:41))return false;
+        loaded.reserve(size_t(count_records));
         for(uint64_t i=0;i<count_records;++i){
             Record r;ReadState state;
             if(!get_title(data,pos,typed,r,state,scratch))return false;
-            // Our snapshots are path-sorted. An end hint also accepts an
-            // unordered old snapshot, and map size detects duplicates in both.
-            const auto before=loaded.size();
-            auto& entry=loaded.try_emplace(loaded.end(),r.path)->second;
-            if(loaded.size()==before)return false;
-            entry.record=std::move(r);entry.known=true;
-            known_title_ver_.fetch_add(1,std::memory_order_release);
             // Keep legacy fallback text visible while the worker rechecks empty names.
-            if(current||state==ReadState::Ready){entry.title_state=state;entry.classified=true;}
+            const bool classified=current||state==ReadState::Ready;
+            loaded.push_back({std::move(r),classified?state:ReadState::Pending,classified});
         }
+        // Our writer emits sorted paths. Older unordered files are accepted;
+        // duplicate records fail atomically rather than choosing one title.
+        const auto by_path=[](const StartupTitle& a,const StartupTitle& b){return a.record.path<b.record.path;};
+        if(!std::is_sorted(loaded.begin(),loaded.end(),by_path))std::sort(loaded.begin(),loaded.end(),by_path);
+        if(std::adjacent_find(loaded.begin(),loaded.end(),[](const auto& a,const auto& b){
+                return a.record.path==b.record.path;
+            })!=loaded.end())return false;
         std::vector<RecentIcon> recent;
         if(has_icons){
             uint64_t rows;
@@ -394,7 +409,46 @@ class Service {
             }
         }
         if(pos!=end)return false;
-        entries_.swap(loaded);startup_icons_=recent;recent_icons_.swap(recent);return true;
+        output.entries.swap(loaded);output.recent.swap(recent);return true;
+    }
+    // Advisory metadata only. Never replace a stamp or thumbnail already
+    // verified by menu-pack, and never reintroduce a path erased since boot.
+    // Called under the catalog lock; parsed buffers die outside it.
+    void publish_startup_cache(StartupCache& parsed) {
+        bool changed=false;
+        if(!catalog_initialized_){
+            for(auto& old:parsed.entries){
+                auto& live=entries_.try_emplace(entries_.end(),old.record.path)->second;
+                live.record=std::move(old.record);live.known=true;
+                live.title_state=old.state;live.classified=old.classified;
+            }
+            changed=!parsed.entries.empty();
+        } else {
+            auto dest=entries_.begin();
+            auto cached=parsed.entries.begin();
+            while(dest!=entries_.end()&&cached!=parsed.entries.end()){
+                const int cmp=dest->first.compare(cached->record.path);
+                if(cmp<0){++dest;continue;}
+                if(cmp>0){++cached;continue;}
+                auto& live=dest->second;
+                auto& old=*cached;
+                const bool verified=live.verified_epoch==generation_;
+                if(!live.known&&(!verified||(live.record.size==old.record.size&&live.record.mtime==old.record.mtime))){
+                    live.record=std::move(old.record);live.known=true;
+                    live.title_state=old.state;live.classified=old.classified;
+                    changed=true;
+                }
+                ++dest;++cached;
+            }
+        }
+        if(!catalog_initialized_||page_icons_only_){
+            for(auto& row:parsed.recent){
+                if(!catalog_initialized_||entries_.count(row.title.path)||overflow_paths_.count(row.title.path))
+                    startup_icons_.push_back(std::move(row));
+            }
+            recent_icons_=startup_icons_;
+        }
+        if(changed)known_title_ver_.fetch_add(1,std::memory_order_release);
     }
     std::string snapshot() {
         // Copy one bounded record per lock; menus never wait for an entire
@@ -431,6 +485,17 @@ class Service {
             }
         }
         number(result,checksum(result,result.size()));return result;
+    }
+    // A title checkpoint serializes the entire cache. For large libraries,
+    // coalesce a cold-import burst into one checkpoint, with a bounded
+    // 12-second cadence while the sweep is incomplete. Shutdown still drains.
+    Clock::time_point title_checkpoint_deadline() const {
+        if(!dirty_||cache_.empty())return Clock::time_point::max();
+        if(page_icons_only_&&order_.size()>=4096&&cursor_<order_.size())
+            return last_save_+std::chrono::milliseconds(std::max(12000u,limits_.save_delay_ms));
+        if(!cache_.empty()&&!save_failed_&&dirty_>=limits_.save_after)
+            return last_save_+std::chrono::milliseconds(10);
+        return last_save_+std::chrono::milliseconds(limits_.save_delay_ms);
     }
     void persist() {
         uint64_t revision;
@@ -536,7 +601,16 @@ class Service {
     }
     void run() {
         MENU_DIAG_WORKER();
-        size_t cached_title_checks=0;
+        if(startup_cache_pending_){
+            // Neither I/O, checksum nor UTF-8 validation needs the menu lock.
+            StartupCache parsed;
+            const bool ok=load_file(cache_,parsed)||load_file(cache_+".previous",parsed);
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(ok&&!stopping_&&!startup_cache_cancelled_)publish_startup_cache(parsed);
+            startup_cache_pending_=false;
+        }
+        size_t cached_title_checks=0,cold_title_checks=0;
+        auto cold_title_slice=Clock::now();
         for(;;){
             IconMap retired; // Destroy extracted nodes after the publication lock.
             std::string path;Entry old;IconEntry cached_icon;bool have_icon=false,want_icon=false,demand_job=false,use_disk=false;
@@ -625,8 +699,7 @@ class Service {
                 }
                 generation=generation_;
                 if(!want_icon){
-                    const bool due=dirty_&&!cache_.empty()&&Clock::now()-last_save_>=std::chrono::milliseconds(limits_.save_delay_ms);
-                    if(!cache_.empty()&&(due||(!save_failed_&&dirty_>=limits_.save_after&&Clock::now()-last_save_>=std::chrono::milliseconds(10)))){
+                    if(Clock::now()>=title_checkpoint_deadline()){
                         // persist() itself returns immediately while scrolling
                         // or a key is held; do not spin on core 2.
                         if(menu_input_active_||menu_scrolling_){wake_.wait(lock);continue;}
@@ -640,8 +713,7 @@ class Service {
                 else if(!want_icon&&!next(path)){
                     if(write_ready)write_job=true;
                     else {
-                        auto deadline=Clock::time_point::max();
-                        if(dirty_&&!cache_.empty())deadline=last_save_+std::chrono::milliseconds(limits_.save_delay_ms);
+                        auto deadline=title_checkpoint_deadline();
                         if(icon_disk_enabled_&&!icon_writes_.empty()&&!menu_input_active_&&!menu_scrolling_)
                             deadline=std::min(deadline,icon_write_deadline());
                         // A batch may have skipped already-cached records. Give
@@ -718,6 +790,7 @@ class Service {
                 if(limits_.delay_ms)wake_.wait_for(lock,std::chrono::milliseconds(limits_.delay_ms),[&]{return stopping_||!enabled_||generation!=generation_;});
                 continue;
             }
+            if(!cold_title_checks)cold_title_slice=Clock::now();
             int stat_error=0;Record result=read(path,hooks_,stat_error);ReadState title_state=ReadState::IoError;
             menu_metadata::IconResult icon_result;bool extracted=false,changed=false,icon_persisted=false,aborted=!phase_allowed(generation);
             if(!stat_error&&!aborted){
@@ -803,8 +876,14 @@ class Service {
                 // stat, but charge the SD pacing delay once per 32 hits.
                 const bool cached_title=page_icons_only_&&!want_icon&&!extracted&&!aborted&&!changed&&
                                         !stat_error&&menu_metadata::terminal(title_state);
-                const bool pace=!cached_title||++cached_title_checks>=scan_batch;
-                if(pace)cached_title_checks=0;
+                // A successful background-only manifest can share a bounded
+                // I/O slice instead of sleeping after every file. Re-enter the
+                // scheduler before EACH file so new page or input still wins.
+                const bool cold_title=page_icons_only_&&order_.size()>=4096&&!want_icon&&extracted&&
+                    !aborted&&!changed&&!stat_error&&menu_metadata::terminal(title_state);
+                const bool pace=cached_title?(++cached_title_checks>=scan_batch):
+                    cold_title?(++cold_title_checks>=16||Clock::now()-cold_title_slice>=std::chrono::milliseconds(2)):true;
+                if(pace||foreground_complete)cached_title_checks=cold_title_checks=0;
                 if(limits_.delay_ms&&pace&&!foreground_complete)
                     wake_.wait_for(lock,std::chrono::milliseconds(limits_.delay_ms),[&]{
                         return stopping_||!enabled_||generation!=generation_||(!want_icon&&!icon_priority_.empty());
@@ -839,8 +918,9 @@ public:
     ~Service(){stop();}
     Service(const Service&)=delete;
     Service& operator=(const Service&)=delete;
-    // The only synchronous I/O is one bounded cache load at startup. No JAR stat.
-    bool start(const std::string& cache_path) {
+    // Switch opts into asynchronous snapshot hydration. The default retains
+    // the synchronous startup API for existing standalone tools.
+    bool start(const std::string& cache_path,bool async_cache=false) {
         std::lock_guard<std::mutex> lock(mutex_);if(running_)return false;
         if(cache_path.find('\0')!=std::string::npos)return false;
         icons_.clear();icon_recency_.clear();icon_ram_limit_=max_icons;icon_priority_.clear();icon_visible_.clear();icon_ahead_.clear();icon_inflight_.clear();icon_clock_=0;icons_changed_=visible_icons_changed_=false;
@@ -855,7 +935,12 @@ public:
         entries_.clear();order_.clear();overflow_paths_.clear();priority_.clear();results_.clear();queued_.clear();cursor_=dirty_=0;revision_=0;
         hash_priority_.clear();hash_seen_.clear();hash_results_.clear();
         rescan_icon_writes_=false;icon_write_cursor_.clear();
-        if(!cache_.empty()&&!load_file(cache_))load_file(cache_+".previous");
+        catalog_initialized_=false;startup_cache_cancelled_=false;
+        startup_cache_pending_=async_cache&&!cache_.empty();
+        if(!async_cache&&!cache_.empty()){
+            StartupCache parsed;
+            if(load_file(cache_,parsed)||load_file(cache_+".previous",parsed))publish_startup_cache(parsed);
+        }
           // puff.c lazily builds mutable fixed-code tables. Initialize them on
           // the owner before metadata and game decoders can run concurrently.
           if(!j2me_image::initialize_puff())return false;
@@ -865,17 +950,18 @@ public:
         // pinned this worker at 0x30 on core 1, so after continuous paging
         // JAR/PNG/persist work preempted presents (completed 3–10/s).
         Result rc=threadCreate(&worker_,&Service::entry,this,nullptr,0x20000,0x2C,2);
-        if(R_FAILED(rc))return false;
-        rc=threadStart(&worker_);if(R_FAILED(rc)){threadClose(&worker_);return false;}
+        if(R_FAILED(rc)){startup_cache_pending_=false;return false;}
+        rc=threadStart(&worker_);if(R_FAILED(rc)){threadClose(&worker_);startup_cache_pending_=false;return false;}
 #else
-        if(pthread_create(&worker_,nullptr,&Service::entry,this)!=0)return false;
+        if(pthread_create(&worker_,nullptr,&Service::entry,this)!=0){startup_cache_pending_=false;return false;}
 #endif
         running_=true;return true;
     }
     // All menu-time calls below perform memory work only.
     void reset(const std::vector<std::string>& paths,bool page_icons_only=false) {
         IconMap retired;
-        std::lock_guard<std::mutex> lock(mutex_);++generation_;std::map<std::string,Entry> next_entries;order_.clear();
+        std::lock_guard<std::mutex> lock(mutex_);
+        catalog_initialized_=true;++generation_;EntryMap next_entries;order_.clear();
         overflow_paths_.clear();page_icons_only_=page_icons_only;
         hash_priority_.clear();hash_seen_.clear();hash_results_.clear();
         if(paths.size()>limits_.records)overflow_paths_.reserve(paths.size()-limits_.records);
@@ -922,6 +1008,9 @@ public:
         IconMap retired;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            // An erase before the first catalog exists is unusual (a tools
+            // caller), but must never resurrect from a still pending load.
+            if(!catalog_initialized_&&startup_cache_pending_)startup_cache_cancelled_=true;
             overflow_paths_.erase(path);
             const auto restored=recent_position(startup_icons_,path);
             if(restored!=startup_icons_.end())startup_icons_.erase(restored);
@@ -1122,7 +1211,7 @@ public:
                                std::vector<PageRowSnapshot>& out) {
         out.clear();
         if(first>=paths.size()||!count)return;
-        const size_t end=std::min(paths.size(),first+count);
+        const size_t end=first+std::min(count,paths.size()-first);
         out.resize(end-first);
         std::lock_guard<std::mutex> lock(mutex_);
         for(size_t idx=first;idx<end;++idx){
@@ -1138,6 +1227,9 @@ public:
                 dst.icon=icon->second.pixels;
             }
         }
+    }
+    bool startup_cache_ready()const {
+        std::lock_guard<std::mutex> lock(mutex_);return !startup_cache_pending_;
     }
     uint64_t known_title_version()const {return known_title_ver_.load(std::memory_order_acquire);}
     // Single-lock bulk read of already-known titles for full-catalog search/name sort.
@@ -1181,7 +1273,7 @@ public:
     // Memory-only explicit invalidation mechanism; a later UI node owns the menu
     // action. It never mutates a source JAR or waits for disk deletion.
     uint64_t force_refresh() {
-        std::lock_guard<std::mutex> lock(mutex_);++generation_;++dirty_;++revision_;
+        std::lock_guard<std::mutex> lock(mutex_);startup_cache_cancelled_=true;++generation_;++dirty_;++revision_;
         startup_icons_.clear();recent_icons_.clear();recent_dirty_=true;
         for(const auto& path:icon_visible_)if(overflow_paths_.count(path))entries_.erase(path);
         for(const auto& path:icon_ahead_)if(overflow_paths_.count(path))entries_.erase(path);

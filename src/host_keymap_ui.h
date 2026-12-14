@@ -1,81 +1,13 @@
 #pragma once
 #include "host_keymap.h"
+#include "host_menu_motion.h"
 #include "host_pro_controller.h"
 #include "host_speed.h"
 #include "ui/io_commit_hook.h"
 #include <cmath>
 
 namespace host_keymap {
-inline void blend(uint32_t& dst,uint32_t src,unsigned alpha) {
-    if(alpha>=255u){dst=src|0xff000000u;return;}
-    if(!alpha){dst|=0xff000000u;return;}
-    const unsigned inv=255u-alpha;
-    const unsigned r=(((src&255u)*alpha+(dst&255u)*inv+128u)*257u)>>16;
-    const unsigned g=((((src>>8)&255u)*alpha+((dst>>8)&255u)*inv+128u)*257u)>>16;
-    const unsigned b=((((src>>16)&255u)*alpha+((dst>>16)&255u)*inv+128u)*257u)>>16;
-    dst=0xff000000u|r|(g<<8)|(b<<16);
-}
-inline void rounded(uint32_t* f,size_t pitch,int x,int y,int w,int h,int r,uint32_t color) {
-    if(w<=0||h<=0)return;
-    const int x0=std::max(0,x),x1=std::min(1280,x+w);
-    const int y0=std::max(0,y),y1=std::min(720,y+h);
-    if(x0>=x1||y0>=y1)return;
-    const uint32_t opaque=color|0xff000000u;
-    const float r_in=std::max(0.f,float(r)-0.51f),r_out=float(r)+0.51f;
-    const float r_in_sq=r_in*r_in,r_out_sq=r_out*r_out;
-    if(r>=0&&r*2<=w&&r*2<=h) {
-        const int mid_y0=std::min(y1,std::max(y0,y+r));
-        const int mid_y1=std::max(mid_y0,std::min(y1,y+h-r));
-        const int mid_x0=std::min(x1,std::max(x0,x+r));
-        const int mid_x1=std::max(mid_x0,std::min(x1,x+w-r));
-        for(int yy=mid_y0;yy<mid_y1;++yy) {
-            uint32_t* row=f+size_t(yy)*pitch;
-            std::fill(row+size_t(x0),row+size_t(x1),opaque);
-        }
-        const auto paint_band_row=[&](int yy) {
-            const float dy=std::max(float(y+r)-yy-.5f,std::max(0.f,yy+.5f-float(y+h-r)));
-            const float dy2=dy*dy;
-            uint32_t* row=f+size_t(yy)*pitch;
-            if(mid_x0<mid_x1) {
-                if(dy<=r_in)std::fill(row+size_t(mid_x0),row+size_t(mid_x1),opaque);
-                else {
-                    const unsigned a=unsigned(std::max(0.f,std::min(1.f,float(r)+.5f-dy))*255.f+.5f);
-                    for(int xx=mid_x0;xx<mid_x1;++xx)blend(row[size_t(xx)],opaque,a);
-                }
-            }
-            const auto corner_span=[&](int sx,int ex) {
-                for(int xx=sx;xx<ex;++xx) {
-                    const float dx=std::max(float(x+r)-xx-.5f,std::max(0.f,xx+.5f-float(x+w-r)));
-                    const float d2=dx*dx+dy2;
-                    if(d2<=r_in_sq)row[size_t(xx)]=opaque;
-                    else if(d2<r_out_sq) {
-                        const float coverage=std::max(0.f,std::min(1.f,float(r)+.5f-std::sqrt(d2)));
-                        blend(row[size_t(xx)],opaque,unsigned(coverage*255.f+.5f));
-                    } else row[size_t(xx)]|=0xff000000u;
-                }
-            };
-            corner_span(x0,mid_x0);
-            corner_span(mid_x1,x1);
-        };
-        for(int yy=y0;yy<mid_y0;++yy)paint_band_row(yy);
-        for(int yy=mid_y1;yy<y1;++yy)paint_band_row(yy);
-        return;
-    }
-    for(int yy=y0;yy<y1;++yy) {
-        const float dy=std::max(float(y+r)-yy-.5f,std::max(0.f,yy+.5f-float(y+h-r)));
-        const float dy2=dy*dy;
-        uint32_t* row=f+size_t(yy)*pitch;
-        for(int xx=x0;xx<x1;++xx) {
-            const float dx=std::max(float(x+r)-xx-.5f,std::max(0.f,xx+.5f-float(x+w-r)));
-            const float d2=dx*dx+dy2;
-            if(d2<=r_in_sq)row[size_t(xx)]=opaque;
-            else if(d2<r_out_sq) {
-                const float coverage=std::max(0.f,std::min(1.f,float(r)+.5f-std::sqrt(d2)));
-                blend(row[size_t(xx)],opaque,unsigned(coverage*255.f+.5f));
-            } else row[size_t(xx)]|=0xff000000u;
-        }
-    }
-}
+using host_menu::rounded;
 inline void prompt(uint32_t* f,size_t pitch,int cx,int cy,const std::string& key,int size,const host_menu::CenteredText& center) {
     rounded(f,pitch,cx-size/2,cy-size/2,size,size,size/2,host_menu::color(0x2a2a2a));
     if(key=="+") {
@@ -134,17 +66,29 @@ inline void render_page_background(uint32_t* f,size_t pitch,Page page,const host
     render_tabs(f,pitch,page,center);
     host_menu::rect(f,pitch,32,625,1216,1,host_menu::color(0xdfe4eb));
 }
-inline void render_action_card(uint32_t* f,size_t pitch,int y,int height,bool selected,
-                               const char* title,const char* value,const host_menu::Text& text) {
+inline void action_surface(uint32_t* f,size_t pitch,int y,int height,bool selected) {
     using host_menu::color;
     const auto red=color(0xc81e41);
     rounded(f,pitch,260,y+4,760,height,12,color(0xe4e9ee));
     rounded(f,pitch,260,y,760,height,12,selected?red:color(0xcbd4df));
     rounded(f,pitch,262,y+2,756,height-4,10,selected?color(0xfff6f8):color(0xffffff));
     if(selected)rounded(f,pitch,275,y+(height-42)/2,4,40,2,red);
-    if(text) {
-        text(297,y+13,title,selected?red:color(0x26313e),26,686);
-        text(297,y+49,value,color(0x718094),17,686);
+}
+// Move just the selection surface. Paint all labels afterward so neither a
+// moving card nor its shadow can cover another row's text. The red label and
+// the action always follow the logical row, including during quick reversal.
+inline void action_list(uint32_t* f,size_t pitch,int count,int step,int height,int selected,int delta,
+                        const char* const* titles,const char* const* values,const host_menu::Text& text) {
+    using host_menu::color;
+    for(int i=0;i<count;++i)if(i!=selected||delta)action_surface(f,pitch,191+i*step,height,false);
+    if(selected>=0&&selected<count) {
+        const int y=191+selected*step+std::clamp(delta,-selected*step,(count-1-selected)*step);
+        action_surface(f,pitch,y,height,true);
+    }
+    if(text)for(int i=0;i<count;++i){
+        const int y=191+i*step;
+        text(297,y+13,titles[i],i==selected?color(0xc81e41):color(0x26313e),26,686);
+        text(297,y+49,values[i],color(0x718094),17,686);
     }
 }
 inline void render_game_settings(uint32_t* f,size_t pitch,const Editor& editor,
@@ -165,12 +109,13 @@ inline void render_game_settings(uint32_t* f,size_t pitch,const Editor& editor,
     const char* names[]={"遮罩","滤镜","画面旋转","运行速度","显示帧率"};
     const char* values[]={host_menu::bezel_name(effective.bezel),display_filter::name(effective.filter),
         host_menu::rotation_name(effective.rotation),host_speed::label(speed),effective.show_fps?"开启":"关闭"};
-    for(int i=0;i<int(GameSetting::Count);++i)
-        render_action_card(f,pitch,191+i*85,76,i==int(editor.game_setting),names[i],values[i],text);
+    action_list(f,pitch,int(GameSetting::Count),85,76,int(editor.game_setting),
+                host_menu_motion::offset(host_menu_motion::Lane::GameSettings),names,values,text);
     footer(f,pitch,{{"A","更改并保存"},{"B","返回游戏"}},text,center,right);
 }
 inline void render(uint32_t* f,size_t pitch,const Editor& e,
-                   const host_menu::Text& text,const host_menu::CenteredText& center,const TextRight& right={},host_pro::Preview* preview=nullptr,host_controller::InkMeasure ink_measure=nullptr) {
+                   const host_menu::Text& text,const host_menu::CenteredText& center,const TextRight& right={},host_pro::Preview* preview=nullptr,host_controller::InkMeasure ink_measure=nullptr,
+                   bool can_resume_host=false) {
     const bool saves=e.page==Page::SaveExit;
     if(!f||pitch<1280)return;
     using host_menu::rect;using host_menu::color;
@@ -185,8 +130,8 @@ inline void render(uint32_t* f,size_t pitch,const Editor& e,
         }
         const char* titles[]={"保存即时存档","读取即时存档","删除即时存档","退出游戏"};
         const char* subtitles[]={"保存当前游戏进度","退出当前游戏后恢复已保存进度","删除当前游戏的即时存档","退出到游戏列表"};
-        for(int i=0;i<4;++i)
-            render_action_card(f,pitch,191+i*106,84,i==e.save_selection,titles[i],subtitles[i],text);
+        action_list(f,pitch,4,106,84,e.save_selection,e.pending==Pending::None?
+                    host_menu_motion::offset(host_menu_motion::Lane::SaveExit):0,titles,subtitles,text);
         if(e.pending!=Pending::None) {
             const uint32_t dim=color(0x15202b);
             const unsigned sr=(dim&255u)*104u+128u,sg=((dim>>8)&255u)*104u+128u,sb=((dim>>16)&255u)*104u+128u;
@@ -214,7 +159,9 @@ inline void render(uint32_t* f,size_t pitch,const Editor& e,
                 }
             }
         }
-        footer(f,pitch,{{"A","确认"},{"B",e.pending==Pending::None?"返回":"取消"}},text,center,right);
+        if(can_resume_host&&e.pending==Pending::None)
+            footer(f,pitch,{{"A","确认"},{"B","返回"},{"X","解除宿主暂停"}},text,center,right);
+        else footer(f,pitch,{{"A","确认"},{"B",e.pending==Pending::None?"返回":"取消"}},text,center,right);
         return;
     }
     if(text && !e.note.empty())text(188,88,e.note,e.note_error?red:color(0x208351),15,900);
@@ -222,14 +169,21 @@ inline void render(uint32_t* f,size_t pitch,const Editor& e,
         text(956,121,std::string("手机 ")+phone_names[e.phone],red,18,145);}
     rect(f,pitch,544,111,1,494,color(0xdfe4eb));
     auto b=effective(e.draft,e.standard);
-    for(int p=0;p<PhoneCount;++p) {
-        auto pos=position(p);int x=188+pos.first*111;
-        int y=155+pos.second*62;
-        int h=55;bool selected=p==e.phone;
+    const int phone_dy=e.phase==Phase::Phone?host_menu_motion::offset(host_menu_motion::Lane::KeymapList):0;
+    const auto phone_surface=[&](int p,bool selected,int dy){
+        const auto pos=position(p);
+        const int x=188+pos.first*111,h=55;
+        const int y=155+pos.second*62+std::clamp(dy,-pos.second*62,(6-pos.second)*62);
         rounded(f,pitch,x,y+3,102,h,10,color(0xe4e9ee));
         rounded(f,pitch,x,y,102,h,10,selected?red:line);
         rounded(f,pitch,x+(selected?2:1),y+(selected?2:1),102-(selected?4:2),h-(selected?4:2),9,selected?color(0xfff6f8):color(0xfcfdff));
-        if(center)center(x+51,y+17,phone_names[p],selected?red:ink,21,96);
+    };
+    for(int p=0;p<PhoneCount;++p)if(p!=e.phone||phone_dy)phone_surface(p,false,0);
+    phone_surface(e.phone,true,phone_dy);
+    for(int p=0;p<PhoneCount;++p) {
+        const auto pos=position(p);
+        const int x=188+pos.first*111,y=155+pos.second*62;
+        if(center)center(x+51,y+17,phone_names[p],p==e.phone?red:ink,21,96);
         int count=0;for(int i:b[p])if(i>=0)++count;
         if(!count) {if(center)center(x+51,y+40,"—",muted,12,96);}
         else {
@@ -259,9 +213,11 @@ inline void render(uint32_t* f,size_t pitch,const Editor& e,
         rounded(f,pitch,box,302,164,306,12,color(0xbcc9d6));
         rounded(f,pitch,box+2,304,160,302,10,white);
         int first=std::max(0,std::min(e.choice-2,InputCount-5));
+        const int row_y=(e.choice-first)*48;
+        const int choice_dy=std::clamp(host_menu_motion::offset(host_menu_motion::Lane::KeymapChoice),-row_y,240-row_y);
+        rounded(f,pitch,box+6,310+row_y+choice_dy,152,44,7,color(0xffe7ed));
         for(int row=0;row<6;++row) {
             int option=first+row,y=310+row*48;
-            if(option==e.choice)rounded(f,pitch,box+6,y,152,44,7,color(0xffe7ed));
             if(option==0){if(text)text(box+16,y+14,"未设置",muted,17,135);}
             else {
                 int input=choice_inputs[option];input_prompt(f,pitch,box+30,y+22,input,28,center);

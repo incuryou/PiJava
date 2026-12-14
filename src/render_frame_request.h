@@ -104,17 +104,52 @@ struct ChromeSnapshot {
 struct RgbSnapshot {
     j2me_present::gpu_filter::FrameKey key;
     int rotation=0;
-    uint64_t copies=0,copy_bytes=0,reuses=0;
+    uint64_t copies=0,copy_bytes=0,reuses=0,identical=0;
+    // Monotonic within this owner, including clear() and same-epoch restore.
+    // FrameRequest::sequence still identifies every scheduled presentation.
+    uint64_t revision=0;
     std::shared_ptr<const std::vector<uint8_t>> pixels;
-    void clear(){pixels.reset();}
+    // Late sparse changes can cost a full scan before a full refresh. Once
+    // movement persists, sample just one redraw in sixteen until a hit.
+    unsigned misses=0,skip=0;
+    void clear(){pixels.reset();misses=skip=0;}
     std::shared_ptr<const std::vector<uint8_t>> freeze(const std::vector<uint8_t>& source,
             const j2me_present::gpu_filter::FrameKey& current,int turns,bool dirty) {
         if(dirty||!pixels||key.epoch!=current.epoch||key.frame!=current.frame||
            key.w!=current.w||key.h!=current.h||rotation!=turns||pixels->size()!=source.size()) {
             pixels=std::make_shared<const std::vector<uint8_t>>(source);
-            key=current;rotation=turns;++copies;copy_bytes+=source.size();
+            key=current;rotation=turns;++revision;++copies;copy_bytes+=source.size();
         }else ++reuses;
         return pixels;
+    }
+    // Producer side only. Dirty or newly painted frames can contain the
+    // exact same pixels (e.g. a static menu repainted on every game tick).
+    // Never suppress a presentation: only reuse immutable input after exact
+    // comparison. A single changed byte still follows the full refresh path.
+    void stage(FrameRequest& frame,const std::vector<uint8_t>& source,bool dirty) {
+        const auto& current=frame.key;
+        const bool comparable=frame.shader && pixels && key.epoch==current.epoch
+                && key.w==current.w && key.h==current.h && rotation==frame.rotation
+                && pixels->size()==source.size() && !source.empty();
+        bool same=false;
+        if(!comparable)misses=skip=0;
+        else if(dirty||key.frame!=current.frame){
+            if(skip)--skip;
+            else if(std::memcmp(source.data(),pixels->data(),source.size())==0){
+                same=true;misses=0;
+            }else if(++misses>=4){misses=4;skip=15;}
+        }
+        if(same){
+            key=current;frame.rgb=pixels;++reuses;++identical;
+            frame.invalidate=false;
+        }else{
+            frame.rgb=freeze(source,current,frame.rotation,dirty);
+            frame.invalidate=dirty||!frame.shader;
+        }
+        // This is an upload-cache identity, not the logical draw counter.
+        // Filter, mode, epoch and extent stay in the key. Version the RGB
+        // even when the logical frame repeats, moves backwards or is skipped.
+        if(frame.shader)frame.key.frame=revision;
     }
 };
 }

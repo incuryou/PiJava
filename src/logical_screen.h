@@ -12,18 +12,71 @@ inline bool valid_extent(int w,int h) {
     return w>=1&&h>=1&&w<=max_axis&&h<=max_axis&&int64_t(w)*h<=max_pixels;
 }
 inline bool valid(int w,int h) { return w>=min_axis&&h>=min_axis&&valid_extent(w,h); }
-inline bool parse(std::string text,int& w,int& h) {
-    if(text.size()>32)return false;
-    if(!text.empty()&&text.back()=='\n')text.pop_back();
-    if(!text.empty()&&text.back()=='\r')text.pop_back();
-    size_t x=text.find('x');if(x==std::string::npos||x==0||x+1==text.size())return false;
-    int a=0,b=0;
-    for(size_t i=0;i<text.size();++i) {
-        if(i==x)continue;
-        if(text[i]<'0'||text[i]>'9')return false;
-        int& n=i<x?a:b;n=n*10+(text[i]-'0');if(n>max_axis)return false;
+// Short bounded dimensions shared by .screen, vendor attributes and filename hints.
+// The menu always saves ASCII WxH. Never infer from two
+// independent numbers (years, version strings, JAR sizes, directory names).
+// The Switch keyboard and Chinese filenames can supply full-width digits
+// even with an ASCII 'x'. Narrow just U+FF10..FF19 and U+3000; leave other
+// UTF-8, unknown punctuation and the game's actual filename untouched.
+inline std::string narrow_dimension_text(std::string text) {
+    size_t out=0;
+    for(size_t i=0;i<text.size();) {
+        if(text.size()-i>=3) {
+            const auto last=static_cast<unsigned char>(text[i+2]);
+            if(text[i]=='\xef'&&text[i+1]=='\xbc'&&last>=0x90&&last<=0x99) {
+                text[out++]=char('0'+last-0x90);i+=3;continue;
+            }
+            if(text[i]=='\xe3'&&text[i+1]=='\x80'&&last==0x80) {
+                text[out++]=' ';i+=3;continue;
+            }
+        }
+        text[out++]=text[i++];
     }
-    if(!valid(a,b))return false;w=a;h=b;return true;
+    text.resize(out);
+    return text;
+}
+inline bool dimension_digit(char c) {return c>='0'&&c<='9';}
+inline size_t skip_space(const std::string& s,size_t p) {
+    while(p<s.size()&&(s[p]==' '||s[p]=='\t'))++p;
+    return p;
+}
+inline size_t separator_bytes(const std::string& s,size_t p) {
+    if(p>=s.size())return 0;
+    if(s[p]=='x'||s[p]=='X'||s[p]=='*')return 1;
+    if(s.compare(p,2,u8"×")==0)return 2;
+    if(s.compare(p,3,u8"ｘ")==0||s.compare(p,3,u8"Ｘ")==0||s.compare(p,3,u8"＊")==0)return 3;
+    return 0;
+}
+inline bool read_pair(const std::string& s,size_t start,size_t& end,int& w,int& h) {
+    size_t p=start;
+    auto number=[&](int& out){
+        if(p>=s.size()||!dimension_digit(s[p]))return false;
+        while(p<s.size()&&dimension_digit(s[p])){
+            out=out*10+(s[p++]-'0');
+            if(out>max_axis||p-start>32)return false;
+        }
+        return true;
+    };
+    int a=0,b=0;
+    if(!number(a))return false;
+    p=skip_space(s,p);
+    const size_t len=separator_bytes(s,p);
+    if(!len)return false;
+    p=skip_space(s,p+len);
+    if(!number(b)||!valid(a,b))return false;
+    w=a;h=b;end=p;return true;
+}
+inline bool parse(const std::string& raw,int& w,int& h) {
+    if(raw.size()>32)return false;
+    const auto text=narrow_dimension_text(raw);
+    size_t p=text.compare(0,3,"\xef\xbb\xbf")==0?3:0;
+    int a=0,b=0;
+    if(!read_pair(text,skip_space(text,p),p,a,b))return false;
+    p=skip_space(text,p);
+    if(p<text.size()&&text[p]=='\r')++p;
+    if(p<text.size()&&text[p]=='\n')++p;
+    if(p!=text.size())return false;
+    w=a;h=b;return true;
 }
 // Missing sidecar is the default. Bad/unreadable files never select a size.
 inline int sidecar(const std::string& jar,int& w,int& h) {

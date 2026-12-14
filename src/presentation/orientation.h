@@ -1,6 +1,8 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <cstring>
 #include <vector>
 
 // Host-only RGB presentation transform. The logical framebuffer is never changed.
@@ -33,16 +35,26 @@ public:
             epoch_ == epoch && frame_ == frame) return rotated_;
 
         rotated_.resize(size_t(w) * size_t(h) * 3);
-        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
-            int dx, dy;
-            if (turns == 1) { dx = h - 1 - y; dy = x; }
-            else if (turns == 2) { dx = w - 1 - x; dy = h - 1 - y; }
-            else { dx = y; dy = w - 1 - x; }
-            const size_t src = (size_t(y) * w + x) * 3;
-            const size_t dst = (size_t(dy) * width_ + dx) * 3;
-            rotated_[dst] = rgb[src];
-            rotated_[dst + 1] = rgb[src + 1];
-            rotated_[dst + 2] = rgb[src + 2];
+        if (turns == 2) {
+            const size_t count = size_t(w)*h;
+            for (size_t i = 0; i < count; ++i)
+                std::memcpy(rotated_.data() + 3*(count-1-i), rgb.data() + 3*i, 3);
+        } else {
+            // Work on a narrow strip of source rows at a time. Writes are
+            // contiguous in each destination row, even at non-square extents.
+            constexpr int strip = 24;
+            const int stride = (turns == 1 ? -w : w)*3;
+            for (int x0 = 0; x0 < h; x0 += strip) {
+                const int n = std::min(strip, h-x0);
+                const int sy = turns == 1 ? h-1-x0 : x0;
+                for (int y = 0; y < w; ++y) {
+                    const int sx = turns == 1 ? y : w-1-y;
+                    const auto* src = rgb.data() + (sy*w + sx)*3;
+                    auto* dst = rotated_.data() + (y*h + x0)*3;
+                    for (int i = 0; i < n; ++i)
+                        std::memcpy(dst + 3*i, src + stride*i, 3);
+                }
+            }
         }
         source_ = rgb.data(); source_width_ = w; source_height_ = h;
         turns_ = turns; epoch_ = epoch; frame_ = frame; valid_ = true;

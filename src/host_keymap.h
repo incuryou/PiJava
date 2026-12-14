@@ -64,6 +64,7 @@ inline std::set<int> codes(const Config& c,bool standard,uint32_t held) {
 struct Tracker {
     std::set<int> pressed;
     template<class Emit> void update(const std::set<int>& next,Emit emit) {
+        if(pressed==next)return; // no edges, including a second physical binding for the same code
         for(int key:pressed)if(!next.count(key))emit(key,true);
         for(int key:next)if(!pressed.count(key))emit(key,false);
         pressed=next;
@@ -229,6 +230,7 @@ inline void move_phone(Editor& e,int dx,int dy) {
 enum class Action { Up, Down, Left, Right, Confirm, Back, Reset, Global, Save, Close, PreviousPage, NextPage, Clear };
 enum class Result { None, Close, Save, SaveInstant, DeleteInstant, ExitGame, LoadInstant };
 inline Result act(Editor& e,Action a) {
+    constexpr const char* pending_choice="请先按 A 确认或按 B 取消选择，再按 + 保存";
     if(a!=Action::Up&&a!=Action::Down&&a!=Action::Left&&a!=Action::Right)e.choice_repeat.reset();
     if(a==Action::Close)return Result::Close;
     if(a==Action::PreviousPage || a==Action::NextPage) {
@@ -256,12 +258,22 @@ inline Result act(Editor& e,Action a) {
         }
         return Result::None;
     }
-    if(a==Action::Save)return Result::Save;
+    if(a==Action::Save){
+        // A highlighted choice is not part of the draft until A confirms it.
+        if(e.phase==Phase::Choice){
+            e.note=pending_choice;
+            e.note_error=true;return Result::None;
+        }
+        return Result::Save;
+    }
     if(a==Action::Clear){e.draft={false,empty_bindings()};e.slot_edits.clear();e.replace_mapping=true;e.phase=Phase::Phone;e.note="已清除全部映射，请按 + 保存";e.note_error=false;return Result::None;}
     if(a==Action::Reset){e.draft=Config{};e.slot_edits.clear();e.replace_mapping=true;e.phase=Phase::Phone;e.note="已恢复默认，请按 + 保存";e.note_error=false;return Result::None;}
     if(a==Action::Global){e.global=!e.global;e.note=e.global?"已切换为全局映射，请按 + 保存":"已切换为当前游戏映射，请按 + 保存";e.note_error=false;return Result::None;}
     if(a==Action::Back) {
-        if(e.phase==Phase::Choice)e.phase=Phase::Slot;
+        if(e.phase==Phase::Choice){
+            e.phase=Phase::Slot;
+            if(e.note_error&&e.note==pending_choice){e.note.clear();e.note_error=false;}
+        }
         else if(e.phase==Phase::Slot)e.phase=Phase::Phone;
         else return Result::Close;
     } else if(a==Action::Confirm) {

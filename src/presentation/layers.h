@@ -28,8 +28,7 @@ inline bool game_rgba(const std::vector<uint8_t>& rgb,int w,int h,std::vector<ui
             out[p]=out[p+1]=out[p+game_w]=out[p+game_w+1]=c;
         }
     } else {
-        const logical_screen::View view(w,h);
-        for(int y=0;y<game_h;++y)for(int x=0;x<game_w;++x)out[size_t(y)*game_w+x]=view.sample(rgb.data(),x,y);
+        display_filter::render(out.data(),game_w,rgb.data(),w,h,filter);
     }
     return true;
 }

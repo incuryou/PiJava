@@ -8,7 +8,7 @@ namespace detail {
 struct Reader{const std::vector<uint8_t>& b;size_t p=0;bool ok=true;uint32_t get(int n){if(!ok||size_t(n)>b.size()-p){ok=false;return 0;}uint32_t v=0;while(n--)v=(v<<8)|b[p++];return v;}void skip(size_t n){if(!ok||n>b.size()-p)ok=false;else p+=n;}};
 struct Entry{int tag=0,index=0;int32_t value=0;std::string text;};
 struct Getter{bool declared=false,constant=false;int value=0;};
-struct Info{std::string name,parent;Getter w,h;bool abstract=false;};
+struct Info{std::string name,parent;Getter w,h;bool abstract=false,has_child=false;};
 inline bool parse(const std::vector<uint8_t>& bytes,Info& out){
  Reader r{bytes};if(r.get(4)!=0xcafebabe)return false;r.skip(4);const auto count=r.get(2);if(!count)return false;std::vector<Entry> cp(count);
  for(uint32_t i=1;i<count&&r.ok;++i){auto& e=cp[i];e.tag=r.get(1);switch(e.tag){
@@ -48,14 +48,22 @@ inline Result inspect(const std::unordered_map<std::string,std::vector<uint8_t>>
   detail::Info info;if(!detail::parse(file.second,info))return {0,0,false,true,"malformed_class"};
   if(!classes.emplace(info.name,info).second)return {0,0,false,true,"duplicate_class"};
  }
+ // Mark parents in one pass without inserting missing external API classes.
+ // Re-scanning the full archive for every leaf made cold launch quadratic.
+ for(const auto& item:classes){
+  auto parent=classes.find(item.second.parent);
+  if(parent!=classes.end())parent->second.has_child=true;
+ }
  Result out;
  for(const auto& item:classes){
-  if(item.second.abstract)continue;
-  bool has_child=false;for(const auto& candidate:classes)if(candidate.second.parent==item.first){has_child=true;break;}
-  if(has_child)continue;
+  if(item.second.abstract||item.second.has_child)continue;
   const detail::Info* c=&item.second;detail::Getter w,h;bool canvas=false;
   for(int depth=0;depth<64&&c;++depth){if(!w.declared&&c->w.declared)w=c->w;if(!h.declared&&c->h.declared)h=c->h;
-   if(c->parent=="javax/microedition/lcdui/Canvas"||c->parent=="javax/microedition/lcdui/game/GameCanvas"){canvas=true;break;}
+   // The frozen API also provides Nokia FullCanvas extends Canvas. Like
+   // GameCanvas, its class bytes normally are not in the application's JAR.
+   if(c->parent=="javax/microedition/lcdui/Canvas"||
+      c->parent=="javax/microedition/lcdui/game/GameCanvas"||
+      c->parent=="com/nokia/mid/ui/FullCanvas"){canvas=true;break;}
    auto next=classes.find(c->parent);c=next==classes.end()?nullptr:&next->second;
   }
   if(!canvas)continue;

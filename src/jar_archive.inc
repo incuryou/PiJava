@@ -11,7 +11,7 @@ static constexpr ArchiveLoadLimits kJarLoadLimits{32u*1024*1024,16u*1024*1024,64
 // Transactional, chunked read: do not trust seek/tell, and preserve out on any
 // size or I/O failure. The extra chunk is stack-only and is never retained.
 static bool read_stream_bounded(std::istream& in, std::vector<uint8_t>& out,
-        size_t limit, std::string& err) {
+        size_t limit, std::string& err, uint64_t size_hint=0, std::filebuf* file=nullptr) {
     err.clear();
     std::vector<uint8_t> bytes;
     // Custom helper policies must also fit the destination container contract.
@@ -27,14 +27,34 @@ static bool read_stream_bounded(std::istream& in, std::vector<uint8_t>& out,
         if(n>limit-bytes.size()) {
             err="JAR resource budget exceeded: input bytes"; return false;
         }
+        // Never use a size hint to admit, reject, truncate or skip an I/O.
+        // Only speculate after seeing >64 KiB; small files and arbitrary
+        // streams keep the original path. The Switch launcher already has
+        // a regular-file stamp. Desktop filebuf can hint the bytes left.
+        if(n && bytes.size()>=64*1024 && bytes.size()==bytes.capacity()) {
+            if(bytes.size()==64*1024 && !size_hint && file) {
+                const auto left=file->in_avail();
+                if(left>0 && uint64_t(left)<=limit-bytes.size()-n)
+                    size_hint=bytes.size()+n+size_t(left);
+            }
+            // Avoid a large speculative allocation if a stamped file has
+            // shrunk: require actual progress before trusting a larger hint.
+            if(size_hint>128*1024 && size_hint<=limit && size_hint/16<=bytes.size()) {
+                bytes.reserve(size_t(size_hint));size_hint=0;
+            }
+        }
+        // A growing file can outlive a stale hint. Do not let doubling an
+        // irregular capacity cross the input budget.
+        if(n>bytes.capacity()-bytes.size() && bytes.capacity()>limit/2)
+            bytes.reserve(limit);
         bytes.insert(bytes.end(),chunk,chunk+n);
         if(in.eof()) {out.swap(bytes);return true;}
     }
 }
-static bool read_jar(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+static bool read_jar(const std::string& path, std::vector<uint8_t>& out, std::string& err, uint64_t size_hint=0) {
     std::ifstream in(path,std::ios::binary);
     if(!in) {err="cannot read JAR: "+path;return false;}
-    return read_stream_bounded(in,out,kJarLoadLimits.input_bytes,err);
+    return read_stream_bounded(in,out,kJarLoadLimits.input_bytes,err,size_hint,in.rdbuf());
 }
 
 static uint32_t crc32(const uint8_t* data, size_t n);

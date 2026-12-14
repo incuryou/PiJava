@@ -2,6 +2,7 @@
 // ZIP end-record lookup for launcher metadata readers.
 #include "menu_metadata_state.h"
 #include "puff_init.h"
+#include "archive_crc32.h"
 #include <algorithm>
 #include <array>
 #include <string_view>
@@ -21,12 +22,7 @@ inline bool ascii_equal(std::string_view a, std::string_view b) {
 }
 
 inline uint32_t crc32(const uint8_t* data, size_t size) {
-    uint32_t crc = ~0u;
-    for (size_t i = 0; i < size; ++i) {
-        crc ^= data[i];
-        for (int bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1)));
-    }
-    return ~crc;
+    return archive_crc32::compute(data,size);
 }
 
 struct EndRecord {

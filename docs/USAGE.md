@@ -1,6 +1,6 @@
 # 使用 Pi Java 模拟器
 
-在支持自制软件的 Switch 环境中，从 Homebrew Menu 启动 NRO，或运行已安装的独立 NSP。将你有权使用的游戏 JAR 放入 SD 卡的 `switch/j2me/games/`。[下载 R53-fix](https://github.com/incuryou/PiJava/releases/tag/v0.2.130-R53-fix)
+在支持自制软件的 Switch 环境中，安装并启动独立 NSP，无需外置 NRO。将你有权使用的游戏 JAR 放入 SD 卡的 `switch/j2me/games/`。[下载 R53-fit12](https://github.com/incuryou/PiJava/releases/tag/v0.2.130-R53-fit12)
 
 ## 游戏列表
 
@@ -28,6 +28,10 @@
 GPU 版提供双线性、Scale2x、LCD、CRT 和 ScanlinesDX 滤镜，并提供 CPU 回退。
 
 ## 即时存档和跨章节继承
+
+升级前请备份旧安装包、原 JAR、存档和设置。fit12 必要时会在即时存档中写入暂停归属或待恢复请求（`PLC1`）。旧版未记录的暂停归属不能事后补回；带新记录的档案不能在 fit10 恢复。回退时请使用升级前的备份。
+
+读档后，游戏自主暂停由游戏自行请求恢复。如果「存档与退出」出现「X 解除宿主暂停」，请松开包括 L3 在内的全部按键并离开触摸屏，再单独新按 X。
 
 **即时存档** 位于 `switch/j2me/state/`，恢复时需要 SHA-256 匹配的原始 JAR。当前写入 J2S6，内含 J2S5 状态。部分旧 J2S6 和 J2S5 在通过类布局及栈帧检查后可以恢复。使用其他自编译类库生成的档案通常需要对应 API 指纹。[R53-fix 的恢复验证](R53-fix.md)
 

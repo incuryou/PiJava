@@ -2,6 +2,7 @@
 #include "menu_metadata_state.h"
 #include "menu_directory.h"
 #include "suite_identity.h"
+#include "archive_crc32.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -104,12 +105,7 @@ class Store {
     }
     std::string file(const std::string& k,const char* suffix) const { return directory_+"/"+k+suffix; }
     static uint32_t crc32(const uint8_t* p,size_t n) {
-        uint32_t crc=~uint32_t(0);
-        for(size_t i=0;i<n;++i) {
-            crc^=p[i];
-            for(int bit=0;bit<8;++bit) crc=(crc>>1)^((crc&1)?0xedb88320u:0u);
-        }
-        return ~crc;
+        return archive_crc32::compute(p,n);
     }
     static void put32(std::vector<uint8_t>& b,size_t at,uint32_t x) {
         for(size_t i=0;i<4;++i) b[at+i]=uint8_t(x>>(8*i));

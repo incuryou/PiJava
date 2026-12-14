@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 
 namespace host_display { struct Preferences; }
@@ -38,8 +39,10 @@ struct L3SettingsSession {
     int view_bezel = 4;
     int view_filter = 0;
     bool view_show_fps = true;
-    bool speed_primed = false;
-    std::map<std::string, int> speeds;
+    // One immutable file image per open editor and SHA. A coalesced
+    // request needs just the base plus this game's new scalar value.
+    std::shared_ptr<const std::map<std::string, int>> speed_base;
+    int selected_speed = 0;
     void clear() { *this = L3SettingsSession{}; }
 };
 

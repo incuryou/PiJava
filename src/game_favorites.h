@@ -13,6 +13,7 @@ private:
 public:
     bool contains(const std::string& path)const{return ranks.count(path)!=0;}
     bool empty()const{return ranks.empty();}
+    const std::vector<std::string>& favorite_paths()const{return ordered;}
     bool load(const std::string& file){
         writable=false;errno=0;FILE* f=std::fopen(file.c_str(),"rb");
         if(!f&&errno==ENOENT){errno=0;f=std::fopen((file+".previous").c_str(),"rb");if(!f&&errno==ENOENT){assign({});writable=true;return true;}}

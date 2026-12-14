@@ -286,6 +286,37 @@ private:
             for(auto& v:p.voices)if(v.active){double age=double(p.frame-v.begin)/SampleRate;v.phase=std::fmod(age*frequencies_[size_t(v.note)],1.0);if((v.released&&p.frame-v.release>=3840)||(v.channel==9&&age>1))v.active=false;}}
     }
     static int16_t quantize(double x) {x=std::max(-1.0,std::min(1.0,x));return int16_t(std::lrint(x*32767));}
+
+    // A single unity-rate source can advance in one block only if no loop,
+    // EndOfMedia or fractional-rate transition is due inside this call.
+    static bool renderSingleBlock(Player& p,int16_t* out,size_t frames) {
+        if(p.rate!=100000 || p.rateFraction || p.frame>=p.frames)return false;
+        const uint64_t left=p.frames-p.frame;
+        if(frames>left || (frames==left && p.remaining==1))return false;
+        if(p.midi) {
+            // A muted voice still evolves. Only an actual rest between MIDI
+            // events may skip the synth; the next call handles a boundary event.
+            if(p.cursor<p.events.size() && p.events[p.cursor].at<p.frame+frames)return false;
+            for(const auto& voice:p.voices)if(voice.active)return false;
+            if(out)std::fill_n(out,frames*2,int16_t(0));
+        } else if(out) {
+            if(!p.volume)std::fill_n(out,frames*2,int16_t(0));
+            else {
+                if(p.pcmRate!=SampleRate)return false;
+                const int16_t* src=p.pcm.data()+size_t(p.frame)*size_t(p.pcmChannels);
+                const double gain=p.volume/100.0;
+                // Preserve division, gain and lrint order; a raw copy would
+                // differ at the endpoints because the output scale is 32767.
+                if(p.pcmChannels==2) {
+                    for(size_t i=0;i<frames*2;++i)out[i]=quantize((src[i]/32768.0)*gain);
+                } else {
+                    for(size_t i=0;i<frames;++i)out[2*i]=out[2*i+1]=quantize((src[i]/32768.0)*gain);
+                }
+            }
+        }
+        p.frame+=frames;
+        return true;
+    }
 public:
     Engine() {constexpr double pi=3.14159265358979323846;for(size_t i=0;i<sine_.size();++i)sine_[i]=std::sin(2*pi*i/sine_.size());for(size_t i=0;i<frequencies_.size();++i)frequencies_[i]=440*std::pow(2.0,(double(i)-69)/12);}
     void setDecoder(Decoder decoder){decoder_=decoder;}
@@ -376,7 +407,24 @@ public:
     int restore(const std::vector<SavedPlayer>& saved) {
         int restored = 0;
         for (const auto& s : saved) {
-            if (s.handle <= 0 || s.events.size() > MaxEvents) continue;
+            // Only load() can issue a handle: it is unique and leaves room for
+            // nextHandle_ = handle+1. Check budgets before copying a saved PCM.
+            if (s.handle <= 0 || s.handle == std::numeric_limits<int>::max() ||
+                player(s.handle) || s.events.size() > MaxEvents) continue;
+            const size_t room = MaxTotalBytes - totalBytes_;
+            const size_t eventBytes = s.events.size() * sizeof(Event);
+            if (eventBytes > room || s.pcm.size() > (room-eventBytes)/sizeof(int16_t)) continue;
+            if (s.midi) {
+                // Saved events bypass the SMF parser. Recheck 7-bit note and
+                // controller data and monotonic frames before seek dispatches.
+                uint64_t last = 0;
+                bool valid = true;
+                for (const auto& e : s.events) {
+                    if (e.at < last || e.at > MaxFrames || (e.a | e.b) > 127) { valid = false; break; }
+                    last = e.at;
+                }
+                if (!valid || !last) continue;
+            }
             Player* slot = nullptr;
             for (auto& p : players_) if (!p.handle) { slot = &p; break; }
             if (!slot) break;
@@ -387,13 +435,12 @@ public:
             p.events.reserve(s.events.size());
             for (const auto& e : s.events) { Event ev; ev.at = e.at; ev.order = e.order; ev.tempo = e.tempo; ev.status = e.status; ev.a = e.a; ev.b = e.b; p.events.push_back(ev); }
             if (p.midi) p.frames = p.events.empty() ? 0 : p.events.back().at;
-            else if ((p.pcmChannels == 1 || p.pcmChannels == 2) && p.pcmRate >= 1000 && !p.pcm.empty() && p.pcm.size() % size_t(p.pcmChannels) == 0) {
+            else if ((p.pcmChannels == 1 || p.pcmChannels == 2) && p.pcmRate >= 1000 && p.pcmRate <= 192000 && !p.pcm.empty() && p.pcm.size() % size_t(p.pcmChannels) == 0) {
                 const size_t count = p.pcm.size() / size_t(p.pcmChannels);
                 p.frames = (uint64_t(count) * SampleRate + p.pcmRate - 1) / p.pcmRate;
             }
             if (!p.frames || p.frames > MaxFrames) continue;
-            p.bytes = p.pcm.size() * sizeof(int16_t) + p.events.size() * sizeof(Event);
-            if (p.bytes > MaxTotalBytes - totalBytes_) continue;
+            p.bytes = p.pcm.size() * sizeof(int16_t) + eventBytes;
             seekInternal(p, std::min(s.frame, p.frames));
             if(s.state==Started)admitVoices(p);
             p.state = s.state == Started ? Started : Prefetched;
@@ -411,11 +458,19 @@ public:
     void render(int16_t* stereo,size_t frames) {
         P7_SCOPE(AudioMix);
         if(frames>std::numeric_limits<size_t>::max()/2)return;
-        if(stereo)std::fill(stereo,stereo+frames*2,int16_t(0));
-        if(paused_)return;
-        std::array<Player*,MaxHandles> active{};size_t activeCount=0;
-        for(auto& p:players_)if(p.handle&&p.state==Started)active[activeCount++]=&p;
-        if(!activeCount)return;
+        if(!frames)return;
+        std::array<Player*,MaxHandles> active;
+        static_assert(std::tuple_size<decltype(Player::voices)>::value<=255,"voiceEnd must fit in one byte");
+        std::array<uint8_t,MaxHandles> voiceEnd;
+        size_t activeCount=0;
+        if(!paused_)for(auto& p:players_)if(p.handle&&p.state==Started){
+            active[activeCount]=&p;
+            voiceEnd[activeCount]=uint8_t(p.voices.size());
+            ++activeCount;
+        }
+        // An active mix overwrites both channels of every frame, even after END.
+        if(!activeCount){if(stereo)std::fill(stereo,stereo+frames*2,int16_t(0));return;}
+        if(activeCount==1 && renderSingleBlock(*active[0],stereo,frames))return;
         for(size_t f=0;f<frames;++f) {
             double left=0,right=0;
             for(size_t a=0;a<activeCount;++a) {
@@ -423,11 +478,32 @@ public:
                 while(p.frame>=p.frames) {if(p.remaining==-1||p.remaining>1){if(p.remaining>1)--p.remaining;uint64_t extra=p.frame-p.frames;int fraction=p.rateFraction;rewind(p);p.frame=extra;p.rateFraction=fraction;}else {p.frame=p.frames;p.rateFraction=0;p.state=Prefetched;p.voices={};if(ends_.size()<64)ends_.push_back(p.handle);break;}}
                 if(p.state!=Started)continue;
                 double l=0,r=0;
-                if(p.midi) {while(p.cursor<p.events.size()&&p.events[p.cursor].at<=p.frame)dispatch(p,p.events[p.cursor++]);
-                    for(auto& v:p.voices)if(v.active) {double sample=voiceSample(p,v);const auto& channel=p.channels[size_t(v.channel)];l+=sample*channel.panLeft;r+=sample*channel.panRight;}}
-                else {uint64_t pos=p.frame*p.pcmRate;size_t index=size_t(pos/SampleRate);double fraction=double(pos%SampleRate)/SampleRate;
+                if(p.midi) {
+                    // Only dispatch can activate a slot during this render call. A
+                    // rewind can only clear slots. Recheck the upper bound after
+                    // events and keep the original ascending accumulation order.
+                    auto& end=voiceEnd[a];
+                    while(p.cursor<p.events.size()&&p.events[p.cursor].at<=p.frame){
+                        dispatch(p,p.events[p.cursor++]);
+                        end=uint8_t(p.voices.size());
+                    }
+                    while(end&&!p.voices[end-1].active)--end;
+                    for(unsigned i=0;i<end;++i){
+                        auto& v=p.voices[i];if(!v.active)continue;
+                        double sample=voiceSample(p,v);const auto& channel=p.channels[size_t(v.channel)];
+                        l+=sample*channel.panLeft;r+=sample*channel.panRight;
+                    }
+                } else if(p.pcmRate==SampleRate&&!p.rateFraction) {
+                    // At an integral 48 kHz source frame the interpolation weight
+                    // is zero. A previous rate change can leave a fractional phase.
+                    const size_t index=size_t(p.frame)*size_t(p.pcmChannels);
+                    l=p.pcm[index]/32768.0;
+                    r=p.pcmChannels==2?p.pcm[index+1]/32768.0:l;
+                } else {uint64_t pos=p.frame*p.pcmRate;size_t index=size_t(pos/SampleRate);double fraction=double(pos%SampleRate)/SampleRate;
                     if(p.rateFraction){fraction+=double(p.rateFraction)*p.pcmRate/(100000.0*SampleRate);index+=size_t(fraction);fraction-=size_t(fraction);}
-                    size_t count=p.pcm.size()/size_t(p.pcmChannels);size_t next=std::min(index+1,count-1);index=std::min(index,count-1);
+                    // Load and restore admit only mono or stereo PCM.
+                    size_t count=p.pcmChannels==2?p.pcm.size()/2:p.pcm.size();
+                    size_t next=std::min(index+1,count-1);index=std::min(index,count-1);
                     l=(p.pcm[index*size_t(p.pcmChannels)]*(1-fraction)+p.pcm[next*size_t(p.pcmChannels)]*fraction)/32768.0;
                     if(p.pcmChannels==2)r=(p.pcm[index*2+1]*(1-fraction)+p.pcm[next*2+1]*fraction)/32768.0;else r=l;}
                 left+=l*(p.volume/100.0);right+=r*(p.volume/100.0);

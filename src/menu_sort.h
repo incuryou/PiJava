@@ -27,14 +27,16 @@ inline uint32_t next_cp(const std::string& s,size_t& i){
     if(i>=s.size())return 0;
     const unsigned char c=static_cast<unsigned char>(s[i]);
     if(c<0x80){++i;return c;}
-    const int need=c<0xE0?1:c<0xF0?2:c<0xF8?3:0;
-    if(!need||i+1+size_t(need)>s.size()){++i;return c;}
+    const int need=c<0xE0?1:c<0xF0?2:3;
+    if(c<0xC2||c>0xF4||s.size()-i<=size_t(need)){++i;return c;}
     uint32_t cp=c&(need==1?0x1Fu:need==2?0x0Fu:0x07u);
     for(int k=1;k<=need;++k){
         const unsigned char d=static_cast<unsigned char>(s[i+size_t(k)]);
         if((d&0xC0)!=0x80){++i;return c;}
         cp=(cp<<6)|(d&0x3Fu);
     }
+    const uint32_t min=need==1?0x80u:need==2?0x800u:0x10000u;
+    if(cp<min||cp>0x10ffffu||(cp>=0xd800u&&cp<=0xdfffu)){++i;return c;}
     i+=1+size_t(need);
     return cp;
 }
@@ -122,61 +124,59 @@ inline int compare_name(const std::string& a,const std::string& b){
     return syllables? (syllables<0?-1:1) : codepoints;
 }
 class Index {
-    struct CachedUnit {
-        NameUnit::Kind kind = NameUnit::Other;
-        unsigned char primary = 0;
-        const char* pinyin = "";
-        uint32_t cp = 0;
-        uint32_t digit_off = 0, digit_len = 0;
-    };
+    // Binary primary collation key. One byte per letter/unmapped code point
+    // instead of retaining a pointer-rich structure per decoded unit. Only
+    // primary ties need a syllable/code-point key.
     struct NameKey {
-        std::vector<CachedUnit> units;
+        std::string primary,tie;
+        bool secondary=false, raw=false;
     };
     static NameKey build_name_key(const std::string& s) {
         NameKey out;
-        out.units.reserve(std::min<size_t>(s.size(), 32));
-        size_t i = 0;
-        while (i < s.size()) {
-            const NameUnit u = next_unit(s, i);
-            CachedUnit cu;
-            cu.kind = u.kind;
-            cu.primary = u.primary;
-            cu.pinyin = u.pinyin;
-            cu.cp = u.cp;
-            if (u.kind == NameUnit::Digit && u.digits && u.digit_len) {
-                cu.digit_off = uint32_t(u.digits - s.data());
-                cu.digit_len = uint32_t(u.digit_len);
+        out.primary.reserve(s.size());
+        for(size_t i=0;i<s.size();){
+            const auto u=next_unit(s,i);
+            if(u.kind==NameUnit::Digit){
+                // A digit sorts between '/' and ':'. Among two digit runs
+                // compare significant length first, then significant bytes;
+                // an ff continuation keeps arbitrarily long lengths ordered.
+                out.primary.push_back('0');
+                size_t n=u.digit_len;
+                while(n>=255){out.primary.push_back(char(255));n-=255;}
+                out.primary.push_back(char(n));
+                if(u.digit_len)out.primary.append(u.digits,u.digit_len);
+            }else{
+                const int rank=rank_primary(u);
+                if(rank>='0'&&rank<='9'){out.raw=true;break;}
+                out.primary.push_back(char(rank==0x100?255:rank));
+                out.secondary=out.secondary||u.cp>=128u;
             }
-            out.units.push_back(cu);
         }
         return out;
     }
-    static int compare_cached_key(const NameKey& a, const std::string& sa,
-                                  const NameKey& b, const std::string& sb) {
-        const size_t n = std::min(a.units.size(), b.units.size());
-        int syllables = 0, codepoints = 0;
-        for (size_t k = 0; k < n; ++k) {
-            const auto& x = a.units[k];
-            const auto& y = b.units[k];
-            int primary = 0;
-            if (x.kind == NameUnit::Digit && y.kind == NameUnit::Digit) {
-                if (x.digit_len != y.digit_len) primary = x.digit_len < y.digit_len ? -1 : 1;
-                else if (x.digit_len) {
-                    const int c = std::memcmp(sa.data() + x.digit_off, sb.data() + y.digit_off, x.digit_len);
-                    primary = c < 0 ? -1 : c > 0 ? 1 : 0;
-                }
-            } else {
-                const int rx = (x.kind == NameUnit::Digit || x.kind == NameUnit::Letter || x.cp < 128u) ? int(x.primary) : 0x100;
-                const int ry = (y.kind == NameUnit::Digit || y.kind == NameUnit::Letter || y.cp < 128u) ? int(y.primary) : 0x100;
-                primary = rx < ry ? -1 : rx > ry ? 1 : 0;
+    static void build_tie(NameKey& key,const std::string& s) {
+        // Primary ties have matching unit counts and digit positions.
+        // Syllables terminate with zero, then code points use big-endian
+        // bytes. Numeric runs have no secondary or tertiary weight.
+        std::string cps;cps.reserve(s.size());
+        key.tie.reserve(s.size()*3);
+        for(size_t i=0;i<s.size();){
+            const auto u=next_unit(s,i);
+            key.tie.append(u.pinyin);key.tie.push_back(0);
+            if(u.kind!=NameUnit::Digit){
+                cps.push_back(char(u.cp>>16));cps.push_back(char(u.cp>>8));cps.push_back(char(u.cp));
             }
-            if (primary) return primary;
-            if (!syllables && x.pinyin != y.pinyin) syllables = std::strcmp(x.pinyin, y.pinyin);
-            if (!codepoints && x.kind != NameUnit::Digit && x.cp != y.cp)
-                codepoints = x.cp < y.cp ? -1 : 1;
         }
-        if (a.units.size() != b.units.size()) return a.units.size() > b.units.size() ? 1 : -1;
-        return syllables ? (syllables < 0 ? -1 : 1) : codepoints;
+        key.tie.append(cps);
+    }
+    static int compare_cached_key(NameKey& a,const std::string& sa,
+                                  NameKey& b,const std::string& sb) {
+        if(a.raw||b.raw)return compare_name(sa,sb);
+        const int primary=a.primary.compare(b.primary);
+        if(primary||(!a.secondary&&!b.secondary)||sa==sb)return primary;
+        if(a.tie.empty())build_tie(a,sa);
+        if(b.tie.empty())build_tie(b,sb);
+        return a.tie.compare(b.tie);
     }
     std::vector<std::string> labels_,paths_;
     mutable std::vector<NameKey> name_keys_;
@@ -280,6 +280,7 @@ public:
     }
     Order applied()const{return applied_;}
     const std::vector<size_t>& indices()const{return order_;}
+    size_t position_of(size_t index)const{return index<positions_.size()?positions_[index]:size_t(-1);}
     const Key* history(size_t index)const{return index<keys_.size()&&seen_[index]?&keys_[index]:nullptr;}
     void update_label(size_t index,const std::string& label){
         if(index>=labels_.size()||labels_[index]==label)return;labels_[index]=label;
@@ -300,17 +301,57 @@ public:
         cached_valid_[int(Order::Name)]=false;
         if(applied_==Order::Name)pending_names_=true;
     }
-    bool set_history(size_t index,Key key,uint64_t version=0){
-        if(index>=keys_.size()||(version&&version<versions_[index]))return false;
+private:
+    bool write_history(size_t index,Key key,uint64_t version){
         const bool was_ready=history_ready();const bool different=!equal(keys_[index],key);
         versions_[index]=version;
         if(!seen_[index]){seen_[index]=1;++received_;}keys_[index]=key;
-        if(different){
-            cached_valid_[int(Order::Recent)]=false;
-            cached_valid_[int(Order::Playtime)]=false;
-            if(was_ready&&needs_history(applied_))reposition(index);
-        }
+        if(!different)return false;
+        cached_valid_[int(Order::Recent)]=false;
+        cached_valid_[int(Order::Playtime)]=false;
+        return was_ready&&needs_history(applied_);
+    }
+public:
+    bool set_history(size_t index,Key key,uint64_t version=0){
+        if(index>=keys_.size()||(version&&version<versions_[index]))return false;
+        if(write_history(index,key,version))reposition(index);
         return true;
+    }
+    // Synchronous catalog refresh only. The reader may inspect records but
+    // must not publish the view or re-enter a sort while collecting keys.
+    template<class Read> void refresh_history(size_t count,const Read& read){
+        size_t moves=0;
+        std::vector<size_t>* pending=nullptr;
+        for(size_t i=0;i<count;++i){
+            Key key;
+            if(!read(i,key)||i>=keys_.size()||!write_history(i,key,0))continue;
+            if(!pending){
+                const size_t pos=positions_[i];
+                if((!pos||less(order_[pos-1],i)) &&
+                   (pos+1==order_.size()||less(i,order_[pos+1])))continue;
+                // A few moves are cheaper in place. For a larger resync,
+                // reuse the history order cache just invalidated above.
+                if(++moves<=8){reposition(i);continue;}
+                pending=&cached_order_[int(applied_)];
+                pending->clear();
+            }
+            pending->push_back(i);
+        }
+        if(!pending)return;
+        // Only the pending rows can be out of order; the rest are sorted.
+        // Compact survivors and merge backwards so no unread row is lost.
+        const size_t n=order_.size();
+        for(size_t i:*pending)positions_[i]=n;
+        size_t kept=0;
+        for(size_t i:order_)if(positions_[i]!=n)order_[kept++]=i;
+        std::sort(pending->begin(),pending->end(),[&](size_t a,size_t b){return less(a,b);});
+        size_t dst=n;
+        while(!pending->empty()){
+            if(kept&&less(pending->back(),order_[kept-1]))order_[--dst]=order_[--kept];
+            else {order_[--dst]=pending->back();pending->pop_back();}
+        }
+        for(size_t i=0;i<n;++i)positions_[order_[i]]=i;
+        changed_=true;
     }
     bool apply(Order requested){
         if(needs_history(requested)&&!history_ready())return false;

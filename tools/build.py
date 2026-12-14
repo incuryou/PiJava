@@ -22,9 +22,9 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-VERSION = "0.2.130-R53-f3d-V8-input"
+VERSION = "0.2.130-R53-f3d-V8-menu-r4-fit12"
 # NACP has only 15 usable UTF-8 bytes.
-NACP_VERSION = "0.2.130-R53-f3d"
+NACP_VERSION = "0.2.130-R53-F12"
 # These legacy raw-opcode regression fixtures deliberately have no Java source.
 EXAMPLE_BYTECODE_FIXTURES = {"Mix.jar": ("Wide.class",), "Old.jar": ("Jsr.class",)}
 
@@ -78,6 +78,27 @@ def build_lock():
         yield
 
 
+def invalidate_release_report():
+    """Called under build_lock, before any release inputs are replaced."""
+    report = BUILD / "release-verification.json"
+    if report.is_symlink() or (report.exists() and not report.is_file()):
+        raise BuildError("Expected a regular release-verification.json")
+    if not report.exists() or not report.stat().st_size:
+        return
+    try:
+        prior = json.loads(report.read_bytes())
+    except ValueError as error:
+        raise BuildError("Invalid existing release-verification.json") from error
+    if not isinstance(prior, dict) or not isinstance(prior.get("passed"), bool):
+        raise BuildError("Expected a verification report at " + str(report))
+    if prior["passed"]:
+        if not isinstance(prior.get("nro_sha256"), str):
+            raise BuildError("Unexpected positive report at " + str(report))
+        # Remove only the generated default verdict. Named --out snapshots
+        # are historical evidence and are never scanned or changed by builds.
+        report.unlink()
+
+
 def rebuild_java(compiler):
     with build_lock():
         _rebuild_java(compiler)
@@ -115,6 +136,7 @@ def _rebuild_java(compiler):
                 staged = temporary / f"metadata-{index}"
                 staged.write_bytes(data)
                 changes.append((path, staged))
+        invalidate_release_report()
         applied = []
         retired = []
         archive = None
@@ -406,6 +428,10 @@ def switch(dkp, tools, args):
     objects.mkdir(parents=True, exist_ok=True)
     arch = ["-march=armv8-a+crc+crypto", "-mtune=cortex-a57", "-mtp=soft", "-fPIE"]
     common = ["-O2", "-ffp-contract=off", "-g1", "-DJ2ME_VERSION=\"" + VERSION + "\"", "-ffile-prefix-map=" + str(ROOT) + "=.", "-fstack-usage", "-ffunction-sections", "-fdata-sections", "-D__SWITCH__"] + arch
+    # Keep the SDK's absolute path out of DWARF and the GNU Build ID.
+    # Only GCC's collection thresholds change; native optimization stays at -O2.
+    common += ["-fdebug-prefix-map=" + str(dkp) + "=/opt/devkitpro",
+               "--param=ggc-min-expand=15", "--param=ggc-min-heapsize=32768"]
     if args.guarded_clock_yield:
         common.append("-DJ2ME_OPT_GUARDED_CLOCK_YIELD=1")
     if args.canvas_deadline_wait60:
@@ -456,10 +482,10 @@ def switch(dkp, tools, args):
         if not (portlibs/"lib"/("lib"+lib+".a")).is_file():
             raise BuildError("Compressed audio backend requires devkitPro library: "+lib)
     includes = ["-I" + str(dkp / "libnx" / "include"), "-I" + str(ROOT / "src"), "-I"+str(portlibs/"include")]
-    cxx_flags = common + includes + ["-std=gnu++17", "-fno-rtti", "-fno-exceptions"]
-    run("Compiling Switch VM", [tools["cxx"], *cxx_flags, "-DJ2ME_SEPARATE_RASTER_LINE",
+    cxx_flags = common + includes + ["-std=gnu++17", "-fno-rtti"]
+    run("Compiling Switch VM", [tools["cxx"], *cxx_flags, "-fexceptions", "-DJ2ME_SEPARATE_RASTER_LINE",
         "-c", ROOT / "src/j2mevm.cpp", "-o", objects / "j2mevm.o"])
-    run("Compiling Switch raster lines", [tools["cxx"], *cxx_flags,
+    run("Compiling Switch raster lines", [tools["cxx"], *cxx_flags, "-fno-exceptions",
         "-c", ROOT / "src/raster_line.cpp", "-o", objects / "raster_line.o"])
     run("Compiling Switch DEFLATE helper", [tools["cc"]] + common + [
         "-std=gnu11", "-c", ROOT / "src" / "puff.c", "-o", objects / "puff.o"])
@@ -539,6 +565,7 @@ def main():
             raise BuildError("Original font dependencies missing. Run: python3 tools/restore_assets.py /path/to/your-original-0.2.31-source.zip")
         with build_lock():
             if args.switch:
+                invalidate_release_report()
                 (BUILD / "switch-toolchain.json").write_text(json.dumps(environment, indent=2) + "\n")
             if args.frozen_java:
                 verify_frozen_java()

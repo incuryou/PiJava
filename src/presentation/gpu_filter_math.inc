@@ -116,14 +116,17 @@ GPU_INLINE uint gpu_filter_pixel_extent(GPU_PIXEL_SOURCE uint x,uint y,uint w,ui
         return gpu_filter_bilinear_color_extent(GPU_PIXEL_READ(ax.base,ay.base),GPU_PIXEL_READ(right,ay.base),
             GPU_PIXEL_READ(ax.base,bottom),GPU_PIXEL_READ(right,bottom),ax.fraction,ay.fraction,output_width,output_height);
     }
+    // Match CPU nearest_axis for reductions only. Keep ScanlinesDX centred
+    // at all sizes; Scale2x uses the same phase on its virtual 2x grid.
+    uint nx=(2u*x+((preset==5u||w>output_width)?1u:0u))*w;
+    uint ny=(2u*y+((preset==5u||h>output_height)?1u:0u))*h;
     if(preset==2u){
-        uint vx=gpu_filter_divide(x*w*2u,output_width),vy=gpu_filter_divide(y*h*2u,output_height),sx=vx/2u,sy=vy/2u;
+        uint vx=gpu_filter_divide(nx,output_width),vy=gpu_filter_divide(ny,output_height),sx=vx/2u,sy=vy/2u;
         uint left=sx>0u?sx-1u:0u,top=sy>0u?sy-1u:0u;
         uint right=sx+1u<w?sx+1u:w-1u,bottom=sy+1u<h?sy+1u:h-1u;
         return gpu_filter_scale2x_color(GPU_PIXEL_READ(sx,top),GPU_PIXEL_READ(left,sy),GPU_PIXEL_READ(sx,sy),
             GPU_PIXEL_READ(right,sy),GPU_PIXEL_READ(sx,bottom),vx,vy);
     }
-    uint nx=preset==5u?(2u*x+1u)*w:2u*x*w,ny=preset==5u?(2u*y+1u)*h:2u*y*h;
     uint sx=gpu_filter_divide(nx,2u*output_width),sy=gpu_filter_divide(ny,2u*output_height);
     uint c=GPU_PIXEL_READ(sx,sy),color=0xff000000u;
     for(uint channel=0u;channel<3u;++channel)

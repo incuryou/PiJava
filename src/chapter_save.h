@@ -2,6 +2,7 @@
 // Launcher-only RMS copying. Never shares suites or changes J2S snapshots.
 #include "rms_catalog.h"
 #include "suite_identity.h"
+#include <functional>
 #include <map>
 #include <unistd.h>
 
@@ -28,17 +29,23 @@ inline bool names(const std::string& path,std::vector<std::string>& out) {
         if(std::strcmp(e->d_name,".") && std::strcmp(e->d_name,".."))out.emplace_back(e->d_name);}
     if(closedir(dir)!=0)ok=false;return ok;
 }
-inline std::string jar_identity(const std::string& path) {
+using Continue = std::function<bool()>;
+using SnapshotCheck = std::function<bool(const std::string&, const struct stat&)>;
+inline std::string jar_identity(const std::string& path, const Continue& current = {}) {
     struct stat st{};if(lstat(path.c_str(),&st)!=0 || !S_ISREG(st.st_mode))return {};
     FILE* f=std::fopen(path.c_str(),"rb");if(!f)return {};
     rms_suite_identity_detail::Sha256 hash;uint8_t buffer[65536];size_t n;
-    while((n=std::fread(buffer,1,sizeof buffer,f))>0)hash.update(buffer,n);
-    bool ok=!std::ferror(f);if(std::fclose(f)!=0)ok=false;
+    while ((!current || current()) && (n = std::fread(buffer, 1, sizeof buffer, f)) > 0)
+        hash.update(buffer, n);
+    bool ok = (!current || current()) && !std::ferror(f);
+    if (std::fclose(f) != 0) ok = false;
     return ok?hash.finish():std::string();
 }
 inline bool inspect(const std::string& root,const std::string& id,
-                    std::vector<Store>& stores,std::string& error) {
+                    std::vector<Store>& stores,std::string& error,
+                    const Continue& current = {}, bool* empty = nullptr, const SnapshotCheck& verify = {}) {
     stores.clear();error.clear();
+    if (empty) *empty = false;
     if(!identity(id)){error="存档身份无效";return false;}
     const std::string suite=root+"/suites/"+id;
     if(directory(root)!=1 || directory(root+"/suites")!=1 || directory(suite)!=1){error="来源没有游戏内存档，或目录不可读取";return false;}
@@ -48,18 +55,27 @@ inline bool inspect(const std::string& root,const std::string& id,
         if(j2me_rms::decode_name(file,decoded,primary))candidates[primary]=primary;}
     uint64_t total=0;
     for(const auto& candidate:candidates){
+        if (current && !current()) return false;
         const std::string primary=suite+"/"+candidate.first;std::string path=primary;
         struct stat st{};
         if(lstat(path.c_str(),&st)!=0){
             if(errno!=ENOENT){error="无法检查来源存档";return false;}
             path+=".previous";if(lstat(path.c_str(),&st)!=0){error="来源存档已变化";return false;}
         }
-        if(!S_ISREG(st.st_mode) || st.st_size<0 || !j2me_rms::valid_snapshot(path)){error="来源存档损坏或类型不受支持";return false;}
+        if(!S_ISREG(st.st_mode) || st.st_size<0){error="来源存档损坏或类型不受支持";return false;}
         total+=uint64_t(st.st_size);
         if(total>32*1024*1024 || stores.size()>=256){error="来源存档过大（限 32 MiB / 256 个存档库）";return false;}
+        if (!(verify ? verify(path, st) : j2me_rms::valid_snapshot(path))) {
+            error = "来源存档损坏或类型不受支持";
+            return false;
+        }
         stores.push_back({candidate.first,path,uint64_t(st.st_size)});
     }
-    if(stores.empty()){error="来源没有可继承的游戏内存档";return false;}
+    if (stores.empty()) {
+        if (empty) *empty = true;
+        error = "来源没有可继承的游戏内存档";
+        return false;
+    }
     return true;
 }
 inline bool archive(const std::string& root,const std::string& id,const std::string& path,

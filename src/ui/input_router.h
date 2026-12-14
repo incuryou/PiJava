@@ -52,4 +52,36 @@ struct InputBarrier {
     bool blocking() const { return blocked_mask != 0; }
 };
 
+// Host thread only. libnx compares the latest HID sample with the LAST
+// padUpdate, which may precede a whole system keyboard or HOME session.
+// Ignore the first returned contact and keep only its buttons masked until
+// individually released. Between sampled views block only the previous hold:
+// a genuinely new press in the new view must still be accepted.
+struct SurfaceInput {
+    InputBarrier keys;
+    ActiveModal last=ActiveModal::None;
+    uint64_t previous=0;
+    bool game=false,first=false;
+    uint64_t raw_press=0;
+
+    void resume(){keys.block_all();first=true;raw_press=0;}
+    bool sample(bool playing,ActiveModal modal,uint64_t& down,uint64_t& held,bool touching=false) {
+        // Capture the entire aggregate edge before any barrier can hide a
+        // chord. Focus return, touch and a repeated hold are not fresh presses.
+        raw_press=(first||touching||(down&previous))?0:down;
+        if(playing!=game||modal!=last)keys.block_held(previous);
+        previous=held;game=playing;last=modal;
+        keys.filter(down,held);
+        const bool returned=first;first=false;
+        return returned;
+    }
+
+    // After sample(), previous is this tick's unfiltered pad hold. Require
+    // both raw and routed input to agree; never re-enable a swallowed edge.
+    bool isolated_press(uint64_t button,uint64_t down,uint64_t held) const {
+        return button && raw_press==button && previous==button && down==button && held==button;
+    }
+};
+inline SurfaceInput surface_input;
+
 } // namespace host_ui

@@ -59,7 +59,10 @@ inline void pixels(const std::vector<uint8_t>& src, const std::vector<uint8_t>& 
                 size_t ra = ai + 1;
                 while (run < xx1 && ap[ra] == 255) { ++run; ++ra; }
                 const size_t n = size_t(run - xx);
-                std::memcpy(dp + size_t(di), sp + si, n * 3);
+                // Self-blits can overlap inside this opaque run. Keep
+                // source traversal and run boundaries, not a whole-image swap.
+                if (&src == &dst) std::memmove(dp + size_t(di), sp + si, n * 3);
+                else std::memcpy(dp + size_t(di), sp + si, n * 3);
                 si += n * 3; ai = ra; di += int64_t(n) * 3; xx = run;
             }
             continue;
@@ -142,7 +145,8 @@ inline void draw_scalar(const std::vector<uint8_t>& src, const std::vector<uint8
                 }
                 int run = xx + 1;
                 while (run < w && aa[run] == 255) ++run;
-                std::memcpy(dd, ss, size_t(run - xx) * 3);
+                if (&src == &dst) std::memmove(dd, ss, size_t(run - xx) * 3);
+                else std::memcpy(dd, ss, size_t(run - xx) * 3);
                 ss += size_t(run - xx) * 3;
                 dd += size_t(run - xx) * 3;
                 xx = run;

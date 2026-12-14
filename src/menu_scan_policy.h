@@ -50,8 +50,11 @@ inline Stamp directory_stamp(const std::string& games_dir) {
         stat(games_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return {};
     return {true, int64_t(st.st_mtime), 0};
 }
-inline Stamp inspect(const std::string& games_dir) {
+inline Stamp inspect(const std::string& games_dir, const Stamp* previous = nullptr) {
     auto stamp = directory_stamp(games_dir);
+    // If reuse is already impossible, leave the single full walk to discovery.
+    // Equal mtimes still need the name/count check (FAT timestamps are coarse).
+    if (previous && (!previous->ok || previous->mtime != stamp.mtime)) return {};
     if (stamp.ok) stamp.ok = menu_directory::entries(games_dir, [&](const char* name, bool regular) {
         collect_entry(stamp, name, regular);
     });

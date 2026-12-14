@@ -9,6 +9,13 @@ static void layout_class(int id) {
         f.slot = f.is_static ? sslot++ : slot++;
     }
     c.instance_fields = slot;
+    vm_type::seal(VMS_CL(g_classes),id);
+    const Class* parent=c.super_id>=0?&VMS_CL(g_classes)[c.super_id]:nullptr;
+    c.instance_plan=slot<=64&&(!parent||parent->instance_plan);
+    c.instance_thread=c.name=="java/lang/Thread"||(parent&&parent->instance_thread);
+    c.instance_wide_mask=parent?parent->instance_wide_mask:0;
+    if(c.instance_plan)for(const auto& f:c.fields)
+        if(!f.is_static&&(f.desc=="J"||f.desc=="D"))c.instance_wide_mask|=uint64_t(1)<<f.slot;
     c.statics.assign(sslot, Value{});
     for (const auto& f : c.fields) if (f.is_static && (f.desc == "J" || f.desc == "D")) c.statics[f.slot] = Value::of_l(0);
 }

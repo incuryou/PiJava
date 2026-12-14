@@ -79,8 +79,13 @@ static int64_t save_now_us() { return save_clock_frozen() ? VMS_EXEC(g_save_cloc
 static SavThread sav_thread(const JavaThreadContext& t) {
     SavThread s;
     s.ref = t.ref; s.state = int(t.state);
-    const int64_t now = save_now_ms();
-    const int64_t now_us = save_now_us();
+    // L3 and HOME shift waiting threads' deadlines on thaw. Saving must
+    // preserve the same remaining wait, not count time spent in the menu.
+    // An unexecuted restore and deterministic playback own their clocks.
+    const bool frozen = VMS_PLAT(g_host_frozen236) && !save_clock_frozen() &&
+        !r4::state.active && VMS_PLAT(g_host_freeze_started236) > 0;
+    const int64_t now = frozen ? VMS_PLAT(g_host_freeze_started236) / 1000 : save_now_ms();
+    const int64_t now_us = frozen ? VMS_PLAT(g_host_freeze_started236) : save_now_us();
     // J2S5: a delta is only meaningful when its flag is set; unset deadlines are written as 0 (no "now" leak).
     // Runtime proof is deliberately not serialized. Restore the original
     // pending deadline when the snapshot resumes without that proof.
@@ -108,6 +113,44 @@ static Value sav_array_value(const uint8_t* bytes, const std::string& desc, size
     return Value::of_i(int32_t(bits)); // ArrayStorage.set handles Java narrowing.
 }
 
+// Sample VM lifecycle on the owner thread, before any async handoff. The
+// overlay also stops host input/audio, but is not itself a MIDlet pause.
+static bool capture_lifecycle(j2s5::Lifecycle& out) {
+    const auto& startup = startup_runtime();
+    const auto& state = startup.state;
+    if (VMS_EXEC(g_notify_destroyed) || VMS_EXEC(g_midlet_state) == MidletState::Destroyed ||
+        state.host_pause_requested || state.retry_requires_explicit ||
+        (state.phase == startup_compat::Phase::Paused && state.resume_requested)) {
+        // The explicit startup reducer owns these transitions. An ordinary
+        // snapshot has no startup token and must not silently replay them.
+        log_line("SAVE deferred reason=unsettled_lifecycle");
+        return false;
+    }
+    out = {};
+    if (VMS_EXEC(g_midlet_state) == MidletState::Paused) {
+        const bool compat_overlay = state.policy == startup_compat::StartupPolicy::ExplicitCompat &&
+            state.host_frozen && !startup.pause_host;
+        const bool host = VMS_PLAT(g_host_paused) && !VMS_PLAT(g_host_frozen236) && !compat_overlay;
+        out.owner = host ? j2s5::PauseOwner::Host : j2s5::PauseOwner::Application;
+    } else if (VMS_EXEC(g_notify_paused)) {
+        // A keyReleased callback on the way into L3 may request pause just
+        // before the freeze. Keep shown intact: the first owner-boundary
+        // visibility pass still owes exactly one hide, but no pauseApp.
+        out.owner = j2s5::PauseOwner::Application;
+    }
+    out.resume_requested = VMS_EXEC(g_midlet_resume);
+    return true;
+}
+
+struct SavReport {
+    // Async file decoding must not touch main-thread log counters. Return
+    // one bounded diagnostic per request, even for a long legacy scan.
+    std::string* deferred=nullptr;
+    void operator()(const std::string& text) const {
+        if(deferred)*deferred=text;
+        else log_line(text);
+    }
+};
 // A worker can finish while a native callback pumps Java threads. Its list
 // node remains until a later outer thread_resume, which may never run when it
 // was the last worker. GC correctly stops rooting that finished context, so
@@ -115,10 +158,10 @@ static Value sav_array_value(const uint8_t* bytes, const std::string& desc, size
 // Only unfinished workers have resumable continuations. Remove inert nodes
 // from the saved copy, preserving worker order and remapping dependent IDs.
 // This also repairs J2S5 files written before finished nodes were omitted.
-static bool sav_compact_finished_threads(SavState& s) {
+static bool sav_compact_finished_threads(SavState& s, SavReport report={}) {
     std::vector<int> ids(s.threads.size()+1,-1);ids[0]=0;
     size_t kept=0,removed=0;
-    auto reject=[](const char* why){log_line(std::string("SAVE invalid state: ")+why);return false;};
+    auto reject=[&](const char* why){report(std::string("SAVE invalid state: ")+why);return false;};
     for(size_t i=0;i<s.threads.size();++i) {
         const auto& t=s.threads[i];
         if(t.state!=int(ThreadState::Terminated)){ids[i+1]=int(++kept);continue;}
@@ -146,7 +189,7 @@ static bool sav_compact_finished_threads(SavState& s) {
     std::vector<SavThread> threads;threads.reserve(kept);
     for(auto& t:s.threads)if(t.state!=int(ThreadState::Terminated))threads.push_back(std::move(t));
     s.threads.swap(threads);
-    log_line("SAVE threads compacted="+std::to_string(removed)+" kept="+std::to_string(kept)+" reason=finished_without_continuation");
+    report("SAVE threads compacted="+std::to_string(removed)+" kept="+std::to_string(kept)+" reason=finished_without_continuation");
     return true;
 }
 
@@ -160,6 +203,7 @@ static bool capture_state(SavState& s, const std::string& jar) {
         m.w=VMS_RS(g_screen_w);m.h=VMS_RS(g_screen_h);screen_meta_set(VMS_RS(g_current),m);
     }
     s = SavState{};
+    if (!capture_lifecycle(s.lifecycle)) return false;
     s.jar = jar;
     speed_sync_clock();
     s.game_millis = speed_period_us() || VMS_EXEC(g_game_clock_inherited)?VMS_EXEC(g_game_clock).value_us(save_now_us())/1000:now_ms();
@@ -233,12 +277,15 @@ static bool sav_display_roots(const SavState& s) {
     }
     return true;
 }
-static bool sav_read_api_envelope(const std::string& bytes, api_state_envelope::RecordView& record,
+struct SavEnvelope : api_state_envelope::RecordView {
+    std::unique_ptr<char[]> workspace;
+};
+static bool sav_read_api_envelope(const std::string& bytes, SavEnvelope& record,
                                   std::string& error) {
     static const std::vector<std::string> ids{
         api_sets::active_id, rebuilt_api_frames::id, r53_fix_api_frames::id, previous_api_frames::id
     };
-    return api_state_envelope::decode_view(bytes,ids,record,error);
+    return api_state_envelope::decode_view(bytes,ids,record,error,&record.workspace);
 }
 static bool sav_old_api_class_unsafe(const api_state_envelope::RecordView& record,const std::string& name) {
     const auto has_name=[&](const auto& changed){return std::find(changed.begin(),changed.end(),name)!=changed.end();};
@@ -260,22 +307,22 @@ static bool sav_old_api_frame_unsafe(const api_state_envelope::RecordView& recor
     return record.api==r53_fix_api_frames::id ? has_frame(r53_fix_api_frames::changed)
                                                 : has_frame(rebuilt_api_frames::changed);
 }
-static bool decode_state(const std::string& bytes, SavState& out) {
+static bool decode_state(const std::string& bytes, SavState& out, SavReport report={}) {
     SavState s;
-    api_state_envelope::RecordView record; std::string error;
+    SavEnvelope record; std::string error;
     if(!sav_read_api_envelope(bytes,record,error)) {
-        log_line("SAVE rejected API envelope: "+error);return false;
+        report("SAVE rejected API envelope: "+error);return false;
     }
     if(!j2s5::decode_state_payload(record.payload,record.payload_size,s))return false;
-    if(!sav_compact_finished_threads(s))return false;
+    if(!sav_compact_finished_threads(s,report))return false;
     if(!record.legacy) {
         if(record.jar!=sav_suite_fingerprint(s.rms)) {
-            log_line("SAVE rejected API envelope: suite_mismatch");return false;
+            report("SAVE rejected API envelope: suite_mismatch");return false;
         }
     }
     if(record.api!=api_sets::active_id){
         if(std::any_of(s.classes.begin(),s.classes.end(),[&](const auto& cls){return sav_old_api_class_unsafe(record,cls.name);})){
-            log_line("SAVE rejected: previous_api_class_changed");return false;
+            report("SAVE rejected: previous_api_class_changed");return false;
         }
         auto unsafe=[&](const SavThread& thread){
             for(const auto& frame:thread.frames)
@@ -283,13 +330,66 @@ static bool decode_state(const std::string& bytes, SavState& out) {
             return false;
         };
         if(unsafe(s.main)||std::any_of(s.threads.begin(),s.threads.end(),unsafe)){
-            log_line(record.legacy?"SAVE rejected: legacy_api_continuation_without_identity":"SAVE rejected: previous_api_continuation_changed");return false;
+            report(record.legacy?"SAVE rejected: legacy_api_continuation_without_identity":"SAVE rejected: previous_api_continuation_changed");return false;
         }
     }
     out = std::move(s);
     return true;
 }
 using InstantStateReadiness = instant_slots::Result;
+// A save owns the captured VM bytes, not whatever occupies these
+// paths when compression finishes. Keep a bounded receipt of each approved
+// version. A missing file is a precondition too, including the two sidecars.
+struct InstantWriteGuard {
+    enum class Check { Current, Changed, Unreadable };
+    struct Revision {
+        uint64_t size=0; // Zero means absent: an empty file never passes ownership checks.
+        std::string header, legacy_sha;
+        Check check(const std::string& file) const {
+            struct stat st{};
+            errno=0;
+            if(stat(file.c_str(),&st)!=0){
+                if(errno!=ENOENT)return Check::Unreadable;
+                return size ? Check::Changed : Check::Current;
+            }
+            if(!S_ISREG(st.st_mode) || st.st_size<0)return Check::Unreadable;
+            if(!size || uint64_t(st.st_size)!=size)return Check::Changed;
+            if(!header.empty()){
+                char bytes[api_state_envelope::header_size];
+                size_t n=0;bool missing=false;
+                if(!instant_state_file::read_prefix(file,bytes,sizeof(bytes),n,missing) ||
+                   n!=sizeof(bytes) || header.size()!=n)return Check::Unreadable;
+                return std::memcmp(bytes,header.data(),n)==0 ? Check::Current : Check::Changed;
+            }
+            // Bare J2S5 has no envelope. Compare the whole validated version,
+            // streaming it on the worker without a second snapshot allocation.
+            FILE* f=std::fopen(file.c_str(),"rb");
+            if(!f)return Check::Unreadable;
+            uint8_t bytes[8192];
+            rms_suite_identity_detail::Sha256 hash;
+            uint64_t remaining=size;
+            while(remaining){
+                const size_t n=std::fread(bytes,1,std::min<uint64_t>(remaining,sizeof(bytes)),f);
+                if(!n)break;
+                hash.update(bytes,n);
+                remaining-=n;
+            }
+            const bool ok=!remaining && std::fgetc(f)==EOF && !std::ferror(f);
+            if(std::fclose(f)!=0 || !ok)return Check::Unreadable;
+            return hash.finish()==legacy_sha ? Check::Current : Check::Changed;
+        }
+    };
+    static constexpr const char* suffixes[]={"",".previous",".tmp"};
+    static constexpr size_t count=sizeof(suffixes)/sizeof(suffixes[0]);
+    Revision files[count];
+    Check check(const std::string& base) const {
+        for(size_t i=0;i<count;++i){
+            const auto result=files[i].check(base+suffixes[i]);
+            if(result!=Check::Current)return result;
+        }
+        return Check::Current;
+    }
+};
 static instant_slots::Paths instant_slot_paths(const std::string& jar, const std::string& identity) {
     return {instant_state_path("sha256-" + sav_suite_fingerprint(identity)), instant_state_path(jar)};
 }
@@ -302,14 +402,13 @@ static const std::string& live_instant_midlet() {
     const auto& classes=VMS_CL(g_classes);
     return cls>=0 && size_t(cls)<classes.size()?classes[cls].name:none;
 }
-// Session cache of J2S6 and bare J2S5 slots already fully validated on restore or written by save.
-// Re-verifying before overwrite checks stat(size, mtime) plus up to 208 prefix bytes
-// (all 208 J2S6 envelope bytes or the leading J2S5 prefix) in ~0.1 ms.
+// Only the complete J2S6 envelope binds both suite and payload digest.
+// A bare J2S5 prefix can match another suite even at the same size/mtime;
+// always inspect the full legacy payload before authorizing an overwrite.
 struct VerifiedSaveSlot {
     std::string path, identity, midlet;
     uint64_t size = 0;
     int64_t mtime = 0;
-    size_t header_len = 0;
     char header[api_state_envelope::header_size] = {};
 };
 static std::mutex g_verified_save_slots_mu;
@@ -323,13 +422,10 @@ static void verified_slot_erase(const std::string& path) {
 }
 static void verified_slot_record(const std::string& path, const std::string& identity, const char* hdr, size_t hdr_len,
                                  const std::string& midlet = {}) {
-    if (path.empty() || identity.empty() || !hdr || hdr_len < 4) return;
-    const bool is_j2s6 = (hdr_len >= api_state_envelope::header_size && std::memcmp(hdr, "J2S6", 4) == 0);
-    const bool is_j2s5 = (std::memcmp(hdr, "J2S5", 4) == 0);
-    if (!is_j2s6 && !is_j2s5) return;
+    if (path.empty() || identity.empty() || !hdr || hdr_len < api_state_envelope::header_size ||
+        std::memcmp(hdr, "J2S6", 4) != 0) return;
     struct stat st{};
     if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return;
-    const size_t keep = std::min(hdr_len, api_state_envelope::header_size);
     std::lock_guard<std::mutex> lk(g_verified_save_slots_mu);
     g_verified_save_slots.erase(
         std::remove_if(g_verified_save_slots.begin(), g_verified_save_slots.end(),
@@ -339,12 +435,11 @@ static void verified_slot_record(const std::string& path, const std::string& ide
     VerifiedSaveSlot e;
     e.path = path; e.identity = identity; e.midlet = midlet;
     e.size = uint64_t(st.st_size); e.mtime = int64_t(st.st_mtime);
-    e.header_len = keep;
-    std::memcpy(e.header, hdr, keep);
+    std::memcpy(e.header, hdr, sizeof(e.header));
     g_verified_save_slots.push_back(std::move(e));
 }
 static bool verified_slot_matches(const std::string& path, const std::string& identity,
-                                  const std::string& expected_midlet) {
+                                  const std::string& expected_midlet, InstantWriteGuard::Revision* approved=nullptr) {
     VerifiedSaveSlot snap;
     bool found = false;
     {
@@ -357,14 +452,16 @@ static bool verified_slot_matches(const std::string& path, const std::string& id
             break;
         }
     }
-    if (!found || snap.header_len < 4) return false;
+    if (!found) return false;
     struct stat st{};
     if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
     if (uint64_t(st.st_size) != snap.size || int64_t(st.st_mtime) != snap.mtime) return false;
     char buf[api_state_envelope::header_size];
     size_t got = 0; bool missing = false;
-    if (!instant_state_file::read_prefix(path, buf, snap.header_len, got, missing)) return false;
-    return got == snap.header_len && std::memcmp(buf, snap.header, snap.header_len) == 0;
+    if (!instant_state_file::read_prefix(path, buf, sizeof(buf), got, missing)) return false;
+    if (got != sizeof(buf) || std::memcmp(buf, snap.header, sizeof(buf)) != 0) return false;
+    if (approved) { approved->size=snap.size; approved->header.assign(buf,sizeof(buf)); }
+    return true;
 }
 struct AsyncInstantSaveReport {
     bool pending = false;
@@ -374,7 +471,11 @@ struct AsyncInstantSaveReport {
     int64_t compress_sha_us = 0;
     int64_t io_us = 0;
     std::string path;
+    uint64_t request = 0;
+    bool slot_changed = false;
 };
+// Only the VM owner submits. A zero ticket means no asynchronous handoff.
+static uint64_t g_save_request_serial=0;
 static std::atomic<uint64_t> g_instant_save_commit_gen{0};
 static std::mutex g_async_save_report_mu;
 static AsyncInstantSaveReport g_async_save_report;
@@ -395,7 +496,8 @@ struct SlotReadTiming {
 };
 static InstantStateReadiness inspect_instant_file(const std::string& file, const std::string& identity,
                                                   SavState* out=nullptr, SlotReadTiming* timing=nullptr,
-                                                  bool skip_foreign=false, const std::string& expected_midlet={}) {
+                                                  bool skip_foreign=false, const std::string& expected_midlet={},
+                                                  SavReport report={}, InstantWriteGuard::Revision* approved=nullptr) {
     using R = InstantStateReadiness;
     if (skip_foreign && api_state_envelope::fingerprint(identity)) {
         char prefix[136]{}; size_t got = 0; bool missing = false;
@@ -407,10 +509,10 @@ static InstantStateReadiness inspect_instant_file(const std::string& file, const
     std::string bytes; bool missing=false;
     if (!instant_state_file::read(file,bytes,missing)) return missing ? R::Missing : R::Unreadable;
     const int64_t read_done=timing ? paint_clock_us() : 0;
-    if (timing) log_line("LOAD restore_phase=state_decode bytes="+std::to_string(bytes.size()));
+    if (timing) report("LOAD restore_phase=state_decode bytes="+std::to_string(bytes.size()));
     if (!out) {
         // Streaming zero-allocation verification path when SavState is not needed.
-        api_state_envelope::RecordView record; std::string error;
+        SavEnvelope record; std::string error;
         if (!sav_read_api_envelope(bytes,record,error)) {
             log_line("SAVE rejected API envelope: " + error);
             return R::Unreadable;
@@ -441,14 +543,16 @@ static InstantStateReadiness inspect_instant_file(const std::string& file, const
         if (identity.empty() || sum.rms != identity) return R::WrongGame;
         if (!sum.display_roots_ok) return R::Unreadable;
         if (!sum.midlet_matches) return R::WrongMidlet;
-        if (bytes.size() >= 4 && (bytes.compare(0, 4, "J2S6") == 0 || bytes.compare(0, 4, "J2S5") == 0)) {
-            verified_slot_record(file, identity, bytes.data(),
-                                 std::min(bytes.size(), api_state_envelope::header_size), expected_midlet);
+        if (approved) {
+            approved->size=bytes.size();
+            if (record.legacy) approved->legacy_sha=rms_jar_identity(reinterpret_cast<const uint8_t*>(bytes.data()),bytes.size());
+            else approved->header=bytes.substr(0,api_state_envelope::header_size);
         }
+        verified_slot_record(file, identity, bytes.data(), bytes.size(), expected_midlet);
         return R::Ready;
     }
     SavState state;
-    if (!decode_state(bytes,state)) return R::Unreadable;
+    if (!decode_state(bytes,state,report)) return R::Unreadable;
     if (identity.empty() || state.rms != identity) return R::WrongGame;
     if (!sav_display_roots(state)) return R::Unreadable;
     if (!expected_midlet.empty() && state.heap[state.midlet].cls != expected_midlet) return R::WrongMidlet;
@@ -457,8 +561,8 @@ static InstantStateReadiness inspect_instant_file(const std::string& file, const
         timing->read_done = read_done;
         timing->format = bytes.substr(0,4);
         timing->matched_file = file;
-        timing->header208 = (bytes.size() >= 4 && (bytes.compare(0, 4, "J2S6") == 0 || bytes.compare(0, 4, "J2S5") == 0))
-            ? bytes.substr(0, std::min(bytes.size(), api_state_envelope::header_size)) : std::string{};
+        timing->header208 = timing->format == "J2S6"
+            ? bytes.substr(0, api_state_envelope::header_size) : std::string{};
     }
     return R::Ready;
 }
@@ -534,6 +638,7 @@ struct SavPreflightScope {
 // Preflight finishes before stop_thread or replacing any live objects/stacks.
 static bool validate_state(const SavState& s,bool use_saved_size=false,SavPreparedClasses* prepared=nullptr) {
     auto reject = [](const std::string& why) { log_line(std::string("SAVE invalid state: ") + why); return false; };
+    if (!s.lifecycle.valid()) return reject("lifecycle");
     if(s.current>0&&size_t(s.current)<s.heap.size()) {
         const ScreenMeta m=screen_meta(s.heap[s.current].text);
         if(!logical_screen::valid(m.w,m.h)||(!use_saved_size&&(m.w!=VMS_RS(g_screen_w)||m.h!=VMS_RS(g_screen_h)))||
@@ -541,10 +646,17 @@ static bool validate_state(const SavState& s,bool use_saved_size=false,SavPrepar
     }
     if(s.version>=4 && (s.game_millis<0 || s.game_millis>INT64_MAX/1000 || !std::isfinite(s.clock_scale) || s.clock_scale<1 || s.clock_scale>16))return reject("game clock");
     if (s.heap.empty() || !s.has_main || s.heap[0].is_array || !s.heap[0].cls.empty()) return reject("heap/main");
-    std::unordered_set<int> free;
-    for (int r : s.free_list) if (r <= 0 || size_t(r) >= s.heap.size() || !free.insert(r).second ||
-        !s.heap[r].cls.empty() || s.heap[r].is_array) return reject("free list");
-    auto ref = [&](int r) { return r == 0 || (r > 0 && size_t(r) < s.heap.size() && !free.count(r) &&
+    // Every valid free slot is already neither an array nor a class instance.
+    // Check duplicates once; no hash lookup is needed per saved reference.
+    if (!s.free_list.empty()) {
+        std::vector<uint8_t> seen(s.heap.size(), 0);
+        for (int r : s.free_list) {
+            if (r <= 0 || size_t(r) >= s.heap.size() || seen[r] ||
+                !s.heap[r].cls.empty() || s.heap[r].is_array) return reject("free list");
+            seen[r] = 1;
+        }
+    }
+    auto ref = [&](int r) { return r == 0 || (r > 0 && size_t(r) < s.heap.size() &&
         (s.heap[r].is_array || !s.heap[r].cls.empty())); };
     auto vals = [&](const std::vector<SavValue>& vs) { for (auto& v : vs) if (v.is_long > 1 || !ref(v.ref)) return false; return true; };
     auto tid = [&](int id) { return id >= 0 && size_t(id) <= s.threads.size(); };
@@ -576,8 +688,17 @@ static bool validate_state(const SavState& s,bool use_saved_size=false,SavPrepar
             size_t width = sav_array_width(o.array_desc);
             size_t count = o.elems.empty() ? o.array_length : o.elems.size();
             if (!width || count > uint32_t(INT32_MAX) || (!o.elems.empty() ? !vals(o.elems) : uint64_t(count) * width != o.array_data.size())) return reject("array payload");
-            if (o.elems.empty() && sav_array_refs(o.array_desc))
-                for (size_t i = 0; i < count; ++i) if (!ref(sav_array_value(o.array_data.data() + i * width, o.array_desc, width).ref)) return reject("array reference");
+            if (o.elems.empty() && sav_array_refs(o.array_desc)) {
+                // Descriptor and packed length are already proven. Reference
+                // words are always little-endian and need not be aligned.
+                if (width != 4) return reject("array reference width");
+                for (size_t i = 0; i < count; ++i) {
+                    const uint8_t* p = o.array_data.data() + i * 4;
+                    const uint32_t id = uint32_t(p[0]) | uint32_t(p[1]) << 8 |
+                                        uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+                    if (!ref(int32_t(id))) return reject("array reference");
+                }
+            }
         } else if (o.array_length || !o.array_data.empty() || !o.elems.empty()) return reject("non-array payload");
     }
     for (auto& c : s.classes) {
@@ -858,11 +979,13 @@ static bool apply_state(const SavState& s,bool use_saved_size=false,SavApplyTimi
         clock.us = instant->us;
     }
     std::unordered_set<std::string> names;
-    for (auto& c : s.classes) if (!c.name.empty()) names.insert(c.name);
-    for (auto& o : s.heap) if (!o.cls.empty()) names.insert(o.cls);
-    auto note_frame = [&](const SavFrame& fr) { if (!fr.cls.empty()) names.insert(fr.cls); if (!fr.init_class.empty()) names.insert(fr.init_class); };
-    if (s.has_main) for (auto& fr : s.main.frames) note_frame(fr);
-    for (auto& t : s.threads) for (auto& fr : t.frames) note_frame(fr);
+    if (prepared.classes.empty()) {
+        for (auto& c : s.classes) if (!c.name.empty()) names.insert(c.name);
+        for (auto& o : s.heap) if (!o.cls.empty()) names.insert(o.cls);
+        auto note_frame = [&](const SavFrame& fr) { if (!fr.cls.empty()) names.insert(fr.cls); if (!fr.init_class.empty()) names.insert(fr.init_class); };
+        if (s.has_main) for (auto& fr : s.main.frames) note_frame(fr);
+        for (auto& t : s.threads) for (auto& fr : t.frames) note_frame(fr);
+    }
     // Preflight passed before changing live geometry or stopping threads.
     // Apply the exact saved geometry first; the restore entry point may then
     // migrate a legacy-default host surface using a trusted current choice.
@@ -877,6 +1000,7 @@ static bool apply_state(const SavState& s,bool use_saved_size=false,SavApplyTimi
     VMS_HEAP(g_gc_mark_scratch).clear();VMS_HEAP(g_gc_work_scratch).clear();
     VMS_CL(g_classes).clear(); VMS_CL(g_class_index).clear();
     VMS_HEAP(g_heap).assign(1, Obj{}); VMS_HEAP(g_free).clear(); resver::bump_epoch(); native_prep_runtime::epoch_changed(resver::g_epoch); p7::pool().epoch_clear(resver::g_epoch); // P2.5 restore
+    g_failed_game_heap=false; // The previous heap is gone, not merely swapped for preflight.
     VMS_RS(g_gfx_color).clear(); VMS_RS(g_gfx_target).clear(); VMS_RS(g_gfx_tx).clear(); VMS_RS(g_gfx_ty).clear(); VMS_RS(g_clip).clear(); VMS_RS(g_offscreen).clear();
     VMS_RS(g_current) = VMS_RS(g_display) = VMS_EXEC(g_midlet) = VMS_RS(g_shown) = VMS_RS(g_alert_return) = 0;
     if(!prepared.classes.empty()) {
@@ -895,7 +1019,10 @@ static bool apply_state(const SavState& s,bool use_saved_size=false,SavApplyTimi
     for (size_t i = 0; i < s.heap.size(); ++i) {
         const SavObj& src = s.heap[i];
         Obj& o = VMS_HEAP(g_heap)[i];
-        if (!src.cls.empty() && VMS_CL(g_class_index).count(src.cls)) o.cls = VMS_CL(g_class_index)[src.cls];
+        if (!src.cls.empty()) {
+            const auto cls = VMS_CL(g_class_index).find(src.cls);
+            if (cls != VMS_CL(g_class_index).end()) o.cls = cls->second;
+        }
         int slots = o.cls >= 0 ? VMS_CL(g_classes)[o.cls].instance_fields : 0;
         o.fields.assign(std::max(slots, (int)src.fields.size()), Value{});
         for (size_t k = 0; k < src.fields.size() && k < o.fields.size(); ++k) o.fields[k] = unsav_value(src.fields[k]);
@@ -970,11 +1097,25 @@ static bool apply_state(const SavState& s,bool use_saved_size=false,SavApplyTimi
     VMS_HEAP(g_array_payload_live) = 0;
     for (auto& o : VMS_HEAP(g_heap)) if (o.is_array) VMS_HEAP(g_array_payload_live) += o.elems.payload_bytes();
     VMS_HEAP(g_array_payload_peak) = std::max(VMS_HEAP(g_array_payload_peak), VMS_HEAP(g_array_payload_live));
-    VMS_EXEC(g_midlet_state) = MidletState::Active; VMS_PLAT(g_host_paused) = false;
+    // Restore lifecycle only after validating the entire incoming snapshot.
+    // In particular, never carry a retiring VM's resume request into this one.
+    const bool paused = s.lifecycle.paused();
+    VMS_EXEC(g_midlet_state) = paused ? MidletState::Paused : MidletState::Active;
+    VMS_PLAT(g_host_paused) = s.lifecycle.owner == j2s5::PauseOwner::Host;
+    VMS_EXEC(g_midlet_resume) = s.lifecycle.resume_requested;
+    if (paused && s.has_alert) {
+        VMS_RS(g_alert_remaining) = std::max<int64_t>(0, s.alert_deadline_delta);
+        VMS_RS(g_alert_deadline) = 0;
+    } else if (!paused && !s.has_alert) {
+        // An active game saved under L3 had its timer suspended by the
+        // overlay. It will not receive lifecycle_resume after restoration.
+        resume_alert_deadline(now);
+    }
     VMS_PLAT(g_host_frozen236)=false;VMS_PLAT(g_host_freeze_started236)=0; VMS_EXEC(g_notify_destroyed) = VMS_EXEC(g_notify_paused) = false;
     // Preserve the game's epoch, but relearn its rate from the restored loop.
     // Earlier releases could save an unproven 8x rate that suppresses all waits.
     VMS_EXEC(g_game_clock).start(VMS_EXEC(g_save_clock).us,s.game_millis,1.0);
+    if (paused) VMS_EXEC(g_game_clock).pause(VMS_EXEC(g_save_clock).us, true);
     // P8.4 (P8-BUG-01): the current per-game speed (speed.cfg, already in g_speed_cap) wins; J2S5 carries no
     // speed value. game_millis is kept and the clock is re-aligned at scale 1 for the current rate.
     log_line("SPEEDRESTORE game_millis="+std::to_string(s.game_millis)+" saved_clock_scale="+std::to_string(s.clock_scale)+
@@ -992,10 +1133,14 @@ static bool apply_state(const SavState& s,bool use_saved_size=false,SavApplyTimi
     for(auto& thread:VMS_EXEC(g_threads))thread.service_repaints_deferred=false;
     update_thread_live();
     VMS_RS(g_repaint) = true; VMS_RS(g_fb_dirty) = true;
+    // Stop the output sink before attaching players. Engine::restore resets
+    // its own pause bit, so restore that bit too before the next pump.
+    if (paused) audio_suspend(true);
     const int audio_restored = VMS_PLAT(g_audio).restore(s.audio);
+    if (paused) VMS_PLAT(g_audio).pause(true);
     restore_rms_write_guard();
     restore_media_rates();
-    audio_suspend(false);
+    if (!paused) audio_suspend(false);
     log_line("SAVE audio players=" + std::to_string(s.audio.size()) + " restored=" + std::to_string(audio_restored) +
              " loaded=" + std::to_string(VMS_PLAT(g_audio).loadedPlayers()) + " started=" + std::to_string(VMS_PLAT(g_audio).activePlayers()));
     reset_runtime_stats();
@@ -1014,6 +1159,8 @@ static bool capture_live_state_j2s5_buffer(const std::string& jar, std::string& 
                                            std::string& out_jar_fp,
                                            size_t& out_heap, size_t& out_threads, size_t& out_audio) {
     out_heap = out_threads = out_audio = 0;
+    j2s5::Lifecycle lifecycle;
+    if (!capture_lifecycle(lifecycle)) return false;
     for (const auto& t : VMS_EXEC(g_threads)) if (t.state == ThreadState::Terminated && t.executing) {
         log_line("SAVE invalid state: terminated worker is still executing"); return false;
     }
@@ -1061,6 +1208,7 @@ static bool capture_live_state_j2s5_buffer(const std::string& jar, std::string& 
         }
         heap_bytes += 4 + cls_len + 4 + o.fields.size() * 17 + 4 + o.text.size() + 4 + o.array_desc.size()
                     + 1 + 4 + 4 + arr_bytes + 4 + o.pixels.size() + 4 + o.alpha.size() + 8;
+        if (heap_bytes > api_state_envelope::limit) return false;
     }
 
     // Small metadata tables (classes, threads, monitors, gfx bindings, audio).
@@ -1145,18 +1293,65 @@ static bool capture_live_state_j2s5_buffer(const std::string& jar, std::string& 
     std::vector<j2me_audio::SavedPlayer> audio;
     for (auto& player : VMS_PLAT(g_audio).capture()) if (!VMS_PLAT(g_tones).count(player.handle)) audio.push_back(std::move(player));
 
+    if (audio.size() > 64) return false;
     const bool has_alert = VMS_RS(g_alert_deadline) != 0;
     const int64_t alert_deadline_delta = has_alert ? VMS_RS(g_alert_deadline) - save_now_ms() : 0;
     const int64_t alert_remaining = VMS_RS(g_alert_remaining);
     const std::string& rms = VMS_PLAT(g_rms_suite);
     const auto& fb = VMS_RS(g_fb);
 
-    size_t extra_bytes = 64 + jar.size() + VMS_HEAP(g_free).size() * 4 + rms.size() + fb.size() + VMS_EXEC(g_serial_calls).size() * 4 + 4096;
-    for (const auto& c : classes) extra_bytes += 28 + c.name.size() + c.instance_schema.size() + c.static_schema.size() + c.statics.size() * 17;
-    for (const auto& p : audio) extra_bytes += 48 + p.pcm.size() * sizeof(int16_t) + p.events.size() * 19;
+    // Use the same wire walk for sizing and writing. A fixed padding
+    // estimate missed large monitor, frame, binding and clip tables: crossing
+    // capacity near the end could double allocation and copy the whole heap.
+    auto write_tail = [&](auto& w) {
+        w.u32(uint32_t(VMS_HEAP(g_free).size()));
+        for (int r : VMS_HEAP(g_free)) w.i32(r);
+        w.u32(uint32_t(classes.size()));
+        for (const auto& c : classes) {
+            w.str(c.name); w.str(c.instance_schema); w.str(c.static_schema);
+            w.i32(c.init_state); w.i32(c.init_error); w.i32(c.init_owner); w.vals(c.statics);
+        }
+        w.u8(1); // has_main
+        j2s5::write_thread(w, main_thr);
+        w.u32(uint32_t(threads.size()));
+        for (const auto& t : threads) j2s5::write_thread(w, t);
+        w.u32(uint32_t(monitors.size()));
+        for (const auto& m : monitors) {
+            w.i32(m.ref); w.i32(m.owner); w.i32(m.depth);
+            w.u32(uint32_t(m.waiters.size()));
+            for (int id : m.waiters) w.i32(id);
+        }
+        w.u32(uint32_t(class_objects.size()));
+        for (const auto& kv : class_objects) { w.str(kv.first); w.i32(kv.second); }
+        auto write_pairs = [&](const std::vector<std::pair<int, int>>& xs) {
+            w.u32(uint32_t(xs.size()));
+            for (const auto& kv : xs) { w.i32(kv.first); w.i32(kv.second); }
+        };
+        write_pairs(gfx_color); write_pairs(gfx_target); write_pairs(gfx_tx); write_pairs(gfx_ty); write_pairs(offscreen);
+        w.u32(uint32_t(clips.size()));
+        for (const auto& c : clips) { w.i32(c.ref); w.i32(c.x); w.i32(c.y); w.i32(c.w); w.i32(c.h); w.u8(c.on ? 1 : 0); }
+        w.i32(midlet); w.i32(current); w.i32(display); w.i32(shown); w.i32(alert_return);
+        w.u8(has_alert ? 1 : 0); w.i64(alert_deadline_delta); w.i64(alert_remaining);
+        w.str(rms);
+        w.raw(fb.data(), fb.size());
+        w.u32(uint32_t(VMS_EXEC(g_serial_calls).size()));
+        for (int r : VMS_EXEC(g_serial_calls)) w.i32(r);
+        j2s5::write_audio_header(w, lifecycle, uint32_t(audio.size()));
+        for (const auto& p : audio) {
+            w.i32(p.handle); w.i32(p.state); w.i32(p.volume); w.i32(p.loops); w.i32(p.remaining);
+            w.i64(int64_t(p.frame)); w.u8(p.midi ? 1 : 0); w.u32(p.pcmRate); w.i32(p.pcmChannels);
+            w.raw(reinterpret_cast<const uint8_t*>(p.pcm.data()), p.pcm.size() * sizeof(int16_t));
+            w.u32(uint32_t(p.events.size()));
+            for (const auto& e : p.events) { w.i64(int64_t(e.at)); w.u32(e.order); w.u32(e.tempo); w.u8(e.status); w.u8(e.a); w.u8(e.b); }
+        }
+    };
+    j2s5::WireSize tail;
+    write_tail(tail);
+    const uint64_t total = api_state_envelope::header_size + 24u + jar.size() + heap_bytes + tail.bytes;
+    if (total > api_state_envelope::limit) return false;
 
     BinW w;
-    w.reserve(api_state_envelope::header_size + heap_bytes + extra_bytes);
+    w.reserve(size_t(total));
     w.b.resize(api_state_envelope::header_size, '\0');
     w.b.append("J2S5", 4);
     w.str(jar);
@@ -1176,11 +1371,7 @@ static bool capture_live_state_j2s5_buffer(const std::string& jar, std::string& 
             const size_t nbytes = o.elems.payload_bytes();
             w.u32(uint32_t(o.elems.size()));
             w.u32(uint32_t(nbytes));
-            if (nbytes) {
-                const size_t off = w.b.size();
-                w.b.resize(off + nbytes);
-                o.elems.copy_to_little_endian(reinterpret_cast<uint8_t*>(&w.b[off]));
-            }
+            o.elems.append_to_little_endian(w.b);
         } else {
             w.u32(0);
             w.u32(0);
@@ -1190,46 +1381,7 @@ static bool capture_live_state_j2s5_buffer(const std::string& jar, std::string& 
         w.i32(o.width);
         w.i32(o.height);
     }
-    w.u32(uint32_t(VMS_HEAP(g_free).size()));
-    for (int r : VMS_HEAP(g_free)) w.i32(r);
-    w.u32(uint32_t(classes.size()));
-    for (const auto& c : classes) {
-        w.str(c.name); w.str(c.instance_schema); w.str(c.static_schema);
-        w.i32(c.init_state); w.i32(c.init_error); w.i32(c.init_owner); w.vals(c.statics);
-    }
-    w.u8(1); // has_main
-    j2s5::write_thread(w, main_thr);
-    w.u32(uint32_t(threads.size()));
-    for (const auto& t : threads) j2s5::write_thread(w, t);
-    w.u32(uint32_t(monitors.size()));
-    for (const auto& m : monitors) {
-        w.i32(m.ref); w.i32(m.owner); w.i32(m.depth);
-        w.u32(uint32_t(m.waiters.size()));
-        for (int id : m.waiters) w.i32(id);
-    }
-    w.u32(uint32_t(class_objects.size()));
-    for (const auto& kv : class_objects) { w.str(kv.first); w.i32(kv.second); }
-    auto write_pairs = [&](const std::vector<std::pair<int, int>>& xs) {
-        w.u32(uint32_t(xs.size()));
-        for (const auto& kv : xs) { w.i32(kv.first); w.i32(kv.second); }
-    };
-    write_pairs(gfx_color); write_pairs(gfx_target); write_pairs(gfx_tx); write_pairs(gfx_ty); write_pairs(offscreen);
-    w.u32(uint32_t(clips.size()));
-    for (const auto& c : clips) { w.i32(c.ref); w.i32(c.x); w.i32(c.y); w.i32(c.w); w.i32(c.h); w.u8(c.on ? 1 : 0); }
-    w.i32(midlet); w.i32(current); w.i32(display); w.i32(shown); w.i32(alert_return);
-    w.u8(has_alert ? 1 : 0); w.i64(alert_deadline_delta); w.i64(alert_remaining);
-    w.str(rms);
-    w.raw(fb.data(), fb.size());
-    w.u32(uint32_t(VMS_EXEC(g_serial_calls).size()));
-    for (int r : VMS_EXEC(g_serial_calls)) w.i32(r);
-    w.u32(uint32_t(audio.size()));
-    for (const auto& p : audio) {
-        w.i32(p.handle); w.i32(p.state); w.i32(p.volume); w.i32(p.loops); w.i32(p.remaining);
-        w.i64(int64_t(p.frame)); w.u8(p.midi ? 1 : 0); w.u32(p.pcmRate); w.i32(p.pcmChannels);
-        w.raw(reinterpret_cast<const uint8_t*>(p.pcm.data()), p.pcm.size() * sizeof(int16_t));
-        w.u32(uint32_t(p.events.size()));
-        for (const auto& e : p.events) { w.i64(int64_t(e.at)); w.u32(e.order); w.u32(e.tempo); w.u8(e.status); w.u8(e.a); w.u8(e.b); }
-    }
+    write_tail(w);
 
     out_jar_fp = sav_suite_fingerprint(rms);
     out_heap = heap.size();
@@ -1247,7 +1399,10 @@ static bool encode_live_state_j2s6(const std::string& jar, std::string& out_byte
 }
 
 static bool save_instant_state(const std::string& jar, bool* audio_pending = nullptr,
-                              const std::string& expected_midlet={}, bool* other_midlet=nullptr) {
+                              const std::string& expected_midlet={}, bool* other_midlet=nullptr,
+                              uint64_t* queued_request=nullptr, bool* slot_changed=nullptr) {
+    if(queued_request)*queued_request=0;
+    if(slot_changed)*slot_changed=false;
     if(audio_pending)*audio_pending=false;
     if(other_midlet)*other_midlet=false;
     if(startup_state_blocked()){log_line("STARTUP save_refused reason=initialization_pending");return false;}
@@ -1276,30 +1431,29 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
     host_io_hook::flush_domain(host_io_hook::InstantSave);
     const int64_t inspect_t0 = paint_clock_us();
     bool pre_hit = false, keyed_present=false;
-    auto inspect_owned=[&](const std::string& file){
-        if (verified_slot_matches(file, identity, expected_midlet)) {
+    const auto async_commit = host_io_hook::submit_p1();
+    InstantWriteGuard guard;
+    auto inspect_owned=[&](const std::string& file, InstantWriteGuard::Revision* approved=nullptr){
+        if (verified_slot_matches(file, identity, expected_midlet, approved)) {
             pre_hit = true;
             return R::Ready;
         }
-        return inspect_instant_file(file,identity,nullptr,nullptr,instant_slots::other_basename(paths,file),expected_midlet);
+        return inspect_instant_file(file,identity,nullptr,nullptr,instant_slots::other_basename(paths,file),expected_midlet,{},approved);
     };
     auto other_application=[&]{
         if(other_midlet)*other_midlet=true;
         log_line("SAVE refused: slot belongs to another application");
         return false;
     };
-    for (const std::string suffix : {"", ".previous", ".tmp"}) {
+    for (size_t i=0;i<InstantWriteGuard::count;++i) {
+        const std::string suffix=InstantWriteGuard::suffixes[i];
         const std::string target = path + suffix;
-        if (suffix.empty() && verified_slot_matches(target, identity, expected_midlet)) {
-            pre_hit = true;keyed_present=true;
-            continue;
-        }
         if (!suffix.empty()) {
             struct stat st{};
             errno = 0;
             if (stat(target.c_str(), &st) != 0 && errno == ENOENT) continue;
         }
-        const auto owner = inspect_owned(target);
+        const auto owner = inspect_owned(target,&guard.files[i]);
         if (owner == R::WrongMidlet) return other_application();
         if (owner != R::Ready && owner != R::Missing) return false;
         if (owner == R::Ready && suffix != ".tmp") keyed_present=true;
@@ -1321,7 +1475,6 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
     if (!capture_live_state_j2s5_buffer(jar, raw_buf, jar_fp, saved_heap, saved_threads, saved_audio)) return false;
     const size_t raw_bytes = raw_buf.size();
     const std::string midlet_name = live_instant_midlet();
-    const auto async_commit = host_io_hook::submit_p1();
     if (async_commit) {
         const int64_t queue_t0 = paint_clock_us();
         verified_slot_erase(path);
@@ -1329,21 +1482,24 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
         const std::string save_path = path;
         const std::string save_identity = identity;
         auto buf_ptr = std::make_shared<std::string>(std::move(raw_buf));
+        if(++g_save_request_serial==0)++g_save_request_serial;
+        const auto request=g_save_request_serial;
         const bool queued = async_commit(host_io_hook::InstantSave,
-            [buf_ptr, api_id, jar_fp, save_path, save_identity, midlet_name, raw_bytes]() -> bool {
+            [buf_ptr, api_id, jar_fp, save_path, save_identity, midlet_name, raw_bytes, request, guard]() -> bool {
                 const int64_t c0 = paint_clock_us();
                 std::string err;
                 if (!api_state_envelope::encode_in_place_v2(api_id, jar_fp, *buf_ptr, err)) {
                     verified_slot_erase(save_path);
                     std::lock_guard<std::mutex> lk(g_async_save_report_mu);
-                    g_async_save_report = {true, false, raw_bytes, 0, paint_clock_us() - c0, 0, save_path};
+                    g_async_save_report = {true, false, raw_bytes, 0, paint_clock_us() - c0, 0, save_path, request};
                     return false;
                 }
                 const int64_t io0 = paint_clock_us();
                 mkdir("sdmc:/switch", 0777);
                 mkdir("sdmc:/switch/j2me", 0777);
                 mkdir("sdmc:/switch/j2me/state", 0777);
-                const bool ok = instant_state_file::save(save_path, *buf_ptr);
+                const auto revision=guard.check(save_path);
+                const bool ok = revision==InstantWriteGuard::Check::Current && instant_state_file::save(save_path, *buf_ptr);
                 const int64_t done = paint_clock_us();
                 const size_t stored_bytes = buf_ptr->size();
                 if (ok) {
@@ -1355,12 +1511,14 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
                 std::string().swap(*buf_ptr);
                 {
                     std::lock_guard<std::mutex> lk(g_async_save_report_mu);
-                    g_async_save_report = {true, ok, raw_bytes, stored_bytes, io0 - c0, done - io0, save_path};
+                    g_async_save_report = {true, ok, raw_bytes, stored_bytes, io0 - c0, done - io0, save_path, request,
+                                           revision==InstantWriteGuard::Check::Changed};
                 }
                 return ok;
             },
-            "即时存档写入失败，请检查 SD 卡", 0);
+            "即时存档未写入", 0);
         if (queued) {
+            if(queued_request)*queued_request=request;
             const int64_t done = paint_clock_us();
             log_line("SAVE instant async=1 raw_bytes=" + std::to_string(raw_bytes) +
                      " heap=" + std::to_string(saved_heap) +
@@ -1386,6 +1544,17 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
     mkdir("sdmc:/switch", 0777);
     mkdir("sdmc:/switch/j2me", 0777);
     mkdir("sdmc:/switch/j2me/state", 0777);
+    // Capture and compression can outlast a slot replacement even when
+    // P1 never started or declined the job. Keep the original receipt;
+    // re-approving a new same-suite version now would lose that progress.
+    const auto revision=guard.check(path);
+    if (revision!=InstantWriteGuard::Check::Current) {
+        verified_slot_erase(path);
+        const bool changed=revision==InstantWriteGuard::Check::Changed;
+        if(slot_changed)*slot_changed=changed;
+        log_line(changed?"SAVE refused reason=slot_changed":"SAVE refused reason=slot_unreadable");
+        return false;
+    }
     if (!instant_state_file::save(path, raw_buf)) { verified_slot_erase(path); return false; }
     verified_slot_record(path, identity, raw_buf.data(), raw_buf.size(), midlet_name);
     const int64_t io_done = paint_clock_us();
@@ -1411,13 +1580,16 @@ static bool save_instant_state(const std::string& jar, bool* audio_pending = nul
 // with the playing block before returning. The previous pause state is restored afterwards.
 // J2S5 bytes are unaffected (the engine pause flag is not part of the state), RMS is not touched.
 static bool sheet_save_instant_state(const std::string& jar, bool* audio_pending = nullptr,
-                                    const std::string& expected_midlet={},bool* other_midlet=nullptr) {
+                                    const std::string& expected_midlet={},bool* other_midlet=nullptr,
+                                    uint64_t* queued_request=nullptr, bool* slot_changed=nullptr) {
+    if(queued_request)*queued_request=0;
+    if(slot_changed)*slot_changed=false;
     if(audio_pending)*audio_pending=false;
     if(other_midlet)*other_midlet=false;
     if(r4::state.active)return false;
     const bool was_paused = VMS_PLAT(g_audio).paused();
     if (!was_paused) audio_suspend(true);
-    const bool ok = save_instant_state(jar,audio_pending,expected_midlet,other_midlet);
+    const bool ok = save_instant_state(jar,audio_pending,expected_midlet,other_midlet,queued_request,slot_changed);
     if (!was_paused) audio_suspend(false);
     return ok;
 }
@@ -1445,24 +1617,54 @@ static InstantStateReadiness delete_owned_instant_state(const std::string& jar,c
         " delete_us="+std::to_string(checked-started)+
         " mark_us="+std::to_string(paint_clock_us()-checked)+
         " removed="+std::to_string(removed.size())+" result="+std::to_string(int(result)));
+    // The filesystem can reject a later unlink even after discovery succeeded.
+    // Never present a partial cleanup as all-or-nothing.
+    if(result==R::Unreadable&&!removed.empty())return R::Partial;
 #else
     },nullptr,{},&removed);
     (void)started;
 #endif
     return result;
 }
+// A destructive launcher action always hashes the fresh archive. Stream it
+// rather than retaining up to 32 MiB while opening another complete save.
+static bool delete_jar_identity(const std::string& jar,std::string& identity,size_t& bytes) {
+    struct stat before{},after{};
+    if(stat(jar.c_str(),&before)!=0||!S_ISREG(before.st_mode)||before.st_size<0||
+       uint64_t(before.st_size)>kJarLoadLimits.input_bytes)return false;
+    std::ifstream in(jar,std::ios::binary);
+    if(!in)return false;
+    rms_suite_identity_detail::Sha256 digest;
+    char block[8192];size_t total=0;
+    for(;;){
+        in.read(block,sizeof(block));
+        const size_t n=size_t(in.gcount());
+        if(in.bad()||(in.fail()&&!in.eof())||n>size_t(before.st_size)-total)return false;
+        digest.update(reinterpret_cast<const uint8_t*>(block),n);
+        total+=n;
+        if(in.eof())break;
+    }
+    if(total!=size_t(before.st_size)||stat(jar.c_str(),&after)!=0||
+       before.st_mode!=after.st_mode||before.st_dev!=after.st_dev||before.st_ino!=after.st_ino||
+       before.st_size!=after.st_size||before.st_mtime!=after.st_mtime||before.st_ctime!=after.st_ctime)return false;
+#if defined(__linux__) || defined(__SWITCH__)
+    if(before.st_mtim.tv_nsec!=after.st_mtim.tv_nsec||before.st_ctim.tv_nsec!=after.st_ctim.tv_nsec)return false;
+#endif
+    identity=digest.finish();bytes=total;
+    return true;
+}
 static InstantStateReadiness delete_selected_instant_state(const std::string& jar) {
 #ifdef __SWITCH__
     if(g_save_probe_available&&!current_delete_index())return indexed_delete_wait();
 #endif
     const auto begin=paint_clock_us();
-    std::vector<uint8_t> bytes; std::string error;
-    if (!read_jar(jar,bytes,error)) return InstantStateReadiness::Unreadable;
+    size_t bytes=0;std::string identity;
+    if(!delete_jar_identity(jar,identity,bytes))return InstantStateReadiness::Unreadable;
     const auto done=paint_clock_us();
-    auto r=delete_owned_instant_state(jar,rms_jar_identity(bytes.data(),bytes.size()));
-    log_line("SAVE_DELETE_REQUEST selected_jar_bytes="+std::to_string(bytes.size())+
+    auto r=delete_owned_instant_state(jar,identity);
+    log_line("SAVE_DELETE_REQUEST selected_jar_bytes="+std::to_string(bytes)+
              " jar_read_us="+std::to_string(done-begin)+
-             " after_read_us="+std::to_string(paint_clock_us()-done));
+             " after_read_us="+std::to_string(paint_clock_us()-done)+" jar_sha_streamed=1");
     return r;
 }
 // Fast ownership/status check for callers that do not apply a snapshot.
@@ -1489,6 +1691,13 @@ static InstantStateReadiness read_prepared_instant_state(const std::string& jar,
     out.decode_done=paint_clock_us();
     return result;
 }
+// Owner thread only: validation temporarily swaps VM class and heap tables.
+static InstantStateReadiness validate_instant_reload(const PreparedInstantState& out) {
+    if(startup_state_blocked()||r4::state.active)return InstantStateReadiness::Unreadable;
+    native_prep_runtime::Pause prep_pause;
+    p7::pool().drain();
+    return validate_state(out.state,true) ? InstantStateReadiness::Ready : InstantStateReadiness::Unreadable;
+}
 // L3 must prove the state can be applied before it retires the current game.
 // On success the caller holds the exact state that was checked, across teardown.
 static InstantStateReadiness prepare_instant_reload(const std::string& jar, const std::string& identity,
@@ -1496,9 +1705,7 @@ static InstantStateReadiness prepare_instant_reload(const std::string& jar, cons
     if(startup_state_blocked()||r4::state.active)return InstantStateReadiness::Unreadable;
     auto result=read_prepared_instant_state(jar,identity,out,expected_midlet);
     if(result!=InstantStateReadiness::Ready)return result;
-    native_prep_runtime::Pause prep_pause;
-    p7::pool().drain();
-    return validate_state(out.state,true) ? InstantStateReadiness::Ready : InstantStateReadiness::Unreadable;
+    return validate_instant_reload(out);
 }
 static bool restore_prepared_instant_state(const std::string& jar,const std::string& identity,
                                            const PreparedInstantState& input) {
@@ -1531,6 +1738,7 @@ static bool restore_prepared_instant_state(const std::string& jar,const std::str
         if(farm_startup_ready()) VMS_EXEC(g_farm_startup).update(monotonic_ms(),true);
         else if(startup_defer_visibility(VMS_RS(g_current))) VMS_EXEC(g_farm_startup).pending_show=VMS_RS(g_current);
     }
+    if (state.lifecycle.paused()) VMS_EXEC(g_farm_startup).pause(monotonic_ms());
     log_line("SAVE restored heap=" + std::to_string(VMS_HEAP(g_heap).size()) + " threads=" + std::to_string(VMS_EXEC(g_threads).size()) +
              " canvas=" + (VMS_RS(g_current) > 0 && VMS_HEAP(g_heap)[VMS_RS(g_current)].cls >= 0 ? VMS_CL(g_classes)[VMS_HEAP(g_heap)[VMS_RS(g_current)].cls].name : std::string("-")) +
              " bezel=" + std::to_string(J2ME_ISP(g_menu_settings).bezel) + " fps=" + std::to_string(J2ME_ISP(g_menu_settings).show_fps) +
